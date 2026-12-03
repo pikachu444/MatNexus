@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '17 0 * * *'
   workflow_dispatch:
+    inputs:
+      verify_permissions:
+        description: Test built-in token writes on a disposable branch
+        type: boolean
+        default: false
   push:
     branches: [sync-config]
     paths:
@@ -119,3 +124,73 @@ jobs:
           fi
           echo "Verified main: $actual"
           echo "Verified fork main equals captured upstream main: \`$actual\`." >> "$GITHUB_STEP_SUMMARY"
+
+  verify-token:
+    # Explicit diagnostic; also run when the sync workflow itself is updated.
+    if: github.repository == 'pikachu444/MatNexus' && github.ref == 'refs/heads/sync-config' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.verify_permissions))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Test built-in token on disposable branch (ordinary and workflow commits)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_URL: https://github.com/pikachu444/MatNexus.git
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_AUTHOR_NAME: MatNexus sync permission probe
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: MatNexus sync permission probe
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/matnexus-permission-probe.git"
+          git init --bare "$workdir"
+          cd "$workdir"
+          git fetch --no-tags "$FORK_URL" refs/heads/main
+          base=$(git rev-parse FETCH_HEAD)
+          probe="refs/heads/sync-permission-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          push_ref() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push --porcelain "$FORK_URL" "$1"
+          }
+          created=false
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if [ "$created" = true ]; then
+              if ! push_ref ":$probe"; then
+                echo "::error::Could not delete temporary probe $probe. Remove it manually."
+                status=1
+              fi
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          # Only this run's temporary branch; never write main or sync-config.
+          push_ref "$base:$probe"
+          created=true
+          git read-tree "$base"
+          blob=$(printf 'Temporary permission probe only.\n' | git hash-object -w --stdin)
+          git update-index --add --cacheinfo "100644,$blob,.sync-permission-probe-$GITHUB_RUN_ID"
+          plain=$(printf 'test: ordinary sync permission probe\n' | git commit-tree "$(git write-tree)" -p "$base")
+          push_ref "$plain:$probe"
+          echo "PASS: GITHUB_TOKEN can fast-forward an ordinary file change." >> "$GITHUB_STEP_SUMMARY"
+
+          # Create a previously unseen workflow-file revision, without executing it.
+          path=.github/workflows/auto-tag.yml
+          blob=$( { git show "$plain:$path"; printf '\n# Temporary permission probe %s\n' "$GITHUB_RUN_ID"; } | git hash-object -w --stdin)
+          git update-index --add --cacheinfo "100644,$blob,$path"
+          workflow_commit=$(printf 'test: workflow sync permission probe\n' | git commit-tree "$(git write-tree)" -p "$plain")
+          if push_ref "$workflow_commit:$probe" > "$RUNNER_TEMP/matnexus-probe.log" 2>&1; then
+            cat "$RUNNER_TEMP/matnexus-probe.log"
+            echo "PASS: GITHUB_TOKEN accepted a workflow-file change in this probe." >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat "$RUNNER_TEMP/matnexus-probe.log"
+            if grep -Eiq 'without.*workflow|refusing to allow|Resource not accessible by integration' "$RUNNER_TEMP/matnexus-probe.log"; then
+              echo "::warning::Confirmed built-in token cannot push the workflow-file revision."
+              echo "CONFIRMED: ordinary push works; workflow-file push is denied. A credential with Workflows write is required for complete mirroring." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Unexpected probe failure; inspect the output."
+              exit 1
+            fi
+          fi
