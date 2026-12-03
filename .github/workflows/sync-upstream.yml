@@ -1,36 +1,121 @@
 name: Sync upstream main
+
 on:
   schedule:
     - cron: '17 0 * * *'
   workflow_dispatch:
+  push:
+    branches: [sync-config]
+    paths:
+      - '.github/workflows/sync-upstream.yml'
+
 permissions:
   contents: write
+
 concurrency:
   group: sync-upstream-main
   cancel-in-progress: false
+
 jobs:
   sync:
-    if: github.repository == 'pikachu444/MatNexus'
+    if: github.repository == 'pikachu444/MatNexus' && github.ref == 'refs/heads/sync-config'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Fast-forward main from the original repository
+      - name: Fetch public upstream and fork; verify fast-forward
+        id: plan
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          FORK_REPO: ${{ github.repository }}
+          UPSTREAM_URL: https://github.com/4leaf321-nox321/MatNexus.git
+          FORK_URL: https://github.com/pikachu444/MatNexus.git
+          GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          upstream_sha=$(gh api repos/4leaf321-nox321/MatNexus/git/ref/heads/main --jq .object.sha)
-          fork_sha=$(gh api "repos/$FORK_REPO/git/ref/heads/main" --jq .object.sha)
-          if [ "$fork_sha" != "$upstream_sha" ]; then
-            relation=$(gh api "repos/$FORK_REPO/compare/$fork_sha...$upstream_sha" --jq .status)
-            if [ "$relation" != "ahead" ]; then
-              echo "::error::Fork main is not an ancestor of upstream main. No changes made."
-              exit 1
-            fi
-            gh api --method PATCH "repos/$FORK_REPO/git/refs/heads/main" \
-              -f sha="$upstream_sha" -F force=false --silent
+          workdir="$RUNNER_TEMP/matnexus-sync.git"
+          git init --bare "$workdir"
+          git -C "$workdir" fetch --no-tags "$UPSTREAM_URL" refs/heads/main:refs/sync/upstream
+          git -C "$workdir" fetch --no-tags "$FORK_URL" refs/heads/main:refs/sync/fork
+          upstream_sha=$(git -C "$workdir" rev-parse refs/sync/upstream)
+          fork_sha=$(git -C "$workdir" rev-parse refs/sync/fork)
+          echo "Upstream main: $upstream_sha"
+          echo "Fork main:     $fork_sha"
+          {
+            echo "target=$upstream_sha"
+            echo "base=$fork_sha"
+            echo "workdir=$workdir"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$fork_sha" = "$upstream_sha" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "Already synchronized; no write required." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          actual=$(gh api "repos/$FORK_REPO/git/ref/heads/main" --jq .object.sha)
-          test "$actual" = "$upstream_sha"
-          echo "Synced main to $actual" >> "$GITHUB_STEP_SUMMARY"
+
+          if ! git -C "$workdir" merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
+            echo "::error::Fork main has commits outside upstream main. Refusing to overwrite or merge it."
+            exit 1
+          fi
+
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+          echo "Fast-forward by $(git -C "$workdir" rev-list --count "$fork_sha..$upstream_sha") commits"
+          workflow_paths=$(git -C "$workdir" diff --name-only "$fork_sha" "$upstream_sha" -- .github/workflows/)
+          if [ -n "$workflow_paths" ]; then
+            echo "workflow_changes=true" >> "$GITHUB_OUTPUT"
+            printf 'Upstream workflow changes:\n%s\n' "$workflow_paths"
+          else
+            echo "workflow_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fast-forward fork main (never force-push)
+        if: steps.plan.outputs.needed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_UPSTREAM_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+          FORK_URL: https://github.com/pikachu444/MatNexus.git
+          WORKDIR: ${{ steps.plan.outputs.workdir }}
+          TARGET: ${{ steps.plan.outputs.target }}
+          WORKFLOW_CHANGES: ${{ steps.plan.outputs.workflow_changes }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+
+          # Fetching was anonymous. Only the push to our own fork uses credentials.
+          # The credential helper obtains the token from GH_TOKEN; it is never in the URL.
+          push_target() {
+            git -C "$WORKDIR" -c credential.helper= \
+              -c 'credential.helper=!gh auth git-credential' \
+              push --porcelain "$FORK_URL" "$TARGET:refs/heads/main"
+          }
+
+          # Prefer the built-in token, avoiding extra credentials and unnecessary CI triggers.
+          if push_target; then
+            echo "Fast-forward succeeded using GITHUB_TOKEN."
+          elif [ -n "$SYNC_UPSTREAM_TOKEN" ]; then
+            echo "::notice::Built-in token could not update main; retrying with the configured sync credential."
+            GH_TOKEN="$SYNC_UPSTREAM_TOKEN" push_target
+          else
+            if [ "$WORKFLOW_CHANGES" = true ]; then
+              echo "::error::Upstream changes workflow files. GITHUB_TOKEN cannot be granted Workflows write. Configure SYNC_UPSTREAM_TOKEN with Contents and Workflows read/write for this fork only."
+            else
+              echo "::error::Fork update rejected. Inspect the git push error above (permissions, rulesets, or concurrent branch changes)."
+            fi
+            exit 1
+          fi
+
+      - name: Verify exact upstream snapshot
+        shell: bash
+        env:
+          FORK_URL: https://github.com/pikachu444/MatNexus.git
+          WORKDIR: ${{ steps.plan.outputs.workdir }}
+          TARGET: ${{ steps.plan.outputs.target }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          actual=$(git ls-remote --exit-code "$FORK_URL" refs/heads/main | cut -f1)
+          if [ "$actual" != "$TARGET" ]; then
+            echo "::error::Fork main is $actual, expected $TARGET. No forced update attempted."
+            exit 1
+          fi
+          echo "Verified main: $actual"
+          echo "Verified fork main equals captured upstream main: \`$actual\`." >> "$GITHUB_STEP_SUMMARY"
