@@ -24,7 +24,11 @@ from app.config import get_settings
 from app.database import get_db
 from app.modules.accounts.models import User
 from app.modules.commissions.models import Commission
-from app.modules.fitting.models import PropertyCard
+from app.modules.fitting.models import (
+    REMARK_PUBLISH_REQUESTED,
+    PropertyCard,
+    PropertyCardRemark,
+)
 from app.modules.materials.models import Material, Sample, Specimen
 from app.modules.pipelines.models import PipelineConnector, PipelineInboxItem
 from app.modules.statistics import analysis, services
@@ -35,6 +39,9 @@ from app.modules.statistics.schemas import (
     AnalysisScalarOut,
     AnalysisSpecGapOut,
     AnalysisTrendOut,
+    CardItemCellOut,
+    CardItemRowsOut,
+    CardItemSummaryOut,
     CompareCellOut,
     CompareMaterialOut,
     CompareOut,
@@ -66,7 +73,14 @@ from app.modules.statistics.schemas import (
 )
 from app.modules.tests.models import TestRun, TestType
 from app.modules.workspaces.models import WorkspaceMember
-from app.shared import alias_candidates, curvedata, ops, permissions
+from app.shared import (
+    alias_candidates,
+    commission_due,
+    curvedata,
+    ops,
+    pagination,
+    permissions,
+)
 from app.shared import divisions as divisions_order
 from app.shared.auth import current_user
 from app.shared.errors import AppError, NotFound
@@ -75,8 +89,35 @@ from matcore import cards, distributions, fitting, statistics
 router = APIRouter(prefix="/statistics", tags=["statistics"])
 
 
-def _group_out(db: Session, group: services.Group, *, threshold: float) -> GroupOut:
+def _group_out(
+    db: Session,
+    group: services.Group,
+    *,
+    threshold: float,
+    siblings: Sequence[services.Group] = (),
+) -> GroupOut:
+    """묶음 하나의 응답. `siblings` 는 같은 재료의 다른 묶음들 — 같은 시험 종류 · 방향에 다른
+    온도의 묶음이 있으면 노트가 그것을 말한다."""
     notes = [*services.setting_warnings(group), *services.sample_warnings(db, group)]
+    others = [
+        one.temperature_k
+        for one in siblings
+        if one is not group
+        and one.test_type.id == group.test_type.id
+        and one.orientation == group.orientation
+    ]
+    if others:
+        # **온도가 다른 시험은 따로 묶었다**(2026-11-15) — 한 평균에 섞지 않는다. 다른 묶음이
+        # 있다는 것을 말하지 않으면 n 이 왜 줄었는지 모른다.
+        notes.append(
+            f"시험 온도가 다른 시험은 따로 묶었습니다 — 이 묶음: "
+            f"{services.temperature_text(group.temperature_k)}, 다른 묶음: "
+            + ", ".join(services.temperature_text(one) for one in others)
+            + "."
+        )
+    stale = services.stale_note(db, group)
+    if stale:
+        notes.append(stale)
     curve = None
     # **1건이어도 곡선은 낸다.** 그 한 곡선이 곧 대표다 — 평균을 낼 상대가
     # 없다는 것과 그릴 곡선이 없다는 것은 다르다. `curve_table` 이 1건을
@@ -104,6 +145,22 @@ def _group_out(db: Session, group: services.Group, *, threshold: float) -> Group
         notes.append(
             f"채택되지 않은 시험 {group.skipped_unadopted}건은 빠졌습니다. "
             f"처리한 뒤 결과 탭에서 채택하면 여기에 들어옵니다."
+        )
+    if group.held:
+        notes.append(
+            f"물성 사용 보류 중인 시험 {group.held}건은 뺐습니다 — 자료 관리자가 보류를 풀면 "
+            "다시 "
+            "들어옵니다."
+        )
+    if group.duplicates:
+        # **같은 측정이 두 번 셀 수 있다**(VOC 54) — 막지 않고 말한다. 고르는 것은 사람이다.
+        notes.append(
+            f"같은 지문(값이 같은 곡선)을 채택한 시험 {group.duplicates}건을 빼고 셌습니다 — "
+            "먼저 등록한 시험 하나만 남겼습니다."
+            if group.unique
+            else f"앞 시험과 같은 지문(값이 같은 곡선)을 채택한 시험이 {group.duplicates}건 "
+            "있습니다 — 같은 측정이 두 번 셀 수 있습니다. 「같은 지문은 하나로」 로 한 번만 "
+            "셀 수 있습니다."
         )
     if len(group.members) == 0:
         # **왜 비었는지 말한다.** 채택이 무엇인지 모르는 사람에게는 빈 화면이
@@ -155,10 +212,13 @@ def _group_out(db: Session, group: services.Group, *, threshold: float) -> Group
         test_type_key=group.test_type.key,
         test_type_label=group.test_type.label,
         orientation=group.orientation,
+        temperature_k=group.temperature_k,
         fittable=fittable,
         fit_blocks=fit_blocks,
         sample_count=len(group.members),
         skipped_unadopted=group.skipped_unadopted,
+        duplicate_count=group.duplicates,
+        unique=group.unique,
         test_run_ids=[member.run.id for member in group.members],
         record_names=[member.run.record_name for member in group.members],
         scalars=[
@@ -193,19 +253,24 @@ def _group_out(db: Session, group: services.Group, *, threshold: float) -> Group
 def material_statistics(
     material_id: uuid.UUID,
     threshold: float = Query(default=statistics.DEFAULT_OUTLIER_THRESHOLD, gt=0, le=20),
+    unique: bool = Query(
+        default=False, description="같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54)."
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> MaterialStatisticsOut:
-    """이 재료의 물성. **묶음은 시험종류 + 방향이다.**
+    """이 재료의 물성. **묶음은 시험종류 + 방향 + 시험 온도다.**
 
     인장은 압연 방향에 따라 물성이 다르다 — MD 와 TD 를 한 통계로 묶으면 CV 가
-    크게 나오는데 그것은 산포가 아니라 다른 것을 섞은 것이다.
+    크게 나오는데 그것은 산포가 아니라 다른 것을 섞은 것이다. 온도도 같다(2026-11-15).
     """
-    material, groups = services.groups_for_material(db, user, material_id)
+    material, groups = services.groups_for_material(db, user, material_id, unique=unique)
     return MaterialStatisticsOut(
         material_id=material.id,
         material_name=material.record_name,
-        groups=[_group_out(db, group, threshold=threshold) for group in groups],
+        groups=[
+            _group_out(db, group, threshold=threshold, siblings=groups) for group in groups
+        ],
     )
 
 
@@ -223,14 +288,11 @@ def save_ensemble(
     없고, 그 숫자는 근거가 없다.
     """
     material, groups = services.groups_for_material(db, user, payload.material_id)
-    group = next(
-        (
-            item
-            for item in groups
-            if item.test_type.key == payload.test_type_key
-            and item.orientation == payload.orientation
-        ),
-        None,
+    group = services.pick_group(
+        groups,
+        payload.test_type_key,
+        payload.orientation,
+        services.requested_temperature(payload),
     )
     if group is None:
         raise NotFound("MNX-STATISTICS-0001", "그 묶음을 찾을 수 없습니다.")
@@ -242,11 +304,14 @@ def save_ensemble(
             status=422,
         )
 
-    out = _group_out(db, group, threshold=threshold)
+    # 화면과 같은 노트를 남긴다 — 같은 종류 · 방향에 다른 온도의 묶음이 있었다는 것까지.
+    out = _group_out(db, group, threshold=threshold, siblings=groups)
     item = EnsembleResult(
         material_id=material.id,
         test_type_id=group.test_type.id,
         orientation=group.orientation,
+        # **시험 온도는 묶음 열쇠라 칸에 둔다**(2026-11-15). v1.337.0 은 `curve` 안에 두었다.
+        temperature_k=group.temperature_k,
         sample_count=len(group.members),
         test_run_ids=[str(member.run.id) for member in group.members],
         result_ids=[str(member.result.id) for member in group.members],
@@ -263,6 +328,7 @@ def save_ensemble(
         material_id=item.material_id,
         test_type_key=group.test_type.key,
         orientation=item.orientation,
+        temperature_k=_ensemble_temperature(item),
         sample_count=item.sample_count,
         test_run_ids=[uuid.UUID(value) for value in item.test_run_ids],
         created_at=item.created_at,
@@ -288,12 +354,24 @@ def list_ensembles(
             material_id=item.material_id,
             test_type_key=types[item.test_type_id].key if item.test_type_id in types else "?",
             orientation=item.orientation,
+            temperature_k=_ensemble_temperature(item),
             sample_count=item.sample_count,
             test_run_ids=[uuid.UUID(value) for value in item.test_run_ids],
             created_at=item.created_at,
         )
         for item in items
     ]
+
+
+def _ensemble_temperature(item: EnsembleResult) -> float | None:
+    """남긴 통계의 시험 온도(K) — **칸을 먼저 본다.** 칸이 비었을 때만 v1.337.0 이 `curve` 안에
+    두던 키를 읽는다(마이그레이션 `b8d4f2a6c913` 이 옮겨 담았으니 대개 칸에 있다)."""
+    if item.temperature_k is not None:
+        return float(item.temperature_k)
+    value = (item.curve or {}).get("temperature_k")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
 
 
 # --- 분포 ------------------------------------------------------------------
@@ -304,16 +382,16 @@ def list_ensembles(
 
 
 def _find_group(
-    db: Session, user: User, material_id: uuid.UUID, test_type_key: str, orientation: str
+    db: Session,
+    user: User,
+    material_id: uuid.UUID,
+    test_type_key: str,
+    orientation: str,
+    temperature: str | None = None,
 ) -> tuple[object, services.Group]:
     material, groups = services.groups_for_material(db, user, material_id)
-    group = next(
-        (
-            item
-            for item in groups
-            if item.test_type.key == test_type_key and item.orientation == orientation
-        ),
-        None,
+    group = services.pick_group(
+        groups, test_type_key, orientation, services.temperature_query(temperature)
     )
     if group is None:
         raise NotFound("MNX-STATISTICS-0001", "그 묶음을 찾을 수 없습니다.")
@@ -325,6 +403,11 @@ def distributable(
     material_id: uuid.UUID,
     test_type_key: str = Query(...),
     orientation: str = Query(...),
+    temperature_k: str | None = Query(
+        default=None,
+        description="어느 온도 묶음인가(K, ±2 K). 'none' 이면 온도 미기재 묶음. 안 주면 "
+        "그 방향의 묶음이 하나일 때만 받는다(둘 이상이면 422).",
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[DistributableKeyOut]:
@@ -334,7 +417,9 @@ def distributable(
     있어야 한다 — 눌러 보고 나서 "모자랍니다" 를 받으면 무엇이 문제인지 알기
     어렵다(잠그는 이유를 함께 보이는 것, 시험 종류 편집과 같은 태도다).
     """
-    _material, group = _find_group(db, user, material_id, test_type_key, orientation)
+    _material, group = _find_group(
+        db, user, material_id, test_type_key, orientation, temperature_k
+    )
     out: list[DistributableKeyOut] = []
     for key in services.distributable_keys(group):
         values, _labels, label, unit = services.scalar_values(group, key)
@@ -355,6 +440,11 @@ def distribution_report(
     test_type_key: str = Query(...),
     orientation: str = Query(...),
     scalar_key: str = Query(...),
+    temperature_k: str | None = Query(
+        default=None,
+        description="어느 온도 묶음인가(K, ±2 K). 'none' 이면 온도 미기재 묶음. 안 주면 "
+        "그 방향의 묶음이 하나일 때만 받는다(둘 이상이면 422).",
+    ),
     bootstrap: int = Query(default=distributions.BOOTSTRAP, ge=0, le=2000),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
@@ -367,7 +457,9 @@ def distribution_report(
     `bootstrap` 을 낮추면 빨라지는 대신 p 값이 거칠어진다. 0 이면 p 를 안 낸다 —
     **화면을 넘기며 훑을 때** 쓰라고 열어 둔다. 기본값은 999 다.
     """
-    _material, group = _find_group(db, user, material_id, test_type_key, orientation)
+    _material, group = _find_group(
+        db, user, material_id, test_type_key, orientation, temperature_k
+    )
     values, labels, label, unit = services.scalar_values(group, scalar_key)
     if not any(value is not None for value in values):
         raise NotFound(
@@ -384,6 +476,7 @@ def distribution_report(
         material_id=material_id,
         test_type_key=test_type_key,
         orientation=orientation,
+        temperature_k=group.temperature_k,
         scalar_key=scalar_key,
         scalar_label=label,
         si_unit=unit,
@@ -469,6 +562,9 @@ def _pick_scalars(collected: analysis.Collected, wanted: list[str]) -> list[Anal
 @router.get("/analysis/compare", response_model=CompareOut)
 def analysis_compare(
     material_ids: list[uuid.UUID] = Query(default=[]),
+    unique: bool = Query(
+        default=False, description="같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54)."
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> CompareOut:
@@ -476,7 +572,7 @@ def analysis_compare(
 
     안 고르면 빈 표를 준다 — 전체를 자동으로 세우면 94개짜리 표가 나온다.
     """
-    collected = analysis.collect(db, user, material_ids=material_ids)
+    collected = analysis.collect(db, user, material_ids=material_ids, unique=unique)
     by_material: dict[uuid.UUID, dict[str, list[analysis.Observation]]] = {}
     names: dict[uuid.UUID, tuple[str, str]] = {}
     for one in collected.observations:
@@ -514,6 +610,7 @@ def analysis_compare(
         materials=sorted(materials, key=lambda one: one.material_name),
         scalars=_scalars(collected),
         skipped_unadopted=collected.skipped_unadopted,
+        duplicate_count=collected.duplicates,
     )
 
 
@@ -536,6 +633,9 @@ def analysis_materials(
 def analysis_distribution(
     scalar: list[str] = Query(default=[]),
     group_by: str = Query(default="family", pattern="^(family|category)$"),
+    unique: bool = Query(
+        default=False, description="같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54)."
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AnalysisDistributionOut:
@@ -545,7 +645,7 @@ def analysis_distribution(
     어떻게 흩어지나」 를 한 표에서 본다. 사업부는 여기 없다: 흩어짐은 재료의 성질이지
     누가 쟀는가의 성질이 아니다(사업부별 건수는 홈에 있다).
     """
-    collected = analysis.collect(db, user)
+    collected = analysis.collect(db, user, unique=unique)
     picked = _pick_scalars(collected, scalar)
     keys = [one.key for one in picked]
 
@@ -569,6 +669,7 @@ def analysis_distribution(
         groups=groups,
         scalars=_scalars(collected),
         skipped_unadopted=collected.skipped_unadopted,
+        duplicate_count=collected.duplicates,
     )
 
 
@@ -577,13 +678,18 @@ def analysis_spec_gap(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AnalysisSpecGapOut:
-    """선언한 값 vs 잰 값. **차이가 큰 것이 위로 온다.**
+    """선언한 값 vs **같은 온도에서** 잰 값. **차이가 큰 것이 위로 온다.**
 
     잇는 열쇠는 기준정보 항목의 `measured_key` 다 — 선언은 항목 이름(`탄성계수`)이고
     잰 값은 처리 결과의 스칼라 키(`youngs_modulus`)라, 항목이 「우리가 재는 값」 으로
     그 키를 들고 있다. 전에는 라벨 문자열로 이었는데(2026-09-05 점검) 용어를 개명하거나
     플러그인이 라벨을 바꾸면 오류 없이 「매칭 안 됨」 으로 빠졌다. 키가 없는 항목은
     전처럼 라벨로 잇는다 — 못 견주는 항목은 `unmatched_items` 로 돌려준다.
+
+    **온도를 맞춘다**(2026-11-15, `analysis.match_declared`). 선언 점의 온도 ±2 K 안의 잰 값만
+    견주고, 상온 선언이면 시험 온도 미기재 값도 넣어 그 수를 센다. 전에는 그 재료의 모든
+    온도의 잰 값 평균과 견줘, 23 ℃ · 80 ℃ 가 섞인 평균이 선언과의 차이로 섰다. 그 온도의 잰
+    값이 없으면 줄은 「견줄 잰 값 없음」(평균 · 차이 `null`)으로 맨 아래에 남는다.
     """
     collected = analysis.collect(db, user)
     measured: dict[tuple[uuid.UUID, str], list[analysis.Observation]] = {}
@@ -604,17 +710,8 @@ def analysis_spec_gap(
     for material in materials:
         for declared in material.declared_properties or []:
             item = str(declared.get("item") or "").strip()
-            points = declared.get("points") or []
+            points = [one for one in declared.get("points") or [] if isinstance(one, dict)]
             if not item or not points:
-                continue
-            # 온도가 여럿이면 **상온에 가장 가까운 점**을 견준다. 시험은 대개
-            # 상온이고, 400 도 값과 견주면 차이가 재료가 아니라 온도의 것이 된다.
-            point = min(
-                points,
-                key=lambda one: abs(float(one.get("temperature_k") or 293.15) - 293.15),
-            )
-            declared_si = point.get("value_si")
-            if not isinstance(declared_si, int | float) or declared_si == 0:
                 continue
             spec = keys.get(item)
             items = (
@@ -622,27 +719,44 @@ def analysis_spec_gap(
                 if spec and spec.measured_key
                 else by_label.get((material.id, item))
             )
+            # 견줄 선언값(숫자 · 0 아님)이 없으면 전처럼 줄을 안 세운다.
+            match = analysis.match_declared(points, items or [])
+            if match is None:
+                continue
             if not items:
                 unmatched.add(item)
                 continue
-            values = [one.value for one in items]
-            mean = fmean(values)
+            values = [one.value for one in match.measured]
+            mean = fmean(values) if values else None
             rows.append(
                 SpecGapOut(
                     material_id=material.id,
                     material_name=material.record_name,
                     item=item,
-                    declared_si=float(declared_si),
+                    declared_si=match.declared_si,
                     declared_source=declared.get("source"),
                     declared_reference=declared.get("reference"),
+                    temperature_k=match.temperature_k,
                     measured_mean=mean,
                     measured_count=len(values),
-                    si_unit=items[0].si_unit,
-                    gap_ratio=(mean - float(declared_si)) / float(declared_si),
+                    measured_unknown_temperature=match.unknown_temperature,
+                    measured_other_temperature=match.other_temperature,
+                    si_unit=(match.measured or items)[0].si_unit,
+                    gap_ratio=None
+                    if mean is None
+                    else (mean - match.declared_si) / match.declared_si,
                 )
             )
     return AnalysisSpecGapOut(
-        rows=sorted(rows, key=lambda one: -abs(one.gap_ratio)),
+        # 견준 줄은 차이가 큰 차례, 「견줄 잰 값 없음」 은 그 아래에 재료 · 항목 차례.
+        rows=sorted(
+            rows,
+            key=lambda one: (
+                (0, -abs(one.gap_ratio), "", "")
+                if one.gap_ratio is not None
+                else (1, 0.0, one.material_name, one.item)
+            ),
+        ),
         unmatched_items=sorted(unmatched),
     )
 
@@ -651,11 +765,14 @@ def analysis_spec_gap(
 def analysis_trend(
     scalar: str | None = Query(default=None),
     group_by: str = Query(default="division", pattern="^(division|material|family)$"),
+    unique: bool = Query(
+        default=False, description="같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54)."
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AnalysisTrendOut:
     """해가 가며 값이 흐르는가. **해는 시험일** — 등록일로 세면 이관한 해에 몰린다."""
-    collected = analysis.collect(db, user)
+    collected = analysis.collect(db, user, unique=unique)
     key = _pick_scalar(collected, scalar)
     mine = [one for one in collected.observations if one.scalar_key == key]
 
@@ -698,6 +815,7 @@ def analysis_trend(
         series=series,
         scalars=_scalars(collected),
         skipped_unadopted=collected.skipped_unadopted,
+        duplicate_count=collected.duplicates,
     )
 
 
@@ -708,6 +826,67 @@ def analysis_coverage(
 ) -> AnalysisCoverageOut:
     """재료-시험종류 격자. **빈 칸이 다음에 할 시험이다.**"""
     return AnalysisCoverageOut.model_validate(analysis.coverage(db, user))
+
+
+@router.get("/analysis/card-items", response_model=CardItemSummaryOut)
+def analysis_card_items(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CardItemSummaryOut:
+    """카드 항목 요약 — 재료군·분류 x 카드 항목란. **어느 재료에서 무엇까지 볼 수 있나.**
+
+    점탄성·경화식·소성 표는 스칼라가 아니라서 비교·분포에 안 나온다. 줄이 재료가 아니라
+    분류라 재료가 1만이어도 응답이 분류 수만큼이다 — 재료 줄은 `/card-items/materials`,
+    칸 하나의 값은 `/card-items/cell` 이 준다(재료마다 한 장에 싣던 첫 판은 1만 개에서
+    10 MB 였다).
+    """
+    return CardItemSummaryOut.model_validate(analysis.card_item_summary(db, user))
+
+
+@router.get("/analysis/card-items/materials", response_model=CardItemRowsOut)
+def analysis_card_item_rows(
+    q: str | None = Query(default=None),
+    family: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    item: str | None = Query(default=None),
+    with_sources: bool = Query(default=False),
+    limit: int | None = Query(default=None, ge=1, le=pagination.MAX_LIMIT),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CardItemRowsOut:
+    """카드 항목 전체 — 재료 줄. **거르고 자르는 것은 서버다.**
+
+    `family`·`category` 는 요약에서 들어오는 길이고(같은 값), `item` 은 그 항목란이 **보이는**
+    재료만이다. 시험·선언만 있는 칸은 `with_sources` 일 때만 보인다 — 줄에도 열의 수에도.
+    """
+    return CardItemRowsOut.model_validate(
+        analysis.card_item_rows(
+            db,
+            user,
+            q=q,
+            family=family,
+            category=category,
+            item=item,
+            with_sources=with_sources,
+            limit=pagination.clamp_limit(limit),
+            offset=offset,
+        )
+    )
+
+
+@router.get("/analysis/card-items/cell", response_model=CardItemCellOut)
+def analysis_card_item_cell(
+    material_id: uuid.UUID = Query(),
+    item: str = Query(),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CardItemCellOut:
+    """칸 하나 — 카드마다 든 값, 그 항목란을 내는 시험의 채택 결과, 그 칸으로 갈 선언 물성.
+
+    **누를 때만 받는다** — 목록이 칸마다 값을 실으면 재료 수에 비례해 응답이 는다.
+    """
+    return CardItemCellOut.model_validate(analysis.card_item_cell(db, user, material_id, item))
 
 
 @router.get("/divisions", response_model=DivisionOverviewOut)
@@ -815,6 +994,15 @@ def overview(
     def count(query: Select[Any]) -> int:
         return int(db.scalar(select(func.count()).select_from(query.subquery())) or 0)
 
+    connectors = permissions.visible_connectors(db, user)
+    if not user.is_system_admin:
+        connectors = connectors.where(
+            PipelineConnector.workspace_id.in_(
+                select(WorkspaceMember.workspace_id).where(WorkspaceMember.user_id == user.id)
+            )
+        )
+    my_connectors = connectors.subquery()
+
     return OverviewOut(
         material_count=count(select(materials.c[0])),
         families=families,
@@ -833,6 +1021,19 @@ def overview(
         card_total=sum(by_status.values()),
         card_published=by_status.get("published", 0),
         card_draft=by_status.get("draft", 0),
+        # 그중 **확정을 부탁받은 것**(2026-10-16) — 홈이 「확정 요청 N」 으로 보낸다.
+        card_asked=count(
+            select(PropertyCard.id).where(
+                PropertyCard.material_id.in_(material_ids),
+                PropertyCard.status == "draft",
+                select(PropertyCardRemark.id)
+                .where(
+                    PropertyCardRemark.card_id == PropertyCard.id,
+                    PropertyCardRemark.kind == REMARK_PUBLISH_REQUESTED,
+                )
+                .exists(),
+            )
+        ),
         card_deprecated=by_status.get("deprecated", 0),
         materials_with_card=count(
             select(PropertyCard.material_id)
@@ -859,10 +1060,9 @@ def overview(
             if user.is_system_admin
             else None
         ),
-        # **커넥터의 가시성을 그대로 쓴다.** 여기서 범위 규칙을 새로 만들면 홈의
-        # 숫자와 커넥터 화면의 숫자가 갈리고, 그때 어느 쪽이 맞는지 알 수 없다.
         # **의뢰 목록과 같은 가시 규칙.** 받은 것은 우리 부서가 받는 쪽인 접수 대기, 낸 것은
-        # 우리 부서가 낸 쪽인 진행 중 — 시스템 관리자는 전부를 본다.
+        # 우리 부서가 낸 쪽인 진행 중 — 시스템 관리자는 전부를 본다. 보기는 이제 전원이라
+        # (ADR 0035 3단계) 「우리 부서」 로 좁히는 것은 아래 조건이 한다.
         commissions_received_waiting=count(
             select(Commission.id).where(
                 Commission.id.in_(
@@ -877,6 +1077,24 @@ def overview(
                 if not user.is_system_admin
                 else true(),
             )
+        ),
+        commissions_received_testing=count(
+            select(Commission.id).where(
+                Commission.id.in_(
+                    permissions.visible_commissions(db, user).with_only_columns(Commission.id)
+                ),
+                Commission.status == "in_progress",
+                Commission.lab_workspace_id.in_(
+                    select(WorkspaceMember.workspace_id).where(
+                        WorkspaceMember.user_id == user.id
+                    )
+                )
+                if not user.is_system_admin
+                else true(),
+            )
+        ),
+        commissions_due_soon=len(
+            commission_due.due_soon(db, today=commission_due.today()).get(user.id, [])
         ),
         commissions_mine_open=count(
             select(Commission.id).where(
@@ -895,14 +1113,18 @@ def overview(
                 else true(),
             )
         ),
+        # **커넥터의 가시성을 그대로 쓰고, 우리 부서 커넥터로 좁힌다.** 가시성 규칙을 여기서
+        # 새로 만들면 홈의 숫자와 커넥터 화면의 숫자가 갈린다. 보기는 전원이지만(ADR 0035)
+        # 이 칸은 **할 일**이라 내 부서 커넥터의 것만 센다 — 수신함의 기본 범위(`mine`)와 같다.
+        #
+        # **서브쿼리의 열로 고른다.** 전에는 `select(PipelineConnector.id)` 에
+        # `.select_from(서브쿼리)` 였는데, 그러면 SQL 이 `FROM (서브쿼리), pipeline_connectors`
+        # 로 **곱해져** 서브쿼리가 하나라도 있으면 모든 커넥터(지운 것까지)가 잡혔다 — 홈의
+        # 숫자가 조용히 부풀었다(2026-09-24, 렌더된 SQL 로 확인).
         inbox_waiting=count(
             select(PipelineInboxItem.id).where(
                 PipelineInboxItem.status.in_(("needs_specimen", "suggested")),
-                PipelineInboxItem.connector_id.in_(
-                    select(PipelineConnector.id).select_from(
-                        permissions.visible_connectors(db, user).subquery()
-                    )
-                ),
+                PipelineInboxItem.connector_id.in_(select(my_connectors.c.id)),
             )
         ),
     )

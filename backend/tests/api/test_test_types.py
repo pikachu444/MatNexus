@@ -18,17 +18,21 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.modules.tests.definitions import ensure_builtin_test_types
+from app.modules.tests.definitions import ensure_builtin_test_types, refresh_builtin_test_types
+from app.modules.tests.models import TestConditionField
+from app.modules.tests.models import TestType as TypeRow
 
 TRA = Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra"
 
-COMPRESSION: dict[str, Any] = {
-    "key": "compression",
-    "label": "압축시험",
-    "abbr": "COM",
-    "description": "단축 압축.",
+#: 사용자가 만드는 종류의 예. 압축이었는데 압축이 기본 종류가 되어(2026-10-16) 전단으로 바꿨다.
+SHEAR: dict[str, Any] = {
+    "key": "shear",
+    "label": "전단시험",
+    "abbr": "SHR",
+    "description": "단순 전단.",
     "parser_key": None,
     "channels": [
         {"key": "displacement", "label": "변위", "dimension": "length", "si_unit": "m"},
@@ -89,20 +93,20 @@ class TestCreate:
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
         """이것이 되지 않으면 '정의는 데이터' 는 말뿐이다."""
-        response = client.post("/api/test-types", json=COMPRESSION, headers=admin_headers)
+        response = client.post("/api/test-types", json=SHEAR, headers=admin_headers)
         assert response.status_code == 201, response.text
         created = response.json()
-        assert created["key"] == "compression"
+        assert created["key"] == "shear"
         assert [c["key"] for c in created["channels"]] == ["displacement", "force"]
 
         listed = client.get("/api/test-types", headers=admin_headers).json()
-        assert "compression" in {t["key"] for t in listed}
+        assert "shear" in {t["key"] for t in listed}
 
     def test_같은_키는_거절한다(
         self, client: TestClient, admin_headers: dict[str, str], tensile: None
     ) -> None:
         response = client.post(
-            "/api/test-types", json={**COMPRESSION, "key": "tensile"}, headers=admin_headers
+            "/api/test-types", json={**SHEAR, "key": "tensile"}, headers=admin_headers
         )
         assert response.status_code == 409
 
@@ -110,7 +114,7 @@ class TestCreate:
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
         response = client.post(
-            "/api/test-types", json={**COMPRESSION, "channels": []}, headers=admin_headers
+            "/api/test-types", json={**SHEAR, "channels": []}, headers=admin_headers
         )
         assert response.status_code == 422
 
@@ -119,7 +123,7 @@ class TestCreate:
     ) -> None:
         """저장은 되는데 변환할 때 터진다 — 그때는 이미 데이터가 들어온 뒤다."""
         broken = {
-            **COMPRESSION,
+            **SHEAR,
             "channels": [
                 {"key": "force", "label": "하중", "dimension": "force", "si_unit": "furlong"}
             ],
@@ -132,7 +136,7 @@ class TestCreate:
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
         broken = {
-            **COMPRESSION,
+            **SHEAR,
             "channels": [
                 {"key": "force", "label": "하중", "dimension": "force", "si_unit": "mm"}
             ],
@@ -147,7 +151,7 @@ class TestCreate:
         종류를 만들어 놓고 왜 파일이 안 읽히는지 모른다."""
         response = client.post(
             "/api/test-types",
-            json={**COMPRESSION, "parser_key": "nonexistent"},
+            json={**SHEAR, "parser_key": "nonexistent"},
             headers=admin_headers,
         )
         assert response.status_code == 422
@@ -187,7 +191,14 @@ class TestEditWithoutData:
                         "dimension": "length",
                         "si_unit": "m",
                     },
-                    {"key": "force", "label": "응력", "dimension": "stress", "si_unit": "Pa"},
+                    # `force` 는 굽힘 · 압축도 N 으로 쓴다(같은 이름은 같은 뜻) — 다른 종류가
+                    # 안 쓰는 칸으로 바꿔 본다.
+                    {
+                        "key": "specimen_width",
+                        "label": "응력",
+                        "dimension": "stress",
+                        "si_unit": "Pa",
+                    },
                 ],
                 "conditions": [],
                 "expected_revision": current_revision(client, admin_headers),
@@ -378,10 +389,12 @@ class TestEditWithData:
 
         저장 단위는 고를 수 없으므로 단위가 바뀌는 길은 **차원을 바꾸는 것**뿐이다.
         """
+        # `force` 는 굽힘 · 압축도 쓰는 이름이라 「이름 충돌」 이 먼저 막는다 — 인장만 쓰는
+        # 칸으로 바꿔 본다.
         changed = [
             {**TENSILE_CHANNELS[0]},
-            {**TENSILE_CHANNELS[1], "dimension": "stress", "si_unit": "Pa"},
-            {**TENSILE_CHANNELS[2]},
+            {**TENSILE_CHANNELS[1]},
+            {**TENSILE_CHANNELS[2], "dimension": "stress", "si_unit": "Pa"},
         ]
         response = self._put(client, admin_headers, changed)
         assert response.status_code == 409
@@ -443,45 +456,79 @@ class TestEditWithData:
     def test_안_쓰는_종류는_지울_수_있다(
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
-        client.post("/api/test-types", json=COMPRESSION, headers=admin_headers)
-        response = client.delete("/api/test-types/compression", headers=admin_headers)
+        client.post("/api/test-types", json=SHEAR, headers=admin_headers)
+        response = client.delete("/api/test-types/shear", headers=admin_headers)
         assert response.status_code == 204
         listed = client.get("/api/test-types", headers=admin_headers).json()
-        assert "compression" not in {t["key"] for t in listed}
+        assert "shear" not in {t["key"] for t in listed}
+
+    def test_지웠다_같은_key_로_다시_만들면_새_종류를_찾는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """2026-11-15 전반 점검 — key 유니크는 산 행만 본다(지운 행과 산 행이 같은 key 로
+        함께 있다). key 로 찾는 자리 열 곳이 휴지통을 안 걸러, 옛 종류를 집으면 시험 목록
+        거르기가 0건이 되고 새 형식 정의 · 레시피가 지운 종류에 붙었다."""
+        from app.shared import test_type_channels
+
+        client.post("/api/test-types", json=SHEAR, headers=admin_headers)
+        assert client.delete("/api/test-types/shear", headers=admin_headers).status_code == 204
+        assert test_type_channels.channels_of(db, "shear") is None, "지운 종류를 찾았다"
+        wider = {
+            **SHEAR,
+            "channels": [
+                *SHEAR["channels"],
+                {"key": "strain", "label": "변형률", "dimension": "strain", "si_unit": "1"},
+            ],
+        }
+        again = client.post("/api/test-types", json=wider, headers=admin_headers)
+        assert again.status_code == 201, again.text
+        assert sorted(test_type_channels.channels_of(db, "shear") or []) == [
+            "displacement",
+            "force",
+            "strain",
+        ]
+        assert sorted(test_type_channels.channels_by_key(db)["shear"]) == [
+            "displacement",
+            "force",
+            "strain",
+        ]
 
 
 class TestPermissions:
-    def test_일반_사용자는_정의를_바꿀_수_없다(
-        self, client: TestClient, db: Session, tensile: None
+    def test_일반_사용자는_남의_정의를_못_바꾸고_제_것은_만든다(
+        self, client: TestClient, db: Session, tensile: None, workspace: Any
     ) -> None:
-        from sqlalchemy import select
-
         from app.modules.accounts.models import User
         from app.modules.auth import security
-        from app.modules.workspaces.models import Workspace
+        from app.modules.workspaces.models import WorkspaceMember
 
-        workspace = db.scalar(select(Workspace))
-        db.add(
-            User(
-                email="member",
-                password_hash=security.hash_password("member-password-1"),
-                display_name="일반 사용자",
-                status="active",
-                is_system_admin=False,
-                home_workspace_id=workspace.id if workspace else None,
-            )
+        # 소속 부서가 있어야 만든다 — 정의의 등록 부서가 그것이다(ADR 0035 3단계).
+        member = User(
+            email="member",
+            password_hash=security.hash_password("member-password-1"),
+            display_name="일반 사용자",
+            status="active",
+            is_system_admin=False,
+            home_workspace_id=workspace.id,
         )
+        db.add(member)
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=workspace.id, user_id=member.id, role="member"))
         db.commit()
         token = client.post(
             "/api/auth/login", json={"email": "member", "password": "member-password-1"}
         ).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
 
-        assert (
-            client.post("/api/test-types", json=COMPRESSION, headers=headers).status_code
-            == 403
-        )
-        assert client.delete("/api/test-types/tensile", headers=headers).status_code == 403
+        # **만들기는 누구나**(ADR 0035 3단계) — 새 장비를 붙이는 사람이 관리자를 기다리지
+        # 않는다. 만든 사람이 등록자다.
+        made = client.post("/api/test-types", json=SHEAR, headers=headers)
+        assert made.status_code == 201, made.text
+        assert made.json()["access"]["registrant"] == "일반 사용자"
+        # 기본 종류(인장)는 등록자가 없다 — 자료 관리자만 고친다.
+        blocked = client.delete("/api/test-types/tensile", headers=headers)
+        assert blocked.status_code == 403, blocked.text
+        assert "자료 관리자" in blocked.json()["error"]["message"]
         # 읽기는 된다 — 업로드 폼을 그리려면 정의가 필요하다
         assert client.get("/api/test-types", headers=headers).status_code == 200
 
@@ -670,3 +717,66 @@ class Test덮어쓰기잠금:
         )
         assert made.status_code == 201, made.text
         assert made.json()["revision"] == 1
+
+
+class TestChoices:
+    """「선택」 조건의 보기 — 2026-11-28 전반 점검. 편집 창이 보기를 늘 `null` 로 보내, 라벨만
+    고쳐 저장해도 DMA 「변형 모드」 의 보기가 지워졌고 그 뒤로 업로드가 막혔다."""
+
+    def test_보기_없는_선택_조건은_거절한다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        broken = {
+            **SHEAR,
+            "conditions": [
+                {"key": "mode", "label": "모드", "value_type": "choice", "choices": None}
+            ],
+        }
+        refused = client.post("/api/test-types", json=broken, headers=admin_headers)
+        assert refused.status_code == 422
+        assert "보기" in refused.json()["error"]["message"]
+
+    def test_보기와_차례를_돌려준다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        made = client.post(
+            "/api/test-types",
+            json={
+                **SHEAR,
+                "sort_order": 70,
+                "conditions": [
+                    {
+                        "key": "mode",
+                        "label": "모드",
+                        "value_type": "choice",
+                        "choices": [" 인장", "전단", "인장", ""],
+                    }
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        listed = current_definition(client, admin_headers, "shear")
+        assert listed["sort_order"] == 70
+        assert listed["conditions"][0]["choices"] == ["인장", "전단"]
+
+    def test_배포가_잃은_기본_보기를_되살린다(self, db: Session) -> None:
+        ensure_builtin_test_types(db)
+        db.commit()
+        dma = db.scalar(select(TypeRow).where(TypeRow.key == "dma_sweep"))
+        assert dma is not None
+        field = db.scalar(
+            select(TestConditionField).where(
+                TestConditionField.test_type_id == dma.id,
+                TestConditionField.key == "deformation_mode",
+            )
+        )
+        assert field is not None and field.choices
+        kept = list(field.choices)
+        field.choices = None
+        db.commit()
+
+        assert "dma_sweep" in refresh_builtin_test_types(db)
+        db.commit()
+        db.refresh(field)
+        assert field.choices == kept

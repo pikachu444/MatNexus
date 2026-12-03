@@ -27,6 +27,8 @@
 import { useEffect, useState } from 'react'
 import { Plus, Ruler, Trash2 } from 'lucide-react'
 
+import { StandardDefaultsEditor } from '@/modules/processing/StandardDefaultsEditor'
+import type { StandardDefaults } from '@/modules/processing/StandardDefaultsEditor'
 import { SpecimenFieldsDialog } from '@/modules/vocabulary/SpecimenFieldsDialog'
 import { vocabularyApi } from '@/modules/vocabulary/api'
 import type {
@@ -95,6 +97,17 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
    * 파트가 셋뿐이고 나머지는 전부 비율이거나 장비 위임이다.
    */
   const [checks, setChecks] = useState<RatioCheck[]>(term.ratio_checks ?? [])
+  /**
+   * 이 규격의 시편을 **어떻게 처리하는가**(2026-10-16) — D790 은 탄성률을 접선으로, ISO 178 은
+   * 현으로. 처리 화면이 시편의 규격을 보고 기본 순서를 이것으로 채운다.
+   *
+   * **고쳤을 때만 보낸다.** 서버는 통째로 갈아 끼우므로, 안 건드린 채 보내면 그사이 다른
+   * 사람이 고친 것을 이 창이 연 시점의 값으로 되돌린다.
+   */
+  const [processing, setProcessing] = useState<StandardDefaults>(
+    (term.processing_defaults ?? {}) as StandardDefaults
+  )
+  const [processingTouched, setProcessingTouched] = useState(false)
 
   useEffect(() => {
     const shown: Record<string, string> = {}
@@ -118,6 +131,8 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
    * 만들면 된다.
    */
   async function choose(shape: CrossSection) {
+    // 칸을 못 읽은 채 보내면 이 규격의 칸이 새 칸만 남는다 — 단추도 잠겨 있다(2026-10-04).
+    if (!fields.data) return
     const missing = shape.needs.filter((need) => !rows.some((field) => field.key === need.key))
     if (missing.length === 0) {
       setCrossSection(shape.key)
@@ -157,11 +172,16 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
   }
 
   async function save() {
+    // **칸을 못 읽었으면 저장하지 않는다**(2026-10-04). 서버는 치수를 통째로 갈아 끼운다 —
+    // 칸이 오기 전이나 못 읽은 채 `attributes: {}` 를 보내면 이 규격의 공칭 치수가 전부
+    // 지워졌다. 단추도 잠겨 있다.
+    const loaded = fields.data
+    if (!loaded) return
     setBusy(true)
     setError(null)
     try {
       const attributes: Record<string, number | string> = {}
-      for (const field of fields.data ?? []) {
+      for (const field of loaded) {
         if (!isNumber(field)) {
           const text = (draft[field.key] ?? '').trim()
           if (text) attributes[field.key] = text
@@ -176,6 +196,13 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
           attributes,
           // 빈 문자열이면 뗀다 — 그러면 옛 규칙(폭 곱하기 두께)으로 돈다.
           cross_section: crossSection ?? '',
+          ...(processingTouched
+            ? {
+                processing_defaults: processing as NonNullable<
+                  Parameters<typeof vocabularyApi.update>[2]['processing_defaults']
+                >,
+              }
+            : {}),
         })
       )
     } catch (caught) {
@@ -201,6 +228,8 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
   }
 
   const rows = fields.data ?? []
+  /** 칸을 읽었나. **못 읽었으면 저장 · 식 고르기를 잠근다** — 둘 다 통째로 갈아 끼운다. */
+  const ready = fields.data !== null
   /** 비를 잴 수 있는 칸은 숫자 칸뿐이다. */
   const numbers = rows.filter(isNumber)
 
@@ -314,7 +343,7 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
                 size="sm"
                 variant={crossSection === shape.key ? 'default' : 'outline'}
                 className="h-7 text-xs"
-                disabled={busy}
+                disabled={busy || !ready}
                 title={shape.help ?? undefined}
                 onClick={() => void choose(shape)}
               >
@@ -444,6 +473,19 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
           </div>
         </div>
 
+        {/* **처리 방법도 규격의 것이다**(2026-10-16). 처리 단계는 규격 이름을 모른다 —
+            탄성률을 현으로 잴지 접선으로 잴지, 몇 번째 하중 구간을 쓸지는 여기 적는다. */}
+        <div className="space-y-1.5">
+          <Label className="text-xs">처리 기본값</Label>
+          <StandardDefaultsEditor
+            value={processing}
+            onChange={(next) => {
+              setProcessing(next)
+              setProcessingTouched(true)
+            }}
+          />
+        </div>
+
         {/* **칸이 모자라면 여기서 바로 더한다.** "이 규격은 환봉이라 직경이
             필요한데" 는 규격을 적다가 나오는 말이다. */}
         <Button
@@ -460,7 +502,11 @@ export function SpecimenStandardDialog({ slug, term, onClose, onSaved }: Props) 
           <Button variant="outline" onClick={onClose}>
             닫기
           </Button>
-          <Button onClick={() => void save()} disabled={busy}>
+          <Button
+            onClick={() => void save()}
+            disabled={busy || !ready}
+            title={ready ? undefined : '칸을 읽은 뒤에 저장할 수 있습니다 — 못 읽은 채 저장하면 치수가 지워집니다.'}
+          >
             저장
           </Button>
         </DialogFooter>

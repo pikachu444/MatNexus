@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.modules.trash import services
@@ -147,6 +148,61 @@ class Test되살린다:
         ).json()
         assert [one for one in alive if one["id"] == made["specimen"]["id"]]
 
+    def test_따로_먼저_지운_것은_함께_돌아오지_않는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """**함께 지운 것만** 돌아온다(2026-10-20 검토). 잘못 올린 시편을 먼저 치우고 나중에
+        재료를 통째로 지웠다 되살리면, 치웠던 시편까지 살아났다 — 「그 아래 지워진 것 전부」 를
+        봤기 때문이다. 영영 지울 때는 아래 전부를 가져가야 한다(남으면 FK 가 막는다)."""
+        made = _tree(client, admin_headers)
+        early = client.post(
+            f"/api/samples/{made['sample']['id']}/specimens",
+            json={"orientation": "TD", "seq_no": 2},
+            headers=admin_headers,
+        ).json()
+        assert client.delete(
+            f"/api/specimens/{early['id']}", headers=admin_headers
+        ).status_code in (
+            200,
+            204,
+        )
+        gone = client.post(
+            f"/api/materials/{made['material']['id']}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        assert gone.status_code == 200, gone.text
+        material = next(
+            row for row in _trash(client, admin_headers) if row["id"] == made["material"]["id"]
+        )
+        assert material["below"].get("시편") == 1
+
+        back = client.post(
+            f"/api/trash/material/{made['material']['id']}/restore", headers=admin_headers
+        )
+        assert back.status_code == 200, back.text
+        assert back.json()["counts"].get("시편") == 1
+        alive = {
+            one["id"]
+            for one in client.get(
+                f"/api/samples/{made['sample']['id']}/specimens", headers=admin_headers
+            ).json()
+        }
+        assert made["specimen"]["id"] in alive and early["id"] not in alive
+        assert [row for row in _trash(client, admin_headers) if row["id"] == early["id"]]
+
+        # 다시 통째로 지우고 영영 지우면 — 먼저 지운 시편까지 가져간다.
+        client.post(
+            f"/api/materials/{made['material']['id']}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        purged = client.delete(
+            f"/api/trash/material/{made['material']['id']}?confirm=true", headers=admin_headers
+        )
+        assert purged.status_code == 200, purged.text
+        assert not [row for row in _trash(client, admin_headers) if row["id"] == early["id"]]
+
     def test_이름이_이미_차_있으면_막는다(
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
@@ -195,6 +251,91 @@ class Test되살린다:
             f"/api/trash/material/{made['material']['id']}/restore", headers=admin_headers
         )
         assert response.status_code == 409, response.text
+
+
+class Test파일이_정리된_시험:
+    """보존기간이 지나 저장소 정리가 파일을 치운 시험 — **막지 않고 알린다**(2026-11-15).
+
+    정리 잡(`tests.services.cleanup_storage`)은 행을 남기고 `source_path` 를 비운다. 그 시험을
+    되살리면 곡선 없는 「읽힘」 시험이 돌아오는데, 휴지통은 아무 말이 없었다.
+    """
+
+    def _runs(
+        self, client: TestClient, db: Session, headers: dict[str, str]
+    ) -> tuple[dict[str, Any], Any, Any]:
+        """시편 하나에 시험 둘 — 하나는 파일이 그대로, 하나는 정리된 것(`source_path` 빔)."""
+        from app.modules.materials.models import Specimen
+        from app.modules.tests.definitions import ensure_builtin_test_types
+        from app.modules.tests.models import TestRun, TestType
+
+        ensure_builtin_test_types(db)
+        made = _tree(client, headers)
+        tensile = db.scalar(select(TestType).where(TestType.key == "tensile"))
+        assert tensile is not None
+        specimen = db.get(Specimen, uuid.UUID(made["specimen"]["id"]))
+        assert specimen is not None
+        kept, cleaned = (
+            TestRun(
+                workspace_id=specimen.workspace_id,
+                specimen_id=specimen.id,
+                test_type_id=tensile.id,
+                seq_no=seq,
+                record_name=f"CLEANED_{seq}",
+                source_path=path,
+                source_filename="a.tra",
+                status="parsed",
+            )
+            for seq, path in ((1, "2026/10/x/source/a.tra"), (2, None))
+        )
+        db.add_all([kept, cleaned])
+        db.commit()
+        return made, kept, cleaned
+
+    def test_목록과_되살리기가_정리된_시험_수를_말한다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        made, _, _ = self._runs(client, db, admin_headers)
+        gone = client.post(
+            f"/api/materials/{made['material']['id']}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        assert gone.status_code == 200, gone.text
+
+        row = next(
+            one for one in _trash(client, admin_headers) if one["id"] == made["material"]["id"]
+        )
+        assert row["files_cleaned"] == 1
+        assert row["notice"] and "파일이 정리된 시험 1건" in row["notice"]
+        assert row["blocked"] is None, "막지 않는다 — 알리기만 한다"
+
+        back = client.post(
+            f"/api/trash/material/{made['material']['id']}/restore", headers=admin_headers
+        )
+        assert back.status_code == 200, back.text
+        assert back.json()["counts"].get("시험") == 2
+        assert back.json()["files_cleaned"] == 1
+        assert "곡선 없는 시험" in back.json()["notice"]
+
+    def test_시험_한_줄도_말하고_파일이_있으면_조용하다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        from datetime import UTC, datetime
+
+        _, kept, cleaned = self._runs(client, db, admin_headers)
+        now = datetime.now(UTC)
+        kept.deleted_at = now
+        cleaned.deleted_at = now
+        db.commit()
+
+        rows = {one["id"]: one for one in _trash(client, admin_headers)}
+        assert rows[str(cleaned.id)]["files_cleaned"] == 1
+        assert rows[str(kept.id)]["files_cleaned"] == 0
+        assert rows[str(kept.id)]["notice"] is None
+
+        back = client.post(f"/api/trash/test_run/{kept.id}/restore", headers=admin_headers)
+        assert back.status_code == 200, back.text
+        assert back.json()["files_cleaned"] == 0 and back.json()["notice"] is None
 
 
 class Test영영_지운다:
@@ -433,6 +574,58 @@ class TestPurgeMany:
         assert [
             row for row in _trash(client, admin_headers) if row["id"] == dead["specimen"]["id"]
         ], "터졌는데 앞엣것이 지워져 있다"
+
+    def test_파일은_커밋_뒤에만_지운다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin: Any,
+        admin_headers: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """2026-11-15 전반 점검 — 영구 삭제가 파일을 그 자리에서 지워, 뒤에서 터져 롤백되면
+        행은 휴지통에 그대로인데 원본 · 곡선 파일은 없었다. 되살려도 곡선을 못 여는 시험이
+        된다."""
+        from app.modules.materials.models import Specimen
+        from app.modules.tests.definitions import ensure_builtin_test_types
+        from app.modules.tests.models import TestRun, TestType
+        from app.shared import filestore
+
+        ensure_builtin_test_types(db)
+        made = _tree(client, admin_headers)
+        tensile = db.scalar(select(TestType).where(TestType.key == "tensile"))
+        assert tensile is not None
+        specimen = db.get(Specimen, uuid.UUID(made["specimen"]["id"]))
+        assert specimen is not None
+        run = TestRun(
+            workspace_id=specimen.workspace_id,
+            specimen_id=specimen.id,
+            test_type_id=tensile.id,
+            seq_no=1,
+            record_name="PURGE_FILES",
+            source_path="2026/11/x/source/a.tra",
+            source_filename="a.tra",
+        )
+        db.add(run)
+        db.commit()
+        client.post(
+            f"/api/materials/{made['material']['id']}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        removed: list[str] = []
+        monkeypatch.setattr(filestore, "delete_dir", removed.append)
+
+        services.purge(db, "material", uuid.UUID(made["material"]["id"]), actor=admin)
+        assert removed == [], "커밋 전에 파일을 지웠다"
+        db.rollback()
+        services.remove_files(db)  # 롤백 뒤에는 적어 둔 것도 없어야 한다
+        assert removed == [], "롤백됐는데 파일을 지웠다"
+
+        services.purge(db, "material", uuid.UUID(made["material"]["id"]), actor=admin)
+        db.commit()
+        services.remove_files(db)
+        assert "2026/11/x/source" in removed
 
     def test_로그인_없이는_못_지운다(self, client: TestClient) -> None:
         response = client.post(

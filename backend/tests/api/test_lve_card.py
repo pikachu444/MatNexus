@@ -28,14 +28,22 @@ TRUE_STRAIN_PLATEAU_PA = 1.20e9
 
 
 def _adopted_sweep(
-    client: TestClient, db: Session, headers: dict[str, str], sample_id: str
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    sample_id: str,
+    conditions: str = "{}",
 ) -> str:
     specimen = client.post(
         f"/api/samples/{sample_id}/specimens", json={"orientation": "NA"}, headers=headers
     ).json()
     created = client.post(
         "/api/test-runs",
-        data={"specimen_id": specimen["id"], "test_type": "dma_sweep", "conditions": "{}"},
+        data={
+            "specimen_id": specimen["id"],
+            "test_type": "dma_sweep",
+            "conditions": conditions,
+        },
         files={"file": (STRAIN_SWEEP.name, STRAIN_SWEEP.read_bytes())},
         headers=headers,
     ).json()
@@ -151,6 +159,255 @@ class Test카드가_선다:
         assert body["blocks"]["lve"]["values"]["sample_count"] == 1
         assert "coefficient_of_variation" not in body["blocks"]["lve"]["values"]
         assert any("한 건의 값" in line for line in body["source"]["notes"])
+        # 변형 모드를 안 적었으면 E′ 로 봤다고 말한다 — 전단이었다면 3 배 무른 카드다.
+        assert any("변형 모드가 안 적힌" in line for line in body["source"]["notes"])
+
+    def test_전단_모드로_잰_G_는_E_로_옮겨_담는다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        sample: dict[str, Any],
+    ) -> None:
+        """덱은 카드의 E 와 ν 로 G = E/2(1+ν) 를 만든다. 전단으로 잰 G′ 를 그대로 E 칸에
+        두면 2(1+ν) 로 한 번 더 나뉘어 고무가 약 3 배 무르게 나갔다."""
+        _adopted_sweep(
+            client, db, admin_headers, sample["id"], '{"deformation_mode": "전단 샌드위치"}'
+        )
+        made = client.post(
+            "/api/fitting/cards/lve",
+            json={
+                "material_id": sample["material_id"],
+                "test_type_key": "dma_sweep",
+                "orientation": "NA",
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        body = made.json()
+        expected = TRUE_STRAIN_PLATEAU_PA * 2 * (1 + 0.49)
+        assert body["blocks"]["lve"]["values"]["youngs_modulus"] == pytest.approx(
+            expected, rel=0.02
+        )
+        elastic = body["blocks"]["elastic"]["values"]
+        assert elastic["youngs_modulus"] == pytest.approx(expected, rel=0.02)
+        # 덱이 다시 만드는 G 가 잰 값이다.
+        shear = elastic["youngs_modulus"] / (2 * (1 + elastic["poisson_ratio"]))
+        assert shear == pytest.approx(TRUE_STRAIN_PLATEAU_PA, rel=0.02)
+        assert any("전단 모드(전단 샌드위치)" in line for line in body["source"]["notes"])
+
+    def test_전단_채널_진폭_스윕도_카드가_E_로_옮겨_담는다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        sample: dict[str, Any],
+    ) -> None:
+        """레오미터 진폭 스윕(채널이 G′) — 「선형점탄성 탄성률」 단계가 E′ 채널만 받아 안 떴고,
+        카드의 전단 분기에 닿을 길이 없었다(2026-10-20 검토)."""
+        from app.modules.tests.legacy_profiles import TA_DMA850_DEFINITION
+
+        channels = [
+            ("shear_storage_modulus", "저장 전단 탄성률", "stress", "Pa", True),
+            ("shear_loss_modulus", "손실 전단 탄성률", "stress", "Pa", False),
+            ("oscillation_strain", "진동 변형률", "strain", "1", True),
+            ("temperature", "온도", "temperature", "K", False),
+            ("frequency", "주파수", "frequency", "Hz", False),
+            ("angular_frequency", "각주파수", "angular_frequency", "rad/s", False),
+        ]
+        made = client.post(
+            "/api/test-types",
+            json={
+                "key": "rheometer_amp",
+                "label": "레오미터 진폭 스윕",
+                "abbr": "AMP",
+                "channels": [
+                    {
+                        "key": key,
+                        "label": label,
+                        "dimension": dimension,
+                        "si_unit": unit,
+                        "is_required": required,
+                    }
+                    for key, label, dimension, unit, required in channels
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        columns = {
+            **TA_DMA850_DEFINITION["columns"],
+            "Storage modulus": {"channel": "shear_storage_modulus"},
+            "Loss modulus": {"channel": "shear_loss_modulus"},
+        }
+        tables = {
+            key: value
+            for key, value in TA_DMA850_DEFINITION["tables"].items()
+            if key != "master_curve"
+        }
+        profile = client.post(
+            "/api/formats",
+            json={
+                "key": "ares_amp",
+                "label": "레오미터 진폭(시험)",
+                "test_type_key": "rheometer_amp",
+                "definition": {**TA_DMA850_DEFINITION, "columns": columns, "tables": tables},
+            },
+            headers=admin_headers,
+        )
+        assert profile.status_code == 201, profile.text
+        steps = client.get(
+            "/api/processing/steps",
+            params={"test_type": "rheometer_amp"},
+            headers=admin_headers,
+        ).json()
+        assert "dma.lve_modulus" in {one["id"] for one in steps}
+
+        specimen = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "NA"},
+            headers=admin_headers,
+        ).json()
+        created = client.post(
+            "/api/test-runs",
+            data={
+                "specimen_id": specimen["id"],
+                "test_type": "rheometer_amp",
+                "conditions": "{}",
+            },
+            files={"file": (STRAIN_SWEEP.name, STRAIN_SWEEP.read_bytes())},
+            headers=admin_headers,
+        ).json()
+        assert test_services.parse_run(db, uuid.UUID(created["id"])) == "parsed"
+        # 화면처럼 열 칸의 기본값(`storage_modulus`)을 채워 보낸다.
+        stored = client.post(
+            "/api/processing/results",
+            json={
+                "test_run_id": created["id"],
+                "steps": [
+                    {"plugin": "dma.lve_modulus", "options": {"storage": "storage_modulus"}}
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert stored.status_code == 201, stored.text
+        notes = [line for stage in stored.json()["stages"] for line in stage["notes"]]
+        assert any("전단 채널(G′)" in one for one in notes)
+        client.post(
+            f"/api/processing/results/{stored.json()['id']}/adopt", headers=admin_headers
+        )
+
+        card = client.post(
+            "/api/fitting/cards/lve",
+            json={
+                "material_id": sample["material_id"],
+                "test_type_key": "rheometer_amp",
+                "orientation": "NA",
+            },
+            headers=admin_headers,
+        )
+        assert card.status_code == 201, card.text
+        expected = TRUE_STRAIN_PLATEAU_PA * 2 * (1 + 0.49)
+        assert card.json()["blocks"]["lve"]["values"]["youngs_modulus"] == pytest.approx(
+            expected, rel=0.02
+        )
+
+    def test_전단과_다른_모드가_섞이면_막는다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        sample: dict[str, Any],
+    ) -> None:
+        _adopted_sweep(
+            client, db, admin_headers, sample["id"], '{"deformation_mode": "비틀림"}'
+        )
+        _adopted_sweep(client, db, admin_headers, sample["id"], '{"deformation_mode": "인장"}')
+        made = client.post(
+            "/api/fitting/cards/lve",
+            json={
+                "material_id": sample["material_id"],
+                "test_type_key": "dma_sweep",
+                "orientation": "NA",
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 422, made.text
+        assert made.json()["error"]["code"] == "MNX-FITTING-0013"
+
+    def test_전단_모드인데_푸아송비가_없으면_막는다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        sample: dict[str, Any],
+    ) -> None:
+        cleared = client.patch(
+            f"/api/materials/{sample['material_id']}",
+            json={"poisson_ratio": None},
+            headers=admin_headers,
+        )
+        assert cleared.status_code == 200, cleared.text
+        _adopted_sweep(
+            client, db, admin_headers, sample["id"], '{"deformation_mode": "평행판"}'
+        )
+        body = {
+            "material_id": sample["material_id"],
+            "test_type_key": "dma_sweep",
+            "orientation": "NA",
+        }
+        made = client.post("/api/fitting/cards/lve", json=body, headers=admin_headers)
+        assert made.status_code == 422, made.text
+        assert made.json()["error"]["code"] == "MNX-FITTING-0045"
+        # 카드를 만들 때 넣으면 된다.
+        made = client.post(
+            "/api/fitting/cards/lve",
+            json={**body, "poisson_ratio": 0.45},
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        assert made.json()["blocks"]["lve"]["values"]["youngs_modulus"] == pytest.approx(
+            TRUE_STRAIN_PLATEAU_PA * 2.9, rel=0.02
+        )
+
+    def test_선형_구간을_못_낸_시편은_근거_시험에서도_빠진다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        sample: dict[str, Any],
+    ) -> None:
+        """2026-11-17 — 시편 수는 뺀 뒤의 수인데 카드의 시험 목록에는 뺀 시편까지 들어 있었다.
+        덱에서 거꾸로 찾아간 사람(계보)이 쓰지 않은 시험을 근거로 읽는다."""
+        from app.modules.processing.models import ProcessingResult
+        from app.modules.tests.models import TestRun
+
+        used = _adopted_sweep(client, db, admin_headers, sample["id"])
+        dropped = _adopted_sweep(client, db, admin_headers, sample["id"])
+        # 둘째 시편의 채택 결과에서 선형 구간 값을 지운다 — 「선형 구간을 못 낸」 시편.
+        run = db.get(TestRun, uuid.UUID(dropped))
+        assert run is not None and run.adopted_result_id is not None
+        result = db.get(ProcessingResult, run.adopted_result_id)
+        assert result is not None
+        result.scalars = [
+            one
+            for one in result.scalars
+            if one.get("key") not in ("youngs_modulus", "lve_strain_limit")
+        ]
+        db.commit()
+        card = client.post(
+            "/api/fitting/cards/lve",
+            json={
+                "material_id": sample["material_id"],
+                "test_type_key": "dma_sweep",
+                "orientation": "NA",
+            },
+            headers=admin_headers,
+        )
+        assert card.status_code == 201, card.text
+        source = card.json()["source"]
+        assert source["sample_count"] == 1
+        assert source["test_run_ids"] == [used]
 
     def test_선형_구간을_안_낸_묶음이면_막는다(
         self,

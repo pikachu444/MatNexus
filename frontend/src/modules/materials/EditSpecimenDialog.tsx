@@ -46,7 +46,14 @@ import {
 } from '@/shared/components/ui/dialog'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
-import { display, formatScalar, fromDisplay, toDisplay } from '@/shared/units'
+import {
+  display,
+  formatScalar,
+  fromDisplay,
+  toDisplay,
+  unreadableMessage,
+  unreadableNumbers,
+} from '@/shared/units'
 
 interface Props {
   specimen: Specimen
@@ -74,16 +81,38 @@ function placeholderOf(field: SpecimenSize): string {
   return ''
 }
 
+/** 출처끼리의 배수. 1000배가 「1.00e+3배」 로 찍히지 않게 100배부터는 정수로 적는다. */
+function ratioText(ratio: number): string {
+  return ratio >= 100 ? String(Math.round(ratio)) : ratio.toPrecision(3)
+}
+
+/** 저장한 순간의 입력 — 그 뒤에 고쳤는지 보려고 든다. */
+interface SavedInputs {
+  orientation: string
+  standard: string
+  note: string
+  measured: Record<string, string>
+}
+
 export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) {
   const [standard, setStandard] = useState(specimen.standard ?? '')
   const [note, setNote] = useState(specimen.note ?? '')
   /** 방향. **바꾸면 이름과 번호가 다시 매겨진다** — 저장 전에 그렇게 말한다. */
   const [orientation, setOrientation] = useState(specimen.orientation)
   const [sizes, setSizes] = useState<SpecimenSizes | null>(null)
+  /** 치수를 못 읽었다 — 그러면 치수는 저장하지 않는다. */
+  const [unread, setUnread] = useState(false)
   /** 잰 값만 들고 있다. 문자열인 이유는 `Number('0.')` 이 소수점을 지우기 때문. */
   const [measured, setMeasured] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
+  /**
+   * 저장은 됐는데 단위를 확인할 것이 있다(2026-11-14) — 창을 닫지 않고 그 경고를 바로 보인다.
+   * 닫을 때 저장된 것으로 알린다(`onSaved`). **저장한 입력을 든다** — 그 뒤에 더 고치면
+   * 「저장했습니다」 는 거짓이 되고, 「저장하면 …」 안내는 이미 저장한 것을 두고 또 말한다.
+   */
+  const [savedAs, setSavedAs] = useState<SavedInputs | null>(null)
+  const savedWithWarning = savedAs !== null
 
   useEffect(() => {
     if (!open) return
@@ -91,6 +120,12 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
     setNote(specimen.note ?? '')
     setOrientation(specimen.orientation)
     setFailure(null)
+    setSavedAs(null)
+    // **앞에 연 시편의 칸을 들고 있지 않는다**(2026-10-04) — 새 값이 오기 전에 저장하면
+    // 앞 시편의 잰 값이 이 시편에 통째로 들어간다.
+    setSizes(null)
+    setMeasured({})
+    setUnread(false)
     let alive = true
     materialsApi
       .dimensions(specimen.id)
@@ -104,7 +139,9 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
         )
       })
       .catch((error: unknown) => {
-        if (alive) setFailure(error instanceof ApiError ? error.message : '치수를 읽지 못했습니다.')
+        if (!alive) return
+        setUnread(true)
+        setFailure(error instanceof ApiError ? error.message : '치수를 읽지 못했습니다.')
       })
     return () => {
       alive = false
@@ -113,6 +150,15 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    // **숫자로 못 읽는 치수가 있으면 아무것도 보내지 않는다**(2026-11-28). 전에는 그 칸만 빠진
+    // 채 잰 치수를 통째로 갈아 끼워, 그 치수가 오류 없이 지워지고 공칭으로 돌아갔다.
+    const unreadable = unreadableNumbers(
+      (sizes?.fields ?? []).map((field) => [field.label, measured[field.key] ?? ''])
+    )
+    if (unreadable.length > 0) {
+      setFailure(unreadableMessage(unreadable))
+      return
+    }
     setBusy(true)
     setFailure(null)
     try {
@@ -124,14 +170,31 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
         orientation,
       })
 
-      const values: Record<string, number> = {}
-      for (const field of sizes?.fields ?? []) {
-        const text = (measured[field.key] ?? '').trim()
-        if (text === '') continue // 빈 칸은 "안 쟀다" — 규격의 공칭이 쓰인다
-        const value = fromDisplay(Number(text), field.si_unit, field.dimension)
-        if (Number.isFinite(value)) values[field.key] = value
+      // **치수를 못 읽었으면 치수는 안 보낸다**(2026-10-04). 서버는 잰 값을 통째로 갈아
+      // 끼운다 — 읽기 전이나 읽기에 실패한 채 `{}` 를 보내면 그 시편의 잰 치수가 전부
+      // 지워졌다. 규격 · 메모 · 방향은 그대로 저장된다.
+      if (sizes) {
+        const values: Record<string, number> = {}
+        for (const field of sizes.fields) {
+          const text = (measured[field.key] ?? '').trim()
+          if (text === '') continue // 빈 칸은 "안 쟀다" — 규격의 공칭이 쓰인다
+          const value = fromDisplay(Number(text), field.si_unit, field.dimension)
+          if (Number.isFinite(value)) values[field.key] = value
+        }
+        const saved = await materialsApi.saveDimensions(specimen.id, values)
+        // **자릿수가 다른 치수가 있으면 닫지 않는다**(2026-11-14, VOC 41c) — 두께 30 µm 를 넣고
+        // 저장하면 창이 그대로 닫혀, 경고는 창을 다시 열어야 보였다.
+        if ((saved.warnings ?? []).some((one) => one.kind === 'magnitude')) {
+          // 칸은 서버가 돌려준 것으로 맞춘다 — 규격을 바꿨으면 칸이 새 규격의 것이다.
+          const shown = Object.fromEntries(
+            saved.fields.map((field) => [field.key, shownValue(field.measured, field)])
+          )
+          setSizes(saved)
+          setMeasured(shown)
+          setSavedAs({ orientation, standard, note, measured: shown })
+          return
+        }
       }
-      await materialsApi.saveDimensions(specimen.id, values)
       onSaved()
     } catch (error) {
       setFailure(error instanceof ApiError ? error.message : '저장하지 못했습니다.')
@@ -141,10 +204,22 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
   }
 
   const fields = sizes?.fields ?? []
-  const changedStandard = sizes !== null && standard !== (specimen.standard ?? '')
+  // 「저장하면 …」 은 **마지막으로 저장한 것**과 견준다 — 창을 닫기 전까지 `specimen` 은 옛 값이다.
+  const baseOrientation = savedAs?.orientation ?? specimen.orientation
+  const baseStandard = savedAs?.standard ?? specimen.standard ?? ''
+  const changedStandard = sizes !== null && standard !== baseStandard
+  const justSaved =
+    savedAs !== null &&
+    savedAs.orientation === orientation &&
+    savedAs.standard === standard &&
+    savedAs.note === note &&
+    fields.every((field) => (measured[field.key] ?? '') === (savedAs.measured[field.key] ?? ''))
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => !next && (savedWithWarning ? onSaved() : onClose())}
+    >
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>시편 수정</DialogTitle>
@@ -174,7 +249,7 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
             </div>
             {/* **저장 전에 말한다.** 방향만 골랐는데 번호까지 달라지는 것은
                 사람이 예상 못 하는 일이다. */}
-            {orientation !== specimen.orientation && (
+            {orientation !== baseOrientation && (
               <p className="text-xs text-amber-700 dark:text-amber-500">
                 저장하면 <b>이름과 번호가 다시 매겨집니다</b> — 번호는 {orientation}{' '}
                 에서 새로 받고, 이 시편의 <b>시험 이름도 함께</b> 바뀝니다.
@@ -197,10 +272,15 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
             </p>
           )}
 
-          {fields.length === 0 ? (
+          {sizes === null ? (
+            // 읽기 전 · 읽기 실패. 「칸이 없다」 고 말하면 거짓이다 — 저장해도 치수는 그대로 둔다.
+            <p className="text-muted-foreground rounded-md border p-3 text-xs">
+              {unread ? '치수를 못 읽었습니다. 저장해도 잰 치수는 그대로 둡니다.' : '치수를 읽는 중입니다…'}
+            </p>
+          ) : fields.length === 0 ? (
             <p className="text-muted-foreground rounded-md border p-3 text-xs">
               이 시편에는 치수 칸이 없습니다. <b>규격이 칸을 정합니다</b> — 규격을 고르거나,
-              기준정보 &gt; 시편 규격에서 그 규격의 치수 칸을 먼저 만드세요.
+              온톨로지 편집 &gt; 시편 규격에서 그 규격의 치수 칸을 먼저 만드세요.
             </p>
           ) : (
             <div className="space-y-2">
@@ -244,16 +324,36 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
               권장값을 주는데 장비가 못 맞추는 일이 실제로 있다(ISO 6721-4 는
               클램프 간 50~100 mm 를 권하는데 어느 DMA 장비도 그 값을 못 준다).
               막으면 실제로 잰 데이터를 못 넣고, 사람은 시스템 밖에서 일한다. */}
-          {(sizes?.warnings ?? []).length > 0 && (
+          {/* **단위를 잘못 넣은 것 같다**(2026-11-14, VOC 41c) — 규격 비율과 다른 일이라 다른
+              말로 보인다. 비율 경고 상자에 섞이면 「보고서에 적으라」 로 읽혔다. */}
+          {(sizes?.warnings ?? []).some((one) => one.kind === 'magnitude') && (
+            <div className="border-destructive/40 bg-destructive/5 rounded-md border p-2.5 text-xs">
+              <b>
+                {justSaved ? '저장했습니다 — ' : ''}단위를 확인하세요. 같은 치수가 출처마다
+                자릿수가 다릅니다.
+              </b>
+              {(sizes?.warnings ?? [])
+                .filter((one) => one.kind === 'magnitude')
+                .map((warning, index) => (
+                  <p key={index} className="mt-1">
+                    {warning.condition} — <b>{ratioText(warning.actual)}배</b> 차이
+                    {warning.help && <span className="text-muted-foreground"> · {warning.help}</span>}
+                  </p>
+                ))}
+            </div>
+          )}
+          {(sizes?.warnings ?? []).some((one) => one.kind !== 'magnitude') && (
             <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2.5 text-xs">
               <b>규격이 요구하는 비율을 벗어났습니다.</b> 저장은 됩니다 — 다만 이 조건을
               어긴 채로 쟀다는 것을 시험 보고서에 함께 적어야 재현이 됩니다.
-              {(sizes?.warnings ?? []).map((warning, index) => (
-                <p key={index} className="mt-1">
-                  {warning.condition} — 지금 <b>{warning.actual.toPrecision(3)}</b>
-                  {warning.help && <span className="text-muted-foreground"> · {warning.help}</span>}
-                </p>
-              ))}
+              {(sizes?.warnings ?? [])
+                .filter((one) => one.kind !== 'magnitude')
+                .map((warning, index) => (
+                  <p key={index} className="mt-1">
+                    {warning.condition} — 지금 <b>{warning.actual.toPrecision(3)}</b>
+                    {warning.help && <span className="text-muted-foreground"> · {warning.help}</span>}
+                  </p>
+                ))}
             </div>
           )}
 
@@ -291,8 +391,13 @@ export function EditSpecimenDialog({ specimen, open, onClose, onSaved }: Props) 
           {failure && <p className="text-destructive text-sm">{failure}</p>}
 
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>
-              취소
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={savedWithWarning ? onSaved : onClose}
+              disabled={busy}
+            >
+              {savedWithWarning ? '닫기' : '취소'}
             </Button>
             <Button type="submit" disabled={busy}>
               저장

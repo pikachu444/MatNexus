@@ -15,11 +15,21 @@
  */
 
 import { useEffect, useState } from 'react'
-import { AlertTriangle, ChevronLeft, ChevronRight, FileUp, FlaskConical, Layers, PencilLine, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react'
-import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
+import { AlertTriangle, ChevronLeft, ChevronRight, FileUp, FlaskConical, Layers, PencilLine, Plus, RefreshCw, Search, SlidersHorizontal, Star, Trash2, X } from 'lucide-react'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
 import { BatchDialog } from '@/modules/processing/BatchDialog'
 import { RUN_STATUS_LABEL, isPending, testsApi } from '@/modules/tests/api'
+import type { StandardCondition } from '@/modules/tests/api'
+import { RunSearchFields } from '@/modules/tests/RunSearchFields'
+import {
+  EMPTY_RUN_DETAIL,
+  RUN_DETAIL_KEYS,
+  runDetailCount,
+  runDetailQuery,
+  sameRunDetail,
+} from '@/modules/tests/runSearch'
+import type { RunDetail } from '@/modules/tests/runSearch'
 import { UploadDialog } from '@/modules/tests/UploadDialog'
 import { fetchAll } from '@/shared/api/paging'
 import { AddToBasket } from '@/shared/components/AddToBasket'
@@ -33,6 +43,7 @@ import {
 } from '@/shared/components/ColumnFilter'
 import { Stamp } from '@/shared/components/Stamp'
 import { PageHeader } from '@/shared/components/PageHeader'
+import { MatchBadge, SearchModeToggle } from '@/shared/components/SearchMode'
 import { BulkEditDialog } from '@/modules/tests/BulkEditDialog'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { Badge } from '@/shared/components/ui/badge'
@@ -50,6 +61,8 @@ import { useResource } from '@/shared/hooks/useResource'
 import { ROW_FOCUS_STYLE, useRowFocus } from '@/shared/hooks/useRowFocus'
 import { useRowSelection } from '@/shared/hooks/useRowSelection'
 import { useSort } from '@/shared/hooks/useSort'
+import { isSearchMode } from '@/shared/searchModes'
+import type { SearchMode } from '@/shared/searchModes'
 
 const POLL_MS = 3000
 
@@ -70,11 +83,9 @@ const PAGE_SIZES = [50, 100, 200, 'all'] as const
 type PageSize = (typeof PAGE_SIZES)[number]
 
 export default function TestRunsPage() {
-  const { slug } = useParams<{ slug?: string }>()
   // 지금 이 목록의 주소. 상세로 넘겨 「뒤로」 가 여기로 돌아오게 한다.
-  const { pathname } = useLocation()
+  const { pathname, search: here } = useLocation()
   const [uploading, setUploading] = useState(false)
-  // 사이드바가 '부서' 라고 말하는 화면이므로 그 부서 것만 보여 준다.
   const [size, setSize] = useState<PageSize>(PAGE_SIZES[0])
   const [offset, setOffset] = useState(0)
   const all = size === 'all'
@@ -84,6 +95,10 @@ export default function TestRunsPage() {
   // 보내는데 그것을 안 읽으면 거르개 없는 전체 목록이 뜬다 — 누른 사람은 그 숫자가
   // 가리킨 것을 다시 찾아야 하고, 단추가 안 먹은 것처럼 보인다.
   const [askedIn] = useSearchParams()
+  // **그 부서가 올린 시험만** — `?workspace=<부서>`. 전에는 주소가 `/w/<부서>/tests` 였고
+  // 부서는 상단 선택기가 정했다(ADR 0035 3단계에서 걷었다). 거르기는 그대로 남는다 —
+  // 옛 주소도 이리로 온다.
+  const slug = askedIn.get('workspace') ?? undefined
   // **워크벤치에서 담으러 왔나.** 그 사람은 고르는 순간 담기 창이 떠야 한다 —
   // 평소에는 단추만 선다(체크만 해도 창이 뜨면 지우기·일괄 수정을 방해한다).
   const collecting = askedIn.get('collect') === 'test_run'
@@ -94,8 +109,11 @@ export default function TestRunsPage() {
     const asked: Record<string, string | undefined> = {}
     const status = askedIn.get('status')
     const material = askedIn.get('material')
+    // 의뢰 상세의 「이 의뢰의 시험」 이 `?commission=` 으로 보낸다(2026-10-03).
+    const commission = askedIn.get('commission')
     if (status) asked.status = status
     if (material) asked.material_id = material
+    if (commission) asked.commission = commission
     return asked
   })
   /**
@@ -106,6 +124,29 @@ export default function TestRunsPage() {
    * 「찾기」 를 누를 때만 간다.
    */
   const [query, setQuery] = useState('')
+  // **찾는 방식** — 전체 검색과 같은 셋(2026-09-29). 걸러진 조건(`filters`)에 산다 — 바꾸면
+  // 곧바로 다시 찾는다. 「포함」 은 서버 기본값이라 안 보낸다.
+  const mode: SearchMode = isSearchMode(filters.mode) ? filters.mode : 'contains'
+  // **상세 조건** — 시험일 · 장비 · 조건 범위. 적는 중(`draft`)과 걸린 것(`detail`)을 가른다.
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [draft, setDraft] = useState<RunDetail>(EMPTY_RUN_DETAIL)
+  const [detail, setDetail] = useState<RunDetail>(EMPTY_RUN_DETAIL)
+  // 표준 조건은 **상세 조건을 처음 열 때** 읽고 들고 있는다 — 목록만 보는 사람에게는
+  // 필요 없는 왕복이다.
+  const [standards, setStandards] = useState<StandardCondition[]>([])
+  useEffect(() => {
+    if (!detailOpen || standards.length > 0) return
+    let cancelled = false
+    testsApi
+      .standardConditions()
+      .then((rows) => {
+        if (!cancelled) setStandards(rows)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [detailOpen, standards.length])
   // 기본은 **최근 등록순.** 전에도 그랬고, 이제 다른 열로도 바꿀 수 있다.
   const { sort, handle } = useSort('created_at', {
     // **이 브라우저가 기억한다.** 계정이 아니다 — 같은 PC 를 다른 사람이
@@ -114,7 +155,16 @@ export default function TestRunsPage() {
     remember: 'runs',
     // **저장된 열이 지금도 정렬 가능한지 확인한다.** 표에서 열을 빼면
     // 서버가 422 를 내고, 그러면 그 브라우저에서만 목록이 영영 안 뜬다.
-    allowed: ['created_at', 'record_name', 'tested_at', 'operator', 'instrument', 'division', 'status'],
+    allowed: [
+      'created_at',
+      'code',
+      'record_name',
+      'tested_at',
+      'operator',
+      'instrument',
+      'division',
+      'status',
+    ],
   })
 
   const runs = useResource(
@@ -143,14 +193,28 @@ export default function TestRunsPage() {
   // 거르기 목록은 필터와 함께 안 바뀐다 — 「무엇이 있나」를 답하는 자리다.
   const facets = useResource(() => testsApi.runFacets(slug), [slug])
 
-  /** 찾기 상자가 적용한 글자. `filters` 에 섞어 두면 열 필터와 함께 흐른다. */
-  function search(text: string) {
+  /**
+   * 찾기 상자가 적용한 글자와 **상세 조건.** `filters` 에 섞어 두면 열 필터와 함께 흐른다.
+   *
+   * 상세 조건은 **옛 것을 걷고** 새로 싣는다 — 기간을 지웠는데 옛 `tested_from` 이 남으면
+   * 사람은 지운 조건에 여전히 걸려 있는 목록을 본다.
+   */
+  function search(text: string, next: RunDetail = detail) {
     setOffset(0)
     selection.clear()
+    setDetail(next)
     // 빈 글자는 **아예 안 보낸다** — `q=` 를 보내면 서버가 빈 조건으로 한 번 더
     // 훑는다. 지운 것과 안 친 것을 같게 본다.
-    setFilters((current) => ({ ...current, q: text || undefined }))
+    setFilters((current) => {
+      const kept = Object.fromEntries(
+        Object.entries(current).filter(
+          ([key]) => !(RUN_DETAIL_KEYS as readonly string[]).includes(key)
+        )
+      )
+      return { ...kept, q: text || undefined, ...runDetailQuery(next, standards) }
+    })
   }
+  const detailOn = runDetailCount(filters)
 
   /**
    * 서버가 센 줄을 거르개 선택지로 바꾼다.
@@ -219,6 +283,12 @@ export default function TestRunsPage() {
   }
   const rows = runs.data?.items ?? []
   const total = runs.data?.total ?? 0
+  /** 무엇이든 걸려 있나 — 방식(`mode`)은 조건이 아니다. */
+  const narrowed =
+    Boolean(slug) ||
+    Object.entries(filters).some(
+      ([key, value]) => key !== 'mode' && value !== undefined && value !== ''
+    )
   const truncated = all && rows.length < total
   const pending = rows.some((run) => isPending(run.status))
 
@@ -227,11 +297,10 @@ export default function TestRunsPage() {
   const [removing, setRemoving] = useState(false)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<Error | null>(null)
-  /** 읽히지 않은 시험은 처리할 곡선이 없다. 고를 수 있게 두면 전부 실패한다. */
-  const processable = rows.filter((run) => run.status === 'parsed')
-  // **고를 수 있는 줄만 넘긴다.** Shift 범위가 못 고르는 줄을 건너뛰어야 한다 —
-  // 안 그러면 범위 안의 실패한 시험까지 켜지고, 배치가 통째로 실패한다.
-  const selection = useRowSelection(processable.map((run) => run.id))
+  // **실패한 시험도 고른다**(2026-10-20). 전에는 일괄 처리만 생각해 읽힌 시험만 고르게 해서,
+  // 잘못된 옵션으로 올려 읽기에 실패한 시험을 **골라 지울 수가 없었다**(사용자 보고). 처리는
+  // 읽힌 것만 되므로 그 단추가 따로 막는다(`unreadable`).
+  const selection = useRowSelection(rows.map((run) => run.id))
   // 고를 수 있는 줄만 세는 선택과 달리, 오가는 것은 **보이는 줄 전부**다.
   const focus = useRowFocus(rows.map((run) => run.id))
   const picked = selection.picked
@@ -239,6 +308,8 @@ export default function TestRunsPage() {
   const pickedTypes = new Set(
     rows.filter((run) => picked.has(run.id)).map((run) => run.test_type_key)
   )
+  /** 고른 것 중 읽히지 않은 시험 — 처리할 곡선이 없어 일괄 처리에 넣으면 전부 실패한다. */
+  const unreadable = rows.filter((run) => picked.has(run.id) && run.status !== 'parsed').length
 
   useEffect(() => {
     if (!pending) return
@@ -251,7 +322,7 @@ export default function TestRunsPage() {
       <PageHeader
         title="시험 데이터"
         description={`장비 원본을 올리면 서버가 읽어 곡선으로 만듭니다.${
-          slug ? ` 이 부서(${slug})가 등록한 시험만 보입니다.` : ''
+          slug ? ` 부서(${slug})가 등록한 시험만 보입니다 — 전체는 주소에서 workspace 를 빼세요.` : ''
         }`}
         actions={
           <>
@@ -260,7 +331,7 @@ export default function TestRunsPage() {
               새로고침
             </Button>
             <Button variant="secondary" size="sm" asChild>
-              <Link to={slug ? `/w/${slug}/tests/upload` : '/tests/upload'}>
+              <Link to="/tests/upload">
                 <FileUp className="size-4" />
                 일괄 등록
               </Link>
@@ -273,45 +344,101 @@ export default function TestRunsPage() {
         }
       />
 
+      {/* **어느 의뢰의 시험을 보고 있는지 말한다.** 안 말하면 「시험이 왜 이것뿐이지」 가
+          된다 — 거르기가 주소에서 왔기 때문이다. */}
+      {filters.commission && (
+        <div
+          className="mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm"
+          role="status"
+        >
+          측정 의뢰의 시험만 보는 중입니다.
+          <Link className="underline" to={`/commissions/${filters.commission}`}>
+            의뢰로
+          </Link>
+          <Button size="sm" variant="ghost" onClick={() => narrow('commission', undefined)}>
+            풀기
+          </Button>
+        </div>
+      )}
+
       {/* **이름 하나로 재료·시료·시편·회차가 다 걸린다.** `record_name` 이
           그 넷을 조합해 만들어지기 때문이다(`matcore/naming.py`). 그래서 열
           필터와 성격이 다르다 — 열 필터는 「이 열이 이 값인 것」 이고, 이건
           「어디든 이 글자가 있는 것」 이다. 그래서 표 위에 따로 둔다. */}
       <form
-        className="mb-4 flex gap-2"
+        className="mb-4 space-y-2"
         onSubmit={(event) => {
           event.preventDefault()
-          search(query.trim())
+          search(query.trim(), draft)
         }}
       >
-        <div className="relative flex-1">
-          <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-          <Input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="재료 · 시편 · 시험 이름 · 원본 파일명으로 찾기"
-            className="pl-9"
-            aria-label="시험 찾기"
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[16rem] flex-1">
+            <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
+            {/* 낱말로 나눠 찾는다 — 「SECC 인장」 처럼 재료와 **시험 종류 이름**을 함께 쳐도
+                걸린다(2026-09-29). 전에는 통째로 한 글자열이라 0건이었다. */}
+            <Input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="재료 · 시편 · 시험 이름 · 번호 · 시험 종류 · 원본 파일명으로 찾기"
+              className="pl-9"
+              aria-label="시험 찾기"
+            />
+          </div>
+          <SearchModeToggle
+            mode={mode}
+            onChange={(next) => narrow('mode', next === 'contains' ? undefined : next)}
           />
-        </div>
-        {/* **지우는 길을 둔다.** 상자를 비우고 엔터를 치면 되지만, 찾은 뒤에는
-            상자에 글자가 남아 있어 「지금 걸러진 상태인가」 가 헷갈린다. */}
-        {filters.q && (
           <Button
             type="button"
-            variant="ghost"
-            onClick={() => {
-              setQuery('')
-              search('')
-            }}
+            variant={detailOn > 0 ? 'secondary' : 'ghost'}
+            aria-expanded={detailOpen}
+            onClick={() => setDetailOpen((open) => !open)}
           >
-            <X className="size-4" />
-            삭제
+            <SlidersHorizontal className="size-4" />
+            상세 조건{detailOn > 0 && ` · ${detailOn}`}
           </Button>
+          {/* **지우는 길을 둔다.** 상자를 비우고 엔터를 치면 되지만, 찾은 뒤에는
+              상자에 글자가 남아 있어 「지금 걸러진 상태인가」 가 헷갈린다. */}
+          {filters.q && (
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setQuery('')
+                search('')
+              }}
+            >
+              <X className="size-4" />
+              삭제
+            </Button>
+          )}
+          <Button type="submit" variant="secondary">
+            찾기
+          </Button>
+        </div>
+        {detailOpen && (
+          <RunSearchFields
+            value={draft}
+            onChange={setDraft}
+            standards={standards}
+            instruments={facets.data?.instruments ?? []}
+            dirty={!sameRunDetail(draft, detail)}
+            onReset={() => {
+              // **푸는 것은 곧바로 건다** — 비운 칸을 보고도 목록이 그대로면 초기화가 안 먹은
+              // 것처럼 보인다. 적용한 검색어는 그대로 둔다.
+              setDraft(EMPTY_RUN_DETAIL)
+              search(filters.q ?? '', EMPTY_RUN_DETAIL)
+            }}
+          />
         )}
-        <Button type="submit" variant="secondary">
-          찾기
-        </Button>
+        {/* **「비슷」 은 가까운 순이다.** 말하지 않으면 등록순인 줄 알고 열 정렬을 의심한다. */}
+        {mode === 'similar' && filters.q && (
+          <p className="text-muted-foreground text-xs">
+            「비슷」 은 오타·표기 흔들림과, 재료의 뜻이 가까운 시험까지 찾아 가까운 순으로
+            세웁니다 — 열 정렬은 같은 가까움 안에서만 먹습니다.
+          </p>
+        )}
       </form>
 
       {filters.q && (
@@ -345,11 +472,13 @@ export default function TestRunsPage() {
             <Button
               size="sm"
               onClick={() => setBatching(true)}
-              disabled={pickedTypes.size !== 1}
+              disabled={pickedTypes.size !== 1 || unreadable > 0}
               title={
-                pickedTypes.size === 1
-                  ? '고른 시험에 같은 처리 단계를 한 번에 겁니다'
-                  : '시험 종류가 섞여 있습니다 — 종류별로 나눠 거세요'
+                unreadable > 0
+                  ? `읽히지 않은 시험 ${unreadable}건이 섞여 있습니다 — 처리할 곡선이 없습니다`
+                  : pickedTypes.size === 1
+                    ? '고른 시험에 같은 처리 단계를 한 번에 겁니다'
+                    : '시험 종류가 섞여 있습니다 — 종류별로 나눠 거세요'
               }
             >
               <Layers className="size-4" />
@@ -367,7 +496,6 @@ export default function TestRunsPage() {
               kind="test_run"
               ids={[...picked]}
               labels={rows.filter((one) => picked.has(one.id)).map((one) => one.record_name)}
-              workspaceSlug={slug}
               auto={collecting}
             />
             {/* **올릴 때 빠뜨린 것을 나중에 채운다.** 지금까지는 사업부를
@@ -442,7 +570,16 @@ export default function TestRunsPage() {
         </p>
       )}
 
-      {!runs.loading && rows.length === 0 && (
+      {/* **거른 것과 없는 것을 가른다.** 조건에 걸려 0건인데 「등록된 시험이 없습니다」 라고
+          하면 사람은 자료가 없는 줄 알고 다시 올린다. */}
+      {!runs.loading && rows.length === 0 && narrowed && (
+        <div className="text-muted-foreground rounded-md border py-12 text-center text-sm">
+          <FlaskConical className="mx-auto mb-2 size-5 opacity-50" />
+          조건에 맞는 시험이 없습니다. 검색어나 조건을 넓혀 보세요.
+          {filters.q && mode !== 'similar' && ' 「비슷」 으로 바꾸면 오타와 재료의 뜻까지 봅니다.'}
+        </div>
+      )}
+      {!runs.loading && rows.length === 0 && !narrowed && (
         <div className="text-muted-foreground rounded-md border py-12 text-center text-sm">
           <FlaskConical className="mx-auto mb-2 size-5 opacity-50" />
           등록된 시험이 없습니다.
@@ -481,6 +618,11 @@ export default function TestRunsPage() {
                     onChange={(event) => selection.setAll(event.target.checked)}
                   />
                 </div>
+              </TableHead>
+              {/* **번호가 첫 열이다**(ADR 0043) — 이름은 옮기면 바뀌고 길어서 말로 못 전한다.
+                  번호로 찾는 것도 표 위의 찾기 상자다(시편 번호를 쳐도 그 시편의 시험). */}
+              <TableHead className={`w-24 ${FILTER_HEAD}`}>
+                <ColumnLabel sort={handle('code')}>번호</ColumnLabel>
               </TableHead>
               {/* 이름은 **표 위의 찾기 상자**가 맡는다 — `record_name` 하나로
                   재료·시료·시편·회차가 다 걸리므로 열 거르개와 성격이 다르다. */}
@@ -613,7 +755,6 @@ export default function TestRunsPage() {
                   <input
                     type="checkbox"
                     aria-label={`${run.record_name} 선택`}
-                    disabled={run.status !== 'parsed'}
                     checked={picked.has(run.id)}
                     // **`onClick` 이다.** `onChange` 이벤트에는 shiftKey 가 없다 —
                     // 브라우저가 만들어 내는 합성 이벤트라 누른 키가 안 실린다.
@@ -621,13 +762,14 @@ export default function TestRunsPage() {
                     onChange={() => {}}
                   />
                 </TableCell>
+                <TableCell className="font-mono whitespace-nowrap">{run.code}</TableCell>
                 <TableCell className="font-mono font-medium">
                   {/* **어디서 왔는지 함께 넘긴다.** 상세의 「뒤로」 가 늘 재료
                       화면으로 갔는데, 목록에서 들어온 사람은 목록으로 돌아가려
                       한다 — 20건을 훑는 중이면 재료로 튕기는 순간 자리를 잃는다. */}
                   <Link
                     to={`/test-runs/${run.id}`}
-                    state={{ from: { to: pathname, label: '시험 데이터' } }}
+                    state={{ from: { to: `${pathname}${here}`, label: '시험 데이터' } }}
                     className="hover:text-primary hover:underline"
                   >
                     {run.record_name}
@@ -635,6 +777,18 @@ export default function TestRunsPage() {
                   {run.warnings.length > 0 && (
                     <AlertTriangle className="ml-1 inline size-3 text-amber-500" />
                   )}
+                  {/* **물성 사용 보류**(VOC 60) — 채택 · 카드 · 통계에서 빠진 시험. */}
+                  {run.hold_reason && (
+                    <Badge
+                      variant="outline"
+                      className="border-destructive/50 text-destructive ml-1 text-xs"
+                      title={`물성 사용 보류 — ${run.hold_reason}`}
+                    >
+                      보류
+                    </Badge>
+                  )}
+                  {/* 「비슷」 으로 찾았을 때만 — 뜻을 재는 것은 시험이 아니라 재료다. */}
+                  <MatchBadge matched={run.matched} meaning="재료의 뜻이 가까움" />
                 </TableCell>
                 <TableCell className="font-mono">
                   {/* **재료로도 들어간다**(2026-09-05). 시험을 보다가 「이 재료가 뭐였지」 로
@@ -642,7 +796,7 @@ export default function TestRunsPage() {
                   {run.material_id ? (
                     <Link
                       to={`/materials/${run.material_id}`}
-                      state={{ from: { to: pathname, label: '시험 데이터' } }}
+                      state={{ from: { to: `${pathname}${here}`, label: '시험 데이터' } }}
                       className="hover:text-primary hover:underline"
                     >
                       {run.material_name ?? run.material_id}

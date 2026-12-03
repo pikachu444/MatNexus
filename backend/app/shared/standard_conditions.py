@@ -22,7 +22,11 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
+from functools import cache
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,124 @@ def resolve(key: str | None, *, si_unit: str | None = None) -> str | None:
         if unit_given and si_unit.strip() != one.si_unit and not celsius:  # type: ignore[union-attr]
             return None
         return one.key
+    return None
+
+
+# --- 문헌의 조건 키 ------------------------------------------------------------
+
+#: 문헌(MaterialTwin) `conditions` 에서 **단위가 키 이름에 박힌** 키 → (양, 배수, 더할 값).
+#: SI = 값 * 배수 + 더할 값. 파장은 표준 조건이 아니지만 문헌 반영이 읽는다.
+#:
+#: **세 길이 따로 읽었다**(2026-10-04 실측). 값 검색은 별칭만, 커버리지는 소문자로 접은
+#: 별칭만, 문헌 반영은 `frequency_hz` 하나만 — 같은 값의 조건이 화면마다 있다가 없었다.
+#: 주파수는 일곱 가지로 적혀 있어서(`frequency_MHz` 194 · `frequency_ghz` 68 ·
+#: `frequency_Hz` 18 …) 반영하면 그 값들의 주파수가 빠졌다. 이제 셋 다 이 표를 읽는다.
+#:
+#: **글은 읽지 않는다** — 「5 Hz」 · 「room temperature」 를 숫자로 풀면 짐작이 섞인다. 예외
+#: 하나: 대표값 순위 · 덱 각주는 「550 degC」 처럼 숫자와 단위로 시작하는 온도 글을 읽는다
+#: (`read_catalog(text=True)`).
+#: 키는 대소문자를 가린다 — SQL 의 JSON 키가 그렇고, 두 길(SQL · 파이썬)은 같은 답을 내야 한다.
+UNIT_KEYS: dict[str, tuple[str, float, float]] = {
+    "temperature_k": ("temperature", 1.0, 0.0),
+    "temperature_c": ("temperature", 1.0, 273.15),
+    "temperature_f": ("temperature", 5 / 9, 459.67 * 5 / 9),
+    "frequency_hz": ("frequency", 1.0, 0.0),
+    "frequency_Hz": ("frequency", 1.0, 0.0),
+    "freq_Hz": ("frequency", 1.0, 0.0),
+    "frequency_MHz": ("frequency", 1e6, 0.0),
+    "frequency_ghz": ("frequency", 1e9, 0.0),
+    "frequency_GHz": ("frequency", 1e9, 0.0),
+    # 각주파수(rad/s)와 분당 사이클 — Hz 는 초당 사이클이다.
+    "frequency_rad_per_s": ("frequency", 1 / (2 * math.pi), 0.0),
+    "frequency_rad_s": ("frequency", 1 / (2 * math.pi), 0.0),
+    "frequency_cpm": ("frequency", 1 / 60, 0.0),
+    # 변형률 속도 · 습도(2026-10-08 실측: strain_rate_s 2,370 · humidity_pct 998 ·
+    # relative_humidity_pct 312 · humidity_rh 272 — 셋 다 0~100 이라 % 다). 별칭이 아니라
+    # 이름에 단위가 박힌 키라 여기 둔다. reference_strain_rate_s 는 **시험 조건이 아니라
+    # 식의 기준**이라 안 넣는다 — 변형률 속도로 읽으면 JC C 의 기준 속도가 시험 속도
+    # 행세를 한다.
+    "strain_rate_s": ("strain_rate", 1.0, 0.0),
+    "humidity_pct": ("humidity", 0.01, 0.0),
+    "relative_humidity_pct": ("humidity", 0.01, 0.0),
+    "humidity_rh": ("humidity", 0.01, 0.0),
+    "wavelength_m": ("wavelength", 1.0, 0.0),
+    "wavelength_um": ("wavelength", 1e-6, 0.0),
+    "wavelength_nm": ("wavelength", 1e-9, 0.0),
+}
+
+
+@cache
+def catalog_keys(quantity: str) -> tuple[tuple[str, float, float], ...]:
+    """문헌 `conditions` 에서 이 양을 읽는 키와 환산 `(키, 배수, 더할 값)` — **앞이 이긴다.**
+
+    단위가 이름에 박힌 키가 먼저, 그다음 표준 조건의 이름 · 별칭이다(SI 로 적었다고 본다).
+    표는 모듈 상수라 한 번만 짓는다 — 물성 지도가 문헌 칸마다 · 조건마다 다시 지어, 칸 7천 개인
+    재료에서 그것만 0.9 초였다(2026-10-26, 프로파일러 기준).
+    """
+    named = [
+        (key, factor, offset)
+        for key, (of, factor, offset) in UNIT_KEYS.items()
+        if of == quantity
+    ]
+    standard = STANDARD.get(quantity)
+    plain = [
+        (alias, 1.0, 0.0)
+        for alias in ((standard.key, *standard.aliases) if standard else ())
+        if alias.isascii() and alias not in UNIT_KEYS
+    ]
+    return tuple(named + plain)
+
+
+#: **글로 적힌 온도** — 「550 degC」 · 「90 C」 · 「573 K」 · 「25 °C」 ·
+#: 「200 degC, held 30 min」. 숫자 하나에 단위 하나가 **바로 붙어 시작하는** 것만 읽는다.
+#: 범위(「20-22」 · 「-40 to 200」) · 오차(「23 +/- 2」) · 말(「room temperature」 · 「RT」)은
+#: 안 읽는다 — 숫자로 풀면 짐작이 섞인다.
+#: 단위의 C · F 는 온도 칸 안에서만 섭씨 · 화씨다(바깥에서는 C 가 쿨롱일 수도 있어 단위표가
+#: 안 받는다). 환산은 `UNIT_KEYS` 의 `temperature_c` · `temperature_f` 와 같은 수다.
+_TEMPERATURE_TEXT = re.compile(
+    r"^\s*([-+]?\d+(?:\.\d+)?)\s*(°\s*[CF]|℃|deg\s*[CF]|[CFK])(?![A-Za-z0-9])", re.IGNORECASE
+)
+_TEMPERATURE_TEXT_UNITS: dict[str, tuple[float, float]] = {
+    "c": UNIT_KEYS["temperature_c"][1:],
+    "f": UNIT_KEYS["temperature_f"][1:],
+    "k": UNIT_KEYS["temperature_k"][1:],
+}
+
+
+@cache
+def _temperature_text(text: str) -> float | None:
+    """글 하나 → K. 못 읽으면 `None`. 같은 글이 순위 비교마다 다시 오므로 기억해 둔다."""
+    found = _TEMPERATURE_TEXT.match(text)
+    if found is None:
+        return None
+    letter = found.group(2)[-1].lower()
+    factor, offset = _TEMPERATURE_TEXT_UNITS[letter]
+    return float(found.group(1)) * factor + offset
+
+
+def read_catalog(
+    conditions: dict[str, Any] | None, quantity: str, *, text: bool = False
+) -> float | None:
+    """문헌 값의 조건에서 이 양을 SI 로. **숫자로 적힌 것만** — 없으면 `None`.
+
+    `text` 를 켜면 숫자가 하나도 없을 때 **글로 적힌 온도**(「550 degC」)도 읽는다 — 온도만.
+    대표값 순위와 덱 각주가 켠다(2026-11-15): 글로 적힌 538 °C 값을 「온도 미기재」 로 쳐서
+    벌점 5 K 만 주면 상온 값 대신 대표가 됐다. 값 검색 · 커버리지 · 반영은 끈 채다 — SQL 길과
+    같은 답을 내야 한다(머리말의 `UNIT_KEYS`).
+    """
+    found = conditions or {}
+    keys = catalog_keys(quantity)
+    for key, factor, offset in keys:
+        raw = found.get(key)
+        if isinstance(raw, int | float) and not isinstance(raw, bool):
+            return float(raw) * factor + offset
+    if text and quantity == "temperature":
+        for key, _, _ in keys:
+            raw = found.get(key)
+            if isinstance(raw, str):
+                kelvin = _temperature_text(raw)
+                if kelvin is not None:
+                    return kelvin
     return None
 
 

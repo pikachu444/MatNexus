@@ -46,23 +46,28 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       why: '받는 부서를 고른다 — 측정 조직이 하나가 아니다. 부서 목록(경로 포함)은 부서 모듈의 API 다.',
     },
   ],
-  equipment: [
-    {
-      to: 'vocabulary',
-      why: '장비 유형·시험실·제조사가 기준정보 값이다. 피커를 여기서 다시 만들면 `search`·`onCreate` 를 베껴 쓰게 되고 그중 하나만 고쳐지는 날이 온다 — `VocabularyField` 가 그것을 한곳으로 모으려고 있는 부품이고(그 파일 머리말), 시험 모듈도 같은 이유로 이 예외를 쓴다.',
-    },
-    {
-      to: 'workspaces',
-      why: '**조직이 곧 부서다.** 기준정보에 조직 축을 두려다 걷어냈다(2026-09-08) — 부서가 이미 본부→팀 트리라(`Workspace.parent_id`) 축을 하나 더 두면 같은 조직이 두 목록에 쌓이고 합칠 방법이 없다. 그러면 부서를 고르는 부품도 그쪽 것을 써야 한다(`WorkspacePicker`·`WorkspaceTreeDialog`). 여기서 다시 만들면 경로 표시와 트리 펴기가 두 벌로 갈린다.',
-    },
-  ],
+  // **업무가 전용 화면을 가진다**(ADR 0058, 2026-10-04). 화면은 도메인 모듈에 살고 워크벤치는
+  // 끼우기만 한다(`workbench/views.tsx`) — 도메인 화면은 시험 id · 재료 id 를 받을 뿐 워크벤치를
+  // 모른다. 아래 셋 밖의 모듈을 부르게 되면 그 업무의 화면이 어느 모듈의 것인지부터 다시 본다.
   workbench: [
     {
       to: 'fitting',
-      why: '워크벤치는 조립만 한다(AGENTS.md). 「묶음 내보내기」 단계는 카드 목록의 그 띠(BundleBar)를 그대로 세운다 — 내보내는 일은 fitting 의 것이고, 여기서 다시 만들면 형식·단위계·manifest 안내가 두 벌로 갈린다. 바구니에 담아 둔 카드를 목록 화면에서 **다시 고르게 하지 않으려고** 이 예외를 둔다.',
+      why: '워크벤치는 조립만 한다(AGENTS.md). 「묶음 내보내기」 는 카드 목록의 그 띠(BundleBar)를, 「물성 카드 하나 만들기」 는 재료 화면의 CAE 카드 패널 · 준비도 표를, 「부품표로 한 덱에」 는 BOM 혼합 덱 본문을 그대로 세운다 — 여기서 다시 만들면 형식·단위계·카드 만들기가 두 벌로 갈린다. 바구니에 담아 둔 것을 목록 화면에서 **다시 고르게 하지 않으려고** 이 예외를 둔다.',
+    },
+    {
+      to: 'processing',
+      why: '「시험 데이터 한번에 처리하기 · 채택하기」 는 처리 모듈의 일괄 처리 본문(BatchPanel)과 채택 검토대(AdoptionBoard)를 세운다(ADR 0058). 미리보기 · 되돌리기 · 채택 규칙은 처리의 것이라, 여기서 다시 만들면 시험 목록의 일괄 처리 창과 규칙이 두 벌로 갈린다.',
+    },
+    {
+      to: 'tests',
+      why: '시험을 담는 단계는 시험 모듈의 골라 담기(RunCollector)를 세운다 — 거르기(재료 · 종류 · 처리 상태)와 상태 이름은 시험 목록의 것이다. 전에는 시험 목록 화면으로 갔다 와야 했고, 오가는 사이 거르기가 풀렸다(2026-10-04).',
     },
   ],
   vocabulary: [
+    {
+      to: 'processing',
+      why: '시편 규격이 **처리 방법**을 든다(2026-10-16) — D790 은 탄성률을 접선으로, ISO 178 은 현으로. 그 값은 처리 단계 · 옵션 · 선택지라 고치는 부품(`StandardDefaultsEditor`)은 처리 모듈의 것이고, 규격 치수 창은 자리만 내준다(아래 catalog · units 와 같은 판단). 뒤집으면 처리 화면이 기준정보 창을 알게 된다.',
+    },
     {
       to: 'catalog',
       why: '물성 항목 축에 「물성 매핑」 표가 붙는다 — 문헌 키 · 사내 항목 · 잰 값이 한 줄에 서는 표. 매핑(`property_links`)은 문헌 카탈로그의 것이라 표를 그리는 것은 catalog 의 일이고, 기준정보 화면은 그 축의 자리만 내준다(바로 아래 units 와 같은 판단). 반대로 뒤집으면 카탈로그가 기준정보 화면을 알게 된다.',
@@ -70,6 +75,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
     {
       to: 'units',
       why: '단위는 기준정보의 한 칸이다 — 사람이 폼에서 고르는 목록이라는 점에서 같은 것이라, 메뉴에 둘로 세우면 「단위가 기준정보가 아닌가」 를 묻게 된다. 다만 축은 값을 더할 수 있고 단위는 못 고쳐서(환산 계수는 이미 저장된 숫자의 뜻이다) 왼쪽 목록에서 따로 세운다. 표를 그리는 것은 units 의 일이고 기준정보 화면은 자리만 내준다.',
+    },
+    {
+      to: 'sp_core',
+      why: '「온톨로지 조회 · 편집」 의 값 옆에 「SP」 배지(ADR 0063, 2026-11-02). 이 값이 SP 의 무엇과 이어졌는지 · SP 쪽 이름 · 관계는 sp_core 의 것이라 배지와 창은 그 모듈이 그리고, 기준정보 화면은 자리만 내준다(위 catalog · units 와 같은 판단). 뒤집으면 SP 모듈이 기준정보 화면을 알게 된다.',
     },
   ],
   formulas: [
@@ -88,6 +97,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       why: '형식 프로파일이 부서 소유다 — 장비는 부서마다 다르고, 남의 부서 파일을 어떻게 읽을지는 그 부서가 안다. 만들 때 소유 부서를 골라야 하므로 부서 선택기를 쓴다.',
     },
     {
+      to: 'commissions',
+      why: '일괄 등록이 **측정 의뢰의 항목**에서 시작할 수 있다(2026-10-03) — 항목의 종류 · 조건으로 채우고, 올린 시험을 그 항목에 붙인다. 붙이는 규칙(접수된 의뢰 · 같은 시료 · 같은 종류)은 의뢰 모듈의 API 가 판정하고, 조건 변환(`itemConditions`)도 의뢰 상세와 한 벌이라 여기서 다시 적지 않는다.',
+    },
+    {
       to: 'vocabulary',
       why: '업로드 창이 장비를 기준정보로 받는다(ADR 0010). 장비 이름은 도메인 값이지 공통 부품이 아니라 shared 로 못 올리고, 기준정보 쪽은 화면을 몰라야 해서 반대로도 못 뒤집는다. 재료 모듈이 같은 이유로 기준정보를 부른다.',
     },
@@ -99,6 +112,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       to: 'viscoelastic',
       why: '시험 상세가 그 시험의 점탄성 탭을 끼워 넣는다. 겹치기는 **한 시험 안의 온도가 다른 스윕 여럿**을 고르는 일이라, 그 시험을 떠나면 무엇을 겹치는지가 사라진다. 바로 위 processing 과 같은 방향·같은 이유고 둘은 한 화면을 나눠 그린다.',
     },
+    {
+      to: 'ownership',
+      why: '**누가 고치나를 누르기 전에 말한다**(ADR 0035). 자료마다 등록자·편집 부서와 못 고치는 까닭(`access`)이 붙어 오고, 그것을 한 줄로 그리고 넘기는 창을 여는 부품은 ownership 의 것이다. 화면마다 다시 그리면 「읽기 전용」 을 말하는 방식이 갈리고, 막힌 사람이 누구에게 물을지가 화면마다 다르게 적힌다.',
+    },
   ],
   viscoelastic: [
     {
@@ -109,6 +126,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       to: 'fitting',
       why: '적합에서 물성 카드를 만드는 버튼이 Prony 결과 옆에 있어야 한다 — 계수를 보고 나서 "이걸로 카드" 가 이어지는 자리다. 카드는 fitting 의 것이라 그 API 를 부른다. 반대로 뒤집으면(fitting 이 점탄성을 앎) 경화 카드 화면이 DMA 를 알아야 하고, 새 물성마다 그 목록이 는다 — 그것이 바로 물성 블록으로 걷어낸 결합이다.',
     },
+    {
+      to: 'ownership',
+      why: '**누가 고치나를 누르기 전에 말한다**(ADR 0035). 자료마다 등록자·편집 부서와 못 고치는 까닭(`access`)이 붙어 오고, 그것을 한 줄로 그리고 넘기는 창을 여는 부품은 ownership 의 것이다. 화면마다 다시 그리면 「읽기 전용」 을 말하는 방식이 갈리고, 막힌 사람이 누구에게 물을지가 화면마다 다르게 적힌다. 대표 지정 단추도 그 판정(`canEdit`)을 읽는다(2026-11-28).',
+    },
   ],
   statistics: [
     {
@@ -117,6 +138,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
     },
   ],
   processing: [
+    {
+      to: 'ownership',
+      why: '레시피의 「권한」 창(ADR 0035 3단계). 레시피는 부서의 규격이라 등록자가 부서에 편집을 준다 — 넘기는 창은 ownership 의 것이고 재료·시험 화면과 같은 것을 연다.',
+    },
     {
       to: 'tests',
       why: '처리 결과도 곡선이라 같은 CurveChart 로 그린다. 차트를 shared 로 올리지 않은 이유: 축 라벨·단위 표기·LTTB 안내 문구가 전부 시험 도메인의 것이라, shared 로 올리면 공통이 도메인을 알게 된다.',
@@ -134,6 +159,10 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
     {
       to: 'tests',
       why: '적합 결과를 대표 곡선과 겹쳐 그린다. 겹쳐 보지 않으면 RMSE 가 작아도 항복 근처만 크게 어긋난 것을 못 본다 — 그것은 숫자가 아니라 모양으로 보인다. 통계·처리가 같은 이유로 CurveChart 를 쓴다.',
+    },
+    {
+      to: 'ownership',
+      why: '**누가 고치나를 누르기 전에 말한다**(ADR 0035). 자료마다 등록자·편집 부서와 못 고치는 까닭(`access`)이 붙어 오고, 그것을 한 줄로 그리고 넘기는 창을 여는 부품은 ownership 의 것이다. 화면마다 다시 그리면 「읽기 전용」 을 말하는 방식이 갈리고, 막힌 사람이 누구에게 물을지가 화면마다 다르게 적힌다.',
     },
   ],
   materials: [
@@ -157,6 +186,14 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       to: 'fitting',
       why: '재료 상세의 CAE 카드 탭. 카드는 재료 하나의 물성 한 벌이고, 그 입력이 바로 옆 물성 탭의 대표 곡선이다 — 다른 화면으로 보내면 근거와 결론이 떨어진다.',
     },
+    {
+      to: 'ownership',
+      why: '**누가 고치나를 누르기 전에 말한다**(ADR 0035). 자료마다 등록자·편집 부서와 못 고치는 까닭(`access`)이 붙어 오고, 그것을 한 줄로 그리고 넘기는 창을 여는 부품은 ownership 의 것이다. 화면마다 다시 그리면 「읽기 전용」 을 말하는 방식이 갈리고, 막힌 사람이 누구에게 물을지가 화면마다 다르게 적힌다.',
+    },
+    {
+      to: 'processing',
+      why: '글로벌 피팅 창의 「채택하지 않은 결과도 쓰기」(ADR 0085)가 고른 시험의 처리 결과 목록을 읽는다 — 시험마다 쓸 결과를 고르는 칸이다. 결과 목록은 처리의 것이라 그 API(`processingApi.results`)를 그대로 쓴다. 여기서 다시 부르는 길을 만들면 결과 목록의 거르기 · 순서가 두 벌로 갈린다.',
+    },
   ],
   auth: [
     {
@@ -174,6 +211,12 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
       why: '가입 승인이 곧 부서 배정이다. 승인 화면에서 부서를 고르지 못하면 승인 뒤 다른 화면에 다시 가야 한다.',
     },
   ],
+  ownership: [
+    {
+      to: 'workspaces',
+      why: '편집을 줄 부서를 고른다 — 부서 트리(경로 포함)를 아는 것은 부서 모듈이고, 넘기는 창은 그 선택기(`WorkspacePicker`)를 조립만 한다. 장비·의뢰가 같은 이유로 이 예외를 쓴다.',
+    },
+  ],
   workspaces: [
     {
       to: 'tests',
@@ -186,6 +229,32 @@ const ALLOWED: Record<string, { to: string; why: string }[]> = {
     {
       to: 'statistics',
       why: '홈 요약(`OverviewPanel`)을 조립한다. 세는 일은 전부 서버가 하고(`/statistics/overview`) 홈은 받은 숫자를 그린다 — 재료 94개를 세려고 94행을 받는 대신이다. 요약 화면이 통계 모듈에 있는 이유는 재료 목록·기준정보 축 패널과 같다: 내용이 그 도메인의 것이고 홈은 자리만 내준다.',
+    },
+  ],
+  catalog: [
+    {
+      to: 'tests',
+      why: '문헌 재료의 **합성 곡선**(덱의 「곡선 합성」 미리보기, 2026-10-03)도 곡선이라 같은 CurveChart 로 그린다. 점탄성 · 통계 · 적합이 같은 이유로 tests 를 부른다 — 차트를 두 벌 두면 축 · 확대 · 로그 눈금이 화면마다 갈린다.',
+    },
+    {
+      to: 'sp_core',
+      why: '「물성 분류」 의 분야 · 물성군 · 물성 옆에 「SP」 배지(ADR 0063, 2026-11-02). 무엇이 SP 의 무엇과 이어졌는지 · SP 쪽 이름 · 관계는 sp_core 의 것이라 배지와 창은 그 모듈이 그리고, 분류 화면은 자리만 내준다. 뒤집으면 SP 모듈이 분류 화면을 알게 된다 — 위 vocabulary → sp_core 와 같은 판단이다.',
+    },
+    {
+      to: 'ownership',
+      why: '**누가 고치나를 누르기 전에 말한다**(ADR 0035). 자료마다 등록자·편집 부서와 못 고치는 까닭(`access`)이 붙어 오고, 그것을 한 줄로 그리고 넘기는 창을 여는 부품은 ownership 의 것이다. 화면마다 다시 그리면 「읽기 전용」 을 말하는 방식이 갈리고, 막힌 사람이 누구에게 물을지가 화면마다 다르게 적힌다. 재료의 문헌 연결 · 반영 단추도 그 판정(`canEdit`)을 읽는다(2026-11-28).',
+    },
+  ],
+  metrology: [
+    {
+      to: 'guide',
+      why: '물성의 측정법 아래에 그 물성 · 규격을 다룬 **핸드북 절**을 세운다(2026-10-03, MaterialTwin 이식 4단계의 「안내서와 상호 링크」). 절을 찾는 일(본문 검색)은 핸드북 모듈의 API 다 — 여기서 다시 만들면 찾는 규칙이 두 벌이 된다. 바로 아래 guide → metrology 와 한 쌍이다.',
+    },
+  ],
+  guide: [
+    {
+      to: 'metrology',
+      why: '절 옆에 **그 절에 나오는 물성의 측정법**을 세운다(2026-10-03). 물성 목록(커버리지)은 측정법 모듈의 API 다 — 핸드북이 따로 들면 측정법에 물성이 늘었을 때 핸드북만 옛 목록을 든다. 위 metrology → guide 와 한 쌍이고, 둘은 서로의 화면으로 보내기만 한다.',
     },
   ],
 }
@@ -219,7 +288,9 @@ function walk(dir: string): string[] {
 function moduleImports(file: string): string[] {
   const source = readFileSync(file, 'utf-8')
   const found = new Set<string>()
-  for (const match of source.matchAll(/from\s+'@\/modules\/([^/']+)/g)) {
+  // **늦게 읽는 것도 센다**(`lazy(() => import('@/modules/…'))`, 2026-10-04). `from` 만 보면
+  // 동적 import 로 바꾸는 순간 경계 검사를 조용히 빠져나간다.
+  for (const match of source.matchAll(/(?:from\s+|import\(\s*)'@\/modules\/([^/']+)/g)) {
     found.add(match[1])
   }
   return [...found]
@@ -302,7 +373,8 @@ describe('모듈 경계', () => {
  * 경로와 같은 종류다 — **규율이 아니라 검사가 막는다.**
  */
 const NARROW_BY_DESIGN = new Set([
-  path.join('notices', 'NoticesPage.tsx'),
+  // 공지도 게시판이다(2026-09-24) — 목록은 표라 좁히지 않고, 한 건을 읽는 상세만 좁힌다.
+  path.join('notices', 'NoticeDetailPage.tsx'),
   path.join('notifications', 'NotificationsPage.tsx'),
   // 게시판(`VocPage`)은 표라 좁히지 않는다. 한 건을 읽는 상세만 좁힌다.
   path.join('voc', 'VocDetailPage.tsx'),
@@ -355,6 +427,28 @@ describe('본문 폭', () => {
       }
     }
     expect(offenders, '폭은 부모가 정합니다 — 화면이 뷰포트를 직접 잡지 않습니다.').toEqual([])
+  })
+
+  it('창 폭은 `sm:` 를 붙여 적는다', () => {
+    // 공용 창(`ui/dialog`)이 `sm:max-w-lg` 를 기본으로 둔다. `max-w-3xl` 만 적으면 `sm` 이상에서
+    // 그 기본에 덮여 **좁게 뜬다** — 선언 물성 편집 창이 그래서 좁았고, 입력칸이 길게 늘어져
+    // 아래의 승인 칸이 스크롤 밖에 숨었다(2026-10-04 「승인 칸이 안 생긴다」). 같은 꼴이 열두
+    // 곳 있었고, 적은 사람은 넓힌 줄 알고 넘어갔다. 옆 패널(`SheetContent`)도 같은 기본을 둔다.
+    const offenders: string[] = []
+    for (const file of walk(MODULES)) {
+      const source = readFileSync(file, 'utf-8')
+      for (const match of source.matchAll(
+        /<(?:DialogContent|SheetContent)\b[^>]*?className="([^"]*)"/g
+      )) {
+        if (/(?:^|\s)max-w-/.test(match[1])) {
+          offenders.push(`${path.relative(MODULES, file)}: ${match[1]}`)
+        }
+      }
+    }
+    expect(
+      offenders,
+      '창 폭을 `sm:` 없이 적었습니다 — 공용 창의 `sm:max-w-lg` 에 덮여 좁게 뜹니다. `sm:max-w-…` 로 적으세요.'
+    ).toEqual([])
   })
 })
 

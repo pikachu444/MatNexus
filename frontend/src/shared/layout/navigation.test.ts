@@ -102,25 +102,25 @@ describe('자리', () => {
     expect(labels.slice(0, 4)).toEqual(['재료', '시편', '시험', '물성 카드'])
   })
 
-  it('카탈로그는 전부 전역 경로다 — 하나만 부서로 좁으면 「이것뿐인가」 가 된다', () => {
-    // 시험이 `/w/<부서>/tests` 였다. 재료·시편은 다 보이는데 시험만 자기 부서
-    // 것만 보이면, 그 목록이 짧은 이유를 화면에서 알 수 없다.
-    const catalog = NAV_GROUPS.find((group) => group.title === '카탈로그')
-    for (const item of catalog?.items ?? []) {
-      expect(item.resolve, item.label).toBeUndefined()
+  it('메뉴 주소에 부서가 없다 — 「지금 부서」 를 걷었다', () => {
+    // 시험이 `/w/<부서>/tests` 였다. 재료·시편은 다 보이는데 시험만 자기 부서 것만
+    // 보이면, 그 목록이 짧은 이유를 화면에서 알 수 없었다. 3단계에서 홈·워크벤치·
+    // 부서 멤버까지 부서 주소를 걷었다(ADR 0035) — 상단 부서 선택기도 함께.
+    for (const item of NAV_GROUPS.flatMap((group) => group.items)) {
       expect(item.to, item.label).toBeTruthy()
+      expect(item.to.startsWith('/w/'), item.label).toBe(false)
     }
   })
 
-  it('고르는 사람이 기준정보를 본다 — 다만 고치는 자리는 아니다', () => {
+  it('고르는 사람이 온톨로지를 본다 — 다만 고치는 자리는 아니다', () => {
     // **막고 있던 것은 화면뿐이었다.** 서버의 읽기 엔드포인트는 이미 `current_user`
     // 다. 값을 매일 드롭다운에서 고르는 것은 멤버인데 목록을 못 보면, 찾는 값이
     // 없을 때 「아직 없다」 인지 「이름이 다르다」 인지 구별할 수 없다.
     const seen = labels(MEMBER)
-    expect(seen).toContain('기준정보')
+    expect(seen).toContain('온톨로지 조회')
     // 고치는 화면은 여전히 관리자만이다 — 이름이 달라야 어느 쪽인지 안다.
-    expect(seen).not.toContain('기준정보 편집')
-    expect(labels(ADMIN)).toContain('기준정보 편집')
+    expect(seen).not.toContain('온톨로지 편집')
+    expect(labels(ADMIN)).toContain('온톨로지 편집')
   })
 
   it('단위는 메뉴에 따로 안 선다 — 기준정보 안의 한 칸이다', () => {
@@ -145,12 +145,10 @@ describe('자리', () => {
     // **덱 정의는 장비 파일 정의 바로 다음이다**(2026-08-30). 읽는 규칙과 쓰는 규칙은
     // 짝이고, 새 솔버를 붙이는 사람은 장비 파일 정의를 만든 그 사람일 때가 많다.
     //
-    // **보유 장비가 맨 앞이다**(2026-09-08). 아래 넷은 「장비가 낸 파일이 어떻게
-    // 물성이 되는가」 인데, 그 앞에 **파일을 내는 실물 장비**가 빠져 있었다 —
-    // 「장비 파일 정의」 가 장비를 대신 가리키고 있었지만 그건 형식이지 장비가 아니다.
+    // 보유 장비가 맨 앞에 있었다(2026-09-08) — 장비 자산은 TestScope 가 정본이 되어
+    // 지웠다(2026-10-23).
     const chain = NAV_GROUPS.find((group) => group.title === '데이터 체계')
     expect(chain?.items.map((item) => item.label)).toEqual([
-      '보유 장비',
       '시험 정의',
       '장비 파일 정의',
       '해석용 물성 정의',

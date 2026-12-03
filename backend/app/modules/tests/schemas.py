@@ -11,7 +11,9 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from app.shared.access import EditAccessOut
 
 # --- 정의 -------------------------------------------------------------------
 
@@ -43,11 +45,12 @@ class TestTypeOut(BaseModel):
     key: str
     owner_workspace_slug: str | None
     owner_workspace_name: str | None
-    is_global: bool
-    """누가 만들었나. **안 보이면 왜 못 고치는지 알 수 없다.**
+    """**등록한 부서** — 권한이 아니다(ADR 0035). 비면 부서 없이 올린 것이다.
 
-    전역은 여러 부서가 함께 쓰므로 시스템 관리자만 고친다. 화면이 그 사실을
-    보여 주지 않으면 편집 버튼을 눌러 보고 403 을 받고서야 알게 된다."""
+    전에는 `is_global` 도 실었다(「전역이면 시스템 관리자만」). 받는 쪽이 그것을
+    「공식인가」 로 읽었고, 3단계에서 고칠 권한이 사람 기준이 되면서 걷었다."""
+    access: EditAccessOut | None = None
+    """**이 사람이** 고칠 수 있나, 못 하면 누구에게 — 단추를 누르기 전에 안다."""
     label: str
     abbr: str
     description: str | None
@@ -83,6 +86,9 @@ class TestTypeOut(BaseModel):
     max_upload_bytes_effective: int
     """**실제로 강제되는 값.** 저장된 값이 없으면 전역 기본값이 채워져 나간다 —
     화면이 한도를 보여 줄 때 두 곳을 보지 않게."""
+    sort_order: int = 0
+    """목록 차례. **편집 창이 그대로 돌려보낸다**(2026-11-28) — 응답에 없어 창이 늘 0 을 보내,
+    라벨만 고쳐도 종류의 차례가 맨 앞으로 바뀌었다."""
     revision: int
     """저장할 때마다 오르는 번호. **고칠 때 이 값을 그대로 돌려보내야 한다**
     (ADR 0015) — 그사이 남이 고쳤으면 서버가 409 로 막는다.
@@ -286,6 +292,8 @@ class RunFacetsOut(BaseModel):
     materials: list[RunFacetOut] = []
     """재료별 건수. `key` 는 식별자이고 `label` 이 이름이다 — 이름은 기준정보
     개명을 따라 바뀌지만 거르는 값은 안 바뀌어야 한다."""
+    instruments: list[RunFacetOut] = []
+    """장비별 건수(2026-09-29). 「이 장비로 잰 것」 을 찾으려면 상세를 하나씩 열어야 했다."""
 
 
 class SourceVersionOut(BaseModel):
@@ -315,6 +323,8 @@ class TestRunUpdateRequest(BaseModel):
     note: str | None = None
     conditions: dict[str, Any] | None = None
     condition_units: dict[str, str] = {}
+    curve_origin: str | None = None
+    """곡선 출처(measured · digitized · deck_restored · synthetic) — 안 보내면 그대로."""
 
 
 class SourceReplaceOut(BaseModel):
@@ -347,10 +357,15 @@ class TestRunOut(BaseModel):
     배치에서 무엇이 아직 안 됐는지를 하나씩 열어 봐야 아는 것은 일이 아니다."""
     adopted_result_id: uuid.UUID | None = None
     """채택된 결과. 있으면 '이 시험의 물성' 이 정해졌다는 뜻이다(ADR 0007)."""
+    code: str
+    """불변 고유 번호(ADR 0043) — 재료 `M-` · 시료 `S-` · 시편 `P-` · 시험 `T-`."""
     record_name: str
     seq_no: int
     status: str
     parse_error: str | None
+    curve_origin: str = "measured"
+    """곡선 출처 — 실측이 아니면 이 시험의 값은 잰 값이 아니다(ADR 0096, 막지는 않는다)."""
+    curve_origin_label: str = "실측"
 
     specimen_id: uuid.UUID
     specimen_name: str | None
@@ -392,6 +407,16 @@ class TestRunOut(BaseModel):
     channels: list[str]
     warnings: list[str]
     created_at: datetime
+    hold_reason: str | None = None
+    """**물성 사용 보류**의 사유 — 있으면 채택 · 카드에 못 쓰고 통계에서 빠진다(VOC 60)."""
+    held_at: datetime | None = None
+    held_by: str | None = None
+    """보류를 건 자료 관리자."""
+    access: EditAccessOut | None = None
+    """지금 이 사람이 고칠 수 있나 — 못 하면 누구에게 물으면 되는지(ADR 0035)."""
+    matched: str | None = None
+    """**「비슷」 으로 찾았을 때만** — 왜 걸렸나(`contains` · `similar` · `meaning`).
+    `meaning` 은 이 시험의 **재료**가 뜻으로 가까웠다는 뜻이다(2026-09-29)."""
 
 
 class TestSummaryOut(BaseModel):
@@ -609,6 +634,20 @@ class ConditionInput(BaseModel):
     """표준 조건 키. 비우면 서버가 `key`·별칭으로 짐작해 잇는다(`temperature`·`temp` 는
     온도로). 못 잇으면 비운 채 저장한다 — 막지 않는다."""
 
+    @model_validator(mode="after")
+    def _choice_needs_choices(self) -> ConditionInput:
+        # **보기 없는 「선택」 조건은 받지 않는다**(2026-11-28). 편집 창이 보기를 늘 `null` 로
+        # 보내, 라벨만 고쳐 저장해도 DMA 「변형 모드」 의 보기가 지워졌다 — 그 뒤로는 어떤 값도
+        # 「… 중 하나여야 합니다」 로 거절돼 업로드 · 시험 편집이 막혔다.
+        if self.value_type == "choice":
+            cleaned = [one.strip() for one in self.choices or [] if one.strip()]
+            if not cleaned:
+                raise ValueError(
+                    f"'{self.label}' 은 「선택」 조건이라 보기가 하나 이상 필요합니다."
+                )
+            self.choices = list(dict.fromkeys(cleaned))
+        return self
+
 
 class StandardConditionOut(BaseModel):
     """표준 시험 조건 한 항목 — 조건 칸 정의가 고르는 것, 값 검색이 거르는 것."""
@@ -677,7 +716,8 @@ class TestTypeCreateRequest(TestTypeSaveRequest):
     **전사에서 유일하다.** 두 부서가 같은 시험을 하면 종류를 둘로 만들 것이
     아니라 하나를 같이 써야 한다(ADR 0006)."""
     owner_workspace_slug: str | None = None
-    """누구 것으로 만들지. 비우면 전역 — **시스템 관리자만** 할 수 있다."""
+    """등록 부서. **안 보내면 내 소속 부서**, 비워서 보내면(`null`) 부서 없이 — 그것은
+    자료 관리자만(`permissions.registering_workspace`). 권한이 아니라 적어 두는 칸이다."""
 
 
 class DefinitionLocksOut(BaseModel):
@@ -708,6 +748,9 @@ class DetectOut(BaseModel):
     test_type_key: str | None
     test_type_label: str | None
     profile_key: str | None
+    profile_candidates: list[str] = []
+    """지문이 맞은 같은 종류의 형식 전부 — 우선순위 차례(2026-10-20). 둘 이상이면 자동이
+    틀릴 수 있다는 뜻이라, 화면이 사람에게 고르게 한다."""
     source: str
     """`profile` · `extension` · `none`. **무엇으로 정했는지 화면이 보여 준다** —
     자동 선택이 틀렸을 때 사람이 의심할 근거가 있어야 한다."""
@@ -759,8 +802,9 @@ class FormatProfileOut(BaseModel):
     key: str
     owner_workspace_slug: str | None
     owner_workspace_name: str | None
-    is_global: bool
-    """`NULL` 소유 = 전역. 여러 부서가 함께 쓰므로 시스템 관리자만 고친다."""
+    """**등록한 부서.** 비면 부서 없이 올린 것 — 모든 부서의 자동 추정에 든다. 권한이
+    아니다(ADR 0035): 고칠 수 있는지는 `access` 가 말한다."""
+    access: EditAccessOut | None = None
     label: str
     description: str | None
     test_type_key: str
@@ -782,12 +826,18 @@ class FormatProfileSaveRequest(BaseModel):
 
 
 class FormatProfileCreateRequest(FormatProfileSaveRequest):
-    key: str = Field(min_length=1, max_length=50, pattern=r"^[a-z][a-z0-9_]*$")
+    key: str | None = Field(
+        default=None, min_length=1, max_length=50, pattern=r"^[a-z][a-z0-9_]*$"
+    )
+    """**비워 두면 서버가 짓는다**(`fmt_1a2b3c4d`). key 는 전사에서 하나다(ADR 0035) —
+    사람이 적게 하면 옆 부서가 먼저 쓴 이름 때문에 막힌다. 파일로 옮겨 오는 것처럼
+    같은 key 를 지켜야 할 때만 준다."""
     owner_workspace_slug: str | None = None
-    """누구 것으로 만들지. `None` 이면 전역이고 **시스템 관리자만** 할 수 있다.
+    """등록 부서. **안 보내면 내 소속 부서.** 비워서 보내면(`null`) 부서 없이 — 모든
+    부서의 자동 추정에 들어가므로 자료 관리자만 한다(`permissions.registering_workspace`).
 
     장비는 부서마다 다르다 — 남의 부서 파일을 어떻게 읽을지를 시스템 관리자가
-    알 리 없어서, 부서 관리자가 자기 부서 것을 만든다."""
+    알 리 없어서, 그 부서 사람이 자기 부서 것을 만든다."""
 
 
 class TriedChannelOut(BaseModel):
@@ -988,3 +1038,9 @@ class ProfileCheckOut(BaseModel):
     """정의로 읽어 본 결과. 실패했으면 없다."""
     problem: str | None = None
     """읽다가 멈춘 자리."""
+
+
+class HoldRequest(BaseModel):
+    """물성 사용 보류를 건다 — **사유가 곧 상태다**(사유 없는 보류는 없다)."""
+
+    reason: str = Field(min_length=1, max_length=1000)

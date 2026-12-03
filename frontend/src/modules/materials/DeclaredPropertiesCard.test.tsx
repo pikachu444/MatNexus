@@ -35,6 +35,8 @@ const ITEMS = [
     symbol: 'E',
     units: ['Pa', 'MPa', 'GPa'],
     scales: [],
+    property_key: 'mechanical.youngs_modulus',
+    description: '단축 인장에서 응력-변형률 곡선의 초기 직선 구간 기울기인 탄성계수이다.',
   },
   {
     item: '비열',
@@ -51,6 +53,16 @@ const ITEMS = [
     symbol: 'k',
     units: ['W/(m.K)'],
     scales: [],
+  },
+  // 선팽창계수 — **할선 기준 온도 θ₀ 칸**이 이 항목에만 선다(2026-10-04).
+  {
+    item: '선팽창계수(CTE)',
+    dimension: 'inverse_temperature',
+    si_unit: '1/K',
+    symbol: 'alpha',
+    units: ['1/K'],
+    scales: [],
+    property_key: 'thermal.expansion_linear',
   },
   // **척도로 재는 물성.** 단위 자리에 척도 목록이 뜨고 환산이 없다.
   {
@@ -184,7 +196,8 @@ describe('선언 물성 편집', () => {
     propertyItems.mockResolvedValue([])
     panel()
     await waitFor(() =>
-      expect(screen.getByText(/기준정보의/)).toHaveTextContent('사내 물성 항목')
+      // 가는 길을 메뉴 이름으로 말한다(「온톨로지 편집」 — 2026-09-25, 전에는 「기준정보」).
+      expect(screen.getByText(/온톨로지 편집의/)).toHaveTextContent('사내 물성 항목')
     )
   })
 
@@ -202,6 +215,62 @@ describe('선언 물성 편집', () => {
     expect(onSave).not.toHaveBeenCalled()
     await openFirst()
     expect(screen.getByDisplayValue('206')).toBeInTheDocument()
+  })
+
+  it('할선 기준 온도는 선팽창계수에만 서고, ℃ 로 받아 K 로 보낸다 (2026-10-04)', async () => {
+    // θ₀ 는 덱의 Abaqus ZERO · ANSYS REFT · Nastran TREF 가 된다 — 표의 측정 온도와 다른 것이다.
+    const cte = {
+      item: '선팽창계수(CTE)',
+      points: [
+        { value_si: 1.2e-5, value: 1.2e-5, temperature_k: 293.15 },
+        { value_si: 1.4e-5, value: 1.4e-5, temperature_k: 573.15 },
+      ],
+      input_unit: '1/K',
+      source: 'literature',
+      reference: 'ASM',
+      note: null,
+      secant_reference_k: null,
+    }
+    const onSave = panel([DECLARED_E, cte])
+    const user = userEvent.setup()
+    const rows = await screen.findAllByRole('button', { name: /편집$/ })
+    // 탄성계수에는 θ₀ 칸이 없다.
+    await user.click(rows[0])
+    await screen.findByLabelText('탄성계수 값')
+    expect(screen.queryByLabelText(/할선 기준 온도/)).not.toBeInTheDocument()
+    await closeDialog(user)
+
+    await user.click((await screen.findAllByRole('button', { name: /편집$/ }))[1])
+    const field = await screen.findByLabelText(/할선 기준 온도/)
+    await user.type(field, '20')
+    await saveCard()
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const sent = onSave.mock.calls[0][0] as Record<string, unknown>[]
+    const row = sent.find((one) => one.item === '선팽창계수(CTE)')
+    expect(row?.secant_reference_k as number).toBeCloseTo(293.15, 6)
+    // 탄성계수 줄에는 안 실린다 — 서버가 거절한다.
+    expect(sent.find((one) => one.item === '탄성계수')).not.toHaveProperty('secant_reference_k')
+  })
+
+  it('있던 θ₀ 는 다른 칸을 고쳐 저장해도 되보낸다 — 통째 교체라 안 보내면 지워진다', async () => {
+    const cte = {
+      item: '선팽창계수(CTE)',
+      points: [{ value_si: 1.2e-5, value: 1.2e-5, temperature_k: 293.15 }],
+      input_unit: '1/K',
+      source: 'literature',
+      reference: 'ASM',
+      note: null,
+      secant_reference_k: 293.15,
+    }
+    const onSave = panel([cte])
+    const user = await openFirst()
+    expect(await screen.findByLabelText(/할선 기준 온도/)).toHaveValue('20')
+    await user.clear(screen.getByLabelText('근거 문서'))
+    await user.type(screen.getByLabelText('근거 문서'), 'ASM Handbook Vol.1')
+    await saveCard()
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const row = (onSave.mock.calls[0][0] as Record<string, unknown>[])[0]
+    expect(row.secant_reference_k as number).toBeCloseTo(293.15, 6)
   })
 
   it('저장하면 창이 닫힌다', async () => {
@@ -387,7 +456,8 @@ describe('선언 물성 편집', () => {
       },
     ])
     await openFirst()
-    expect(await screen.findByText(/각각 어느 온도의 것인지/)).toBeInTheDocument()
+    // 축 이름으로 말한다(2026-10-01 — 주파수 · 파장 항목도 같은 문장).
+    expect(await screen.findByText(/점마다 온도 값을 적어야/)).toBeInTheDocument()
     expect(screen.getByText(/끝값을 유지/)).toBeInTheDocument()
   })
 
@@ -630,5 +700,315 @@ describe('값 목록을 끌 수 있다', () => {
   it('기본은 켜짐이다', async () => {
     panel([DECLARED_E])
     expect(await screen.findByRole('table')).toBeInTheDocument()
+  })
+})
+
+/**
+ * **주파수를 타는 항목**(2026-10-01) — 유전율 · 유전손실은 1 MHz 와 10 GHz 에서 값이 다르다.
+ *
+ * 온도별 점만 받던 동안에는 「1 GHz 의 Dk」 를 담을 자리가 없었다. 여기서 무는 것:
+ * 조건 칸이 축 이름으로 서고, 단위 배수는 서버가 준 것으로 SI 로 보내고, 되보낼 때
+ * 주파수가 빠지지 않는다.
+ */
+describe('주파수를 타는 항목', () => {
+  const FREQUENCY_UNITS = [
+    { unit: 'Hz', to_si: 1 },
+    { unit: 'kHz', to_si: 1e3 },
+    { unit: 'MHz', to_si: 1e6 },
+    { unit: 'GHz', to_si: 1e9 },
+  ]
+  const DK_ITEM = {
+    item: '비유전율',
+    dimension: 'dimensionless',
+    si_unit: '1',
+    symbol: 'eps_r',
+    units: ['1'],
+    scales: [],
+    condition: '주파수',
+    condition_key: 'frequency_hz',
+    condition_units: FREQUENCY_UNITS,
+  }
+  const DECLARED_DK = {
+    item: '비유전율',
+    points: [
+      { value_si: 3.8, value: 3.8, temperature_k: null, frequency_hz: 1e6 },
+      { value_si: 3.6, value: 3.6, temperature_k: null, frequency_hz: 1e9 },
+    ],
+    input_unit: '1',
+    source: 'datasheet',
+    reference: 'Isola 370HR',
+    note: null,
+  }
+
+  beforeEach(() => {
+    propertyItems.mockResolvedValue([...ITEMS, DK_ITEM])
+  })
+
+  it('적힌 주파수를 읽기 좋은 단위로 보이고, 그대로 저장하면 SI 주파수가 그대로 간다', async () => {
+    const onSave = panel([DECLARED_DK])
+    await openFirst()
+    // **항목 목록이 온 뒤라야 MHz 로 고쳐 보인다** — 그 전에는 SI(Hz)다. 그려진 값을 기다린다.
+    expect(await screen.findByDisplayValue('1000')).toBeInTheDocument()
+    expect(screen.getByLabelText('비유전율 주파수 1')).toHaveValue('1')
+    await saveCard()
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const sent = onSave.mock.calls[0][0][0]
+    expect(sent.points.map((one: { frequency_hz: number }) => one.frequency_hz)).toEqual([1e6, 1e9])
+    expect(sent.points.every((one: { temperature_k: number | null }) => one.temperature_k === null)).toBe(
+      true
+    )
+  })
+
+  it('새 줄은 GHz 로 받고 측정 온도는 점마다 같이 간다', async () => {
+    const user = userEvent.setup()
+    const onSave = panel([])
+    await user.click(await screen.findByRole('combobox', { name: '선언 물성 추가' }))
+    await user.click(await screen.findByRole('option', { name: /비유전율/ }))
+    await user.type(await screen.findByLabelText('비유전율 값'), '3.6')
+    await user.type(screen.getByLabelText('비유전율 주파수'), '10')
+    await user.type(screen.getByLabelText(/측정 온도/), '23')
+    await user.type(screen.getByLabelText('근거 문서'), 'Isola 370HR')
+    await saveCard()
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const [point] = onSave.mock.calls[0][0][0].points
+    expect(point.frequency_hz).toBeCloseTo(1e10)
+    expect(point.temperature_k).toBeCloseTo(296.15)
+  })
+
+  it('조건 칸이 축 이름으로 선다 — 「온도 추가」 가 아니라 「주파수 추가」', async () => {
+    panel([DECLARED_DK])
+    await openFirst()
+    expect(await screen.findByRole('button', { name: '주파수 추가' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '온도 추가' })).not.toBeInTheDocument()
+  })
+})
+
+/**
+ * 승인 — 자료 관리자가 근거 문서와 대조해 확인한 값(ADR 0049).
+ *
+ * 등급은 **서버가 센 것**을 보인다(`quality_tier` · `tier_if_approved`). 단추는 부모가 승인
+ * 함수를 줄 때만 선다 — 자료 관리자인지는 부모가 안다.
+ */
+describe('승인', () => {
+  const PENDING = { ...DECLARED_E, quality_tier: 3, tier_if_approved: 2, approval: null }
+  const APPROVED = {
+    ...DECLARED_E,
+    quality_tier: 2,
+    tier_if_approved: 2,
+    approval: { by: '김관리', at: '2026-10-02T01:00:00Z', note: '원문 p.120 대조' },
+  }
+
+  function approvable(rows: unknown[], onApprove = vi.fn().mockResolvedValue(undefined)) {
+    render(
+      <DeclaredPropertiesCard
+        level="재료"
+        rows={rows as never}
+        onSave={vi.fn().mockResolvedValue(undefined)}
+        onApprove={onApprove}
+      />
+    )
+    return onApprove
+  }
+
+  it('승인 전이면 오를 등급을 말하고, 확인 내용과 함께 승인을 넘긴다', async () => {
+    const onApprove = approvable([PENDING])
+    const user = await openFirst()
+    const section = await screen.findByRole('region', { name: '승인' })
+    expect(section).toHaveTextContent('등급 3')
+    expect(section).toHaveTextContent('한 단계 올라 2 등급이 됩니다')
+
+    await user.type(within(section).getByLabelText('무엇을 확인했나'), '원문 대조')
+    await user.click(within(section).getByRole('button', { name: '승인' }))
+
+    await waitFor(() => expect(onApprove).toHaveBeenCalledWith('탄성계수', true, '원문 대조'))
+  })
+
+  it('승인 칸은 입력칸보다 위에 선다 — 스크롤 밖으로 숨지 않게 (2026-10-04)', async () => {
+    // 입력칸 아래에 두었더니 점이 많은 항목에서 창 가운데 스크롤 밖으로 밀려 「승인 칸이 안
+    // 생긴다」 로 읽혔다.
+    approvable([PENDING])
+    await openFirst()
+    const section = await screen.findByRole('region', { name: '승인' })
+    const reference = screen.getByLabelText('근거 문서')
+    expect(
+      section.compareDocumentPosition(reference) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it('승인된 값은 누가 언제 무엇을 확인했는지 보이고 거둘 수 있다', async () => {
+    const onApprove = approvable([APPROVED])
+    const user = await openFirst()
+    const section = await screen.findByRole('region', { name: '승인' })
+    expect(section).toHaveTextContent('김관리 승인')
+    expect(section).toHaveTextContent('원문 p.120 대조')
+    expect(section).toHaveTextContent('고쳐 저장하면 승인이 풀립니다')
+
+    await user.click(within(section).getByRole('button', { name: '승인 거두기' }))
+
+    await waitFor(() => expect(onApprove).toHaveBeenCalledWith('탄성계수', false, undefined))
+  })
+
+  it('이미 1 등급이면 승인해도 그대로라고 말한다', async () => {
+    approvable([{ ...PENDING, source: 'datasheet', quality_tier: 1, tier_if_approved: 1 }])
+    await openFirst()
+    const section = await screen.findByRole('region', { name: '승인' })
+    expect(section).toHaveTextContent('승인해도 등급은 1 그대로입니다')
+  })
+
+  it('승인 함수를 안 주면 상태만 보이고 단추는 없다', async () => {
+    panel([PENDING])
+    await openFirst()
+    const section = await screen.findByRole('region', { name: '승인' })
+    expect(section).toHaveTextContent('승인 전입니다')
+    expect(within(section).queryByRole('button')).not.toBeInTheDocument()
+  })
+
+  it('고치는 중이면 승인을 잠근다 — 저장된 값을 승인한다', async () => {
+    approvable([PENDING])
+    const user = await openFirst()
+    await user.clear(await screen.findByDisplayValue('206'))
+    await user.type(screen.getByLabelText('탄성계수 값'), '210')
+    const section = screen.getByRole('region', { name: '승인' })
+    expect(within(section).getByRole('button', { name: '승인' })).toBeDisabled()
+    expect(section).toHaveTextContent('고친 것을 먼저 저장하세요')
+  })
+
+  it('값 목록에 등급과 승인이 선다', async () => {
+    panel([APPROVED])
+    const row = (await screen.findByText('탄성계수')).closest('tr') as HTMLElement
+    expect(within(row).getByText('등급 2')).toBeInTheDocument()
+    expect(within(row).getByText('승인')).toBeInTheDocument()
+  })
+})
+
+describe('정의문', () => {
+  it('편집 창이 그 항목의 정의문을 보인다 — 비슷한 이름을 잘못 골랐는지 값을 적기 전에 본다', async () => {
+    panel([DECLARED_E])
+    await openFirst()
+    expect(await screen.findByLabelText('탄성계수 정의')).toHaveTextContent('초기 직선 구간 기울기')
+  })
+
+  it('정의문이 없는 항목은 그 자리가 없다', async () => {
+    panel([
+      {
+        ...DECLARED_E,
+        item: '비열',
+        points: [{ value_si: 462, value: 462, temperature_k: null }],
+        input_unit: 'J/(kg.K)',
+      },
+    ])
+    await openFirst()
+    await screen.findByLabelText('단위')
+    expect(screen.queryByLabelText('비열 정의')).not.toBeInTheDocument()
+  })
+})
+
+/**
+ * 저장 · 취소 · 지우기가 **서버 값과 어긋나지 않는다**(2026-10-04).
+ *
+ * 서버는 선언 물성을 통째로 갈아 끼운다. 그래서 카드가 서버 값과 다른 초안을 들고 있으면
+ * 그 초안이 다음 저장에 그대로 실린다 — 취소한 뒤 다른 재료로 넘어가 저장하면 앞 재료의
+ * 줄이 새 재료에 들어갔고, 지운 항목은 다른 항목을 저장하는 날 함께 지워졌다.
+ */
+describe('서버 값과 어긋나지 않는다', () => {
+  const HEAT = {
+    ...DECLARED_E,
+    item: '비열',
+    points: [{ value_si: 462, value: 462, temperature_k: null }],
+    input_unit: 'J/(kg.K)',
+    reference: '핸드북',
+  }
+
+  it('취소한 뒤 다른 재료의 줄이 오면 그것을 보이고, 저장하면 그 줄만 간다', async () => {
+    // 재료 상세는 다른 재료로 넘어가도 카드를 다시 마운트하지 않는다 — 같은 카드에 새 줄이 온다.
+    const user = userEvent.setup()
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    const { rerender } = render(
+      <DeclaredPropertiesCard level="재료" rows={[DECLARED_E] as never} onSave={onSave} />
+    )
+    await openFirst()
+    await user.clear(await screen.findByDisplayValue('206'))
+    await user.type(screen.getByLabelText('탄성계수 값'), '999')
+    await user.click(screen.getByRole('button', { name: '취소' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    rerender(<DeclaredPropertiesCard level="재료" rows={[HEAT] as never} onSave={onSave} />)
+    const row = (await screen.findByText('비열')).closest('tr') as HTMLElement
+    expect(within(row).getByText(/462/)).toBeInTheDocument()
+    expect(screen.queryByText('탄성계수')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '비열 편집' }))
+    await screen.findByDisplayValue('462')
+    await saveCard()
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    expect(onSave.mock.calls[0][0].map((one: { item: string }) => one.item)).toEqual(['비열'])
+  })
+
+  it('저장이 실패하면 창이 닫히지 않고 창 안에 오류를 보인다', async () => {
+    // 오류를 삼키고 닫히면 저장이 안 됐는데 고친 것만 사라진다.
+    panel([DECLARED_E], vi.fn().mockRejectedValue(new Error('서버가 거절했습니다')))
+    const user = await openFirst()
+    await user.clear(await screen.findByDisplayValue('206'))
+    await user.type(screen.getByLabelText('탄성계수 값'), '210')
+    await saveCard()
+
+    const dialog = screen.getByRole('dialog')
+    expect(await within(dialog).findByText('서버가 거절했습니다')).toBeInTheDocument()
+    expect(within(dialog).getByDisplayValue('210')).toBeInTheDocument()
+  })
+
+  it('항목을 지우면 곧바로 저장한다 — 남은 줄만 보낸다', async () => {
+    const onSave = panel([DECLARED_E, HEAT])
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '탄성계수 편집' }))
+    await user.click(await screen.findByRole('button', { name: /이 항목 삭제/ }))
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0].map((one: { item: string }) => one.item)).toEqual(['비열'])
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
+  it('지우기가 실패하면 창이 남고 창 안에 오류를 보인다', async () => {
+    panel([DECLARED_E], vi.fn().mockRejectedValue(new Error('지우지 못했습니다')))
+    const user = await openFirst()
+    await user.click(await screen.findByRole('button', { name: /이 항목 삭제/ }))
+    const dialog = screen.getByRole('dialog')
+    expect(await within(dialog).findByText('지우지 못했습니다')).toBeInTheDocument()
+  })
+
+  it('저장 안 한 새 항목을 지우면 서버에 보내지 않는다', async () => {
+    const onSave = panel([DECLARED_E])
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('combobox', { name: '선언 물성 추가' }))
+    await user.click(await screen.findByRole('option', { name: /비열/ }))
+    await user.click(await screen.findByRole('button', { name: /이 항목 삭제/ }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(onSave).not.toHaveBeenCalled()
+    expect(screen.queryByText('비열')).not.toBeInTheDocument()
+  })
+
+  it('빈 값 칸은 0 으로 보내지 않는다 — 막고 까닭을 말한다', async () => {
+    // `Number('')` 는 0 이다. 지우다 만 칸이 「탄성계수 0」 으로 저장됐다.
+    const onSave = panel([DECLARED_E])
+    const user = await openFirst()
+    await user.clear(await screen.findByDisplayValue('206'))
+    await saveCard()
+
+    const dialog = screen.getByRole('dialog')
+    expect(await within(dialog).findByText(/값 칸이 비었거나 숫자가 아닙니다/)).toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('새 항목을 값 없이 저장하지 않는다', async () => {
+    const onSave = panel([])
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('combobox', { name: '선언 물성 추가' }))
+    await user.click(await screen.findByRole('option', { name: /비열/ }))
+    await screen.findByLabelText('비열 값')
+    await saveCard()
+
+    const dialog = screen.getByRole('dialog')
+    expect(await within(dialog).findByText(/「비열」 값 칸이 비었거나/)).toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
   })
 })

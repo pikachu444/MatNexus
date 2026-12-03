@@ -26,22 +26,50 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Float, Select, cast, func, or_, select, true
+from sqlalchemy import (
+    ColumnElement,
+    Float,
+    Select,
+    case,
+    cast,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    union,
+)
 from sqlalchemy import null as sa_null
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
 from sqlalchemy.orm import Session
 
 from app.modules.catalog import parameters
-from app.modules.catalog.models import CatalogDefinition, CatalogMaterial, CatalogValue
+from app.modules.catalog.models import (
+    CatalogDefinition,
+    CatalogMaterial,
+    CatalogSeries,
+    CatalogValue,
+)
+from app.modules.catalog.ontology_models import PropertyLink
+from app.modules.grouping.models import GroupResult
 from app.modules.materials.models import Material, Sample, Specimen
 from app.modules.processing.models import ProcessingResult
 from app.modules.tests.models import TestConditionField, TestRun
-from app.shared import standard_conditions, tiers
-from app.shared.errors import AppError
+from app.modules.vocabulary.models import VocabularyTerm
+from app.shared import (
+    declared_approval,
+    declared_conditions,
+    representative,
+    standard_conditions,
+    tiers,
+)
+from app.shared.errors import AppError, NotFound
 from matcore import registry, units
 
 #: 「근처」 를 물었을 때의 기본 폭. ±10% — 물성 문헌값이 그 정도로 흩어진다.
@@ -56,8 +84,8 @@ class ConditionFilter:
     """「어떤 조건에서」 — 표준 조건 하나의 SI 범위(2026-09-16).
 
     조건은 값의 **한정자**라 값처럼 범위로 건다. 어느 키가 그 조건인지는 세계마다
-    다르게 풀린다: 시험은 조건 칸의 `canonical_key`, 문헌은 `conditions` 의 별칭
-    (`temperature_k` · `temperature_c`), 선언은 점의 `temperature_k`.
+    다르게 풀린다: 시험은 조건 칸의 `canonical_key`, 문헌은 `conditions` 의 키
+    (`standard_conditions.catalog_keys`), 선언은 점의 `temperature_k` · `frequency_hz`.
     """
 
     key: str
@@ -93,6 +121,17 @@ def condition_bounds(
         )
     if units.canonical(unit) is None:
         raise AppError("MNX-CATALOG-0032", f"모르는 단위입니다: '{unit}'.", status=422)
+    # **차원이 다르면 답하지 않는다**(2026-09-29). 온도를 `mm` 로 물으면 환산은 무사히
+    # 끝나고 엉뚱한 범위가 걸린다 — 값 쪽(`bounds`)은 진작 막고 있었고 조건만 빠져 있었다.
+    if not units.same_dimension(
+        units.unit_of(unit).dimension, units.unit_of(standard.si_unit).dimension
+    ):
+        raise AppError(
+            "MNX-CATALOG-0032",
+            f"조건 {standard.label} 의 단위는 '{standard.si_unit}' 차원인데 '{unit}' 로 "
+            "물었습니다 — 차원이 다릅니다.",
+            status=422,
+        )
     if near is None and minimum is None and maximum is None:
         raise AppError(
             "MNX-CATALOG-0051",
@@ -137,6 +176,11 @@ class Hit:
     """어떻게 쟀나 — 「항복강도 · 오프셋 0.002」. **같은 키로 묶였어도 방법이 다르면
     값이 다르다**(Tg 는 DSC·DMA 가 다르고, 항복은 오프셋마다 다르다). 그 사실이
     보이지 않으면 사람은 「왜 같은 재료가 값이 셋이지」 가 된다."""
+    low_shown: float | None = None
+    high_shown: float | None = None
+    """묶인 값의 범위(물어본 단위). 문헌 벌의 점을 한 줄로 묶었을 때만(ADR 0072)."""
+    series_label: str | None = None
+    """문헌 벌(곡선 · 산점)의 점을 묶은 줄이면 그 벌의 이름."""
 
 
 def bounds(
@@ -223,6 +267,24 @@ def same_symbol(asked: str, si_unit: str | None) -> bool:
     return units.loose_key(asked) == units.loose_key(si_unit)
 
 
+def rank(center: float | None) -> Any:
+    """결과를 **무엇에 가까운 순**으로 세울지 — `near` 를 줬으면 그 값에서 가까운 순.
+
+    실측(기준선 5차, 2026-09-20): 「탄성계수 200 GPa 근처」 를 `near=200, limit=20` 으로
+    물으면 180~220 창의 **아래쪽 20개**(180.x 부터)가 왔다. 값 오름차순이라서다. AI 는
+    200 근처를 못 보고 창을 195~205, 199~201 로 좁혀 세 번 더 불렀다 — 네 문항이
+    그렇게 예산을 넘겼다. 「근처」 라고 물었으면 가까운 것부터가 답이다.
+
+    **동점에는 작은 값이 앞이다.** 기준 200 에 190 과 210 은 똑같이 10 만큼 머니,
+    거리만 열쇠로 쓰면 둘의 앞뒤를 SQL 이 준 순서가 정한다 — 그쪽도 거리만 보므로
+    결국 DB 마음이고, 같은 요청이 매번 다른 답을 준다(시험이 이따금 빨갰다,
+    실측 2026-09-23).
+    """
+    if center is None:
+        return lambda one: one.value_si
+    return lambda one: (abs(one.value_si - center), one.value_si)
+
+
 def catalog_hits(
     db: Session,
     *,
@@ -235,6 +297,7 @@ def catalog_hits(
     convert: bool = True,
     condition: ConditionFilter | None = None,
     min_tier: int | None = None,
+    center: float | None = None,
 ) -> list[Hit]:
     """문헌 값에서 찾는다.
 
@@ -243,66 +306,181 @@ def catalog_hits(
 
     조건은 `conditions` JSON 의 별칭으로 푼다 — 온도는 `temperature_k` 또는
     `temperature_c`(+273.15). 그 키가 없는 값은 **그 조건에서 잰 것이 아니라** 안 걸린다.
+
+    **한 벌(곡선 · 산점)의 점은 한 줄로 묶는다**(ADR 0072) — 점 수와 범위, 값은 가장 가까운
+    점. 낱값처럼 내면 S-N 점이 많은 재료 하나가 50줄 창을 채웠다(2026-10-24 실측: 「피로한도」
+    50줄이 15개 재료, 한 재료가 12줄).
     """
-    query: Select[Any] = (
-        select(CatalogValue, CatalogMaterial)
-        .join(CatalogMaterial, CatalogMaterial.id == CatalogValue.material_id)
-        .where(
-            CatalogValue.property_key == property_key,
-            CatalogValue.value_num.is_not(None),
-            CatalogValue.value_num >= low,
-            CatalogValue.value_num <= high,
-        )
-        .order_by(CatalogValue.value_num)
-        .limit(limit)
-    )
+    filters: list[ColumnElement[bool]] = [
+        CatalogValue.property_key == property_key,
+        CatalogValue.value_num.is_not(None),
+        # 원본 스냅샷에서 빠진 값은 찾아 주지 않는다(`mt_import.mark_missing`).
+        CatalogValue.source_missing_at.is_(None),
+        CatalogValue.value_num >= low,
+        CatalogValue.value_num <= high,
+    ]
     if term:
-        query = query.where(CatalogValue.conditions[parameters.TERM].astext == term)
+        filters.append(CatalogValue.conditions[parameters.TERM].astext == term)
     else:
         # **변수 달린 값은 스칼라가 아니다.** 영률 키에 Prony 급수의 E0 가 몇 건 섞여 있다 —
         # 그 값은 「영률」 이 아니라 「그 식의 E0」 다. 같은 범위에 넣으면 조용히 섞인다.
-        query = query.where(
+        # 무엇이 변수인지는 대표값과 같은 규칙이다(`representative.term_clause`) — `term` 이
+        # 구분으로만 쓰인 값(최고 사용온도 short · long)은 그 물성의 값이라 걸린다.
+        filters.append(
             or_(
                 CatalogValue.conditions.is_(None),
-                ~CatalogValue.conditions.has_key(parameters.TERM),
+                ~representative.term_clause(CatalogValue.conditions),
             )
         )
     if min_tier is not None:
-        query = query.where(CatalogValue.quality_tier <= min_tier)
+        filters.append(CatalogValue.quality_tier <= min_tier)
     if condition is not None:
-        query = query.where(
+        filters.append(
             _catalog_condition_si(condition.key).between(condition.low, condition.high)
         )
+
+    def shown(si: float) -> float:
+        return float(si) if not convert else units.from_si(si, unit)
+
+    singles: Select[Any] = (
+        select(CatalogValue, CatalogMaterial)
+        .join(CatalogMaterial, CatalogMaterial.id == CatalogValue.material_id)
+        .where(*filters, CatalogValue.series_id.is_(None))
+        .order_by(
+            # **동점에 앞뒤를 준다.** 기준 200 에 190 과 210 은 똑같이 10 만큼 멀다 —
+            # 거리만으로 줄 세우면 둘의 순서가 DB 마음이라 같은 요청이 매번 다른 답을
+            # 준다(시험이 이따금 빨갰다, 실측 2026-09-23).
+            *(
+                (func.abs(CatalogValue.value_num - center), CatalogValue.value_num)
+                if center is not None
+                else (CatalogValue.value_num,)
+            )
+        )
+        .limit(limit)
+    )
     made: list[Hit] = []
-    for value, material in db.execute(query).all():
+    for value, material in db.execute(singles).all():
         made.append(
             Hit(
                 world="catalog",
                 material_id=material.id,
                 material_name=material.name,
                 value_si=float(value.value_num),
-                value_shown=float(value.value_num)
-                if not convert
-                else units.from_si(value.value_num, unit),
+                value_shown=shown(value.value_num),
                 unit_shown=unit,
                 quality_tier=value.quality_tier,
                 source_detail=value.source_detail,
                 category=material.category,
             )
         )
-    return made
+
+    number = CatalogValue.value_num
+    # 가장 가까운 점 — 기준 아래의 가장 큰 값과 위의 가장 작은 값 중 가까운 쪽(동점이면
+    # 작은 쪽, `rank` 와 같다). 기준이 없으면 가장 작은 값.
+    below = (
+        func.max(number).filter(number <= center) if center is not None else func.min(number)
+    )
+    above = (
+        func.min(number).filter(number >= center) if center is not None else func.min(number)
+    )
+    grouped: Select[Any] = (
+        select(
+            CatalogMaterial.id,
+            CatalogMaterial.name,
+            CatalogMaterial.category,
+            CatalogSeries.label,
+            CatalogSeries.quality_tier,
+            CatalogSeries.source_detail,
+            func.count(),
+            func.min(number),
+            func.max(number),
+            below,
+            above,
+        )
+        .join(CatalogMaterial, CatalogMaterial.id == CatalogValue.material_id)
+        .join(CatalogSeries, CatalogSeries.id == CatalogValue.series_id)
+        .where(*filters)
+        .group_by(
+            CatalogSeries.id,
+            CatalogMaterial.id,
+            CatalogMaterial.name,
+            CatalogMaterial.category,
+            CatalogSeries.label,
+            CatalogSeries.quality_tier,
+            CatalogSeries.source_detail,
+        )
+        .order_by(
+            func.min(func.abs(number - center)) if center is not None else func.min(number),
+            CatalogSeries.id,
+        )
+        .limit(limit)
+    )
+    for (
+        material_id,
+        name,
+        category,
+        label,
+        tier,
+        detail,
+        count,
+        smallest,
+        largest,
+        under,
+        over,
+    ) in db.execute(grouped).all():
+        if center is None or over is None:
+            closest = under
+        elif under is None:
+            closest = over
+        else:
+            closest = under if center - under <= over - center else over
+        made.append(
+            Hit(
+                world="catalog",
+                material_id=material_id,
+                material_name=name,
+                value_si=float(closest),
+                value_shown=shown(closest),
+                unit_shown=unit,
+                quality_tier=tier,
+                source_detail=detail,
+                category=category,
+                count=int(count),
+                low_shown=shown(smallest) if count > 1 else None,
+                high_shown=shown(largest) if count > 1 else None,
+                series_label=label,
+            )
+        )
+    made.sort(key=rank(center))
+    return made[:limit]
+
+
+def _json_number(element: Any) -> Any:
+    """JSON 값을 숫자로 — **숫자가 아니면 NULL.** 캐스트가 안 터지게 `CASE` 로.
+
+    문헌의 `temperature` 2,177건이 「room temperature」 같은 글이라, 그대로 캐스트하면 온도로
+    거른 값 검색이 통째로 500 이었다(2026-10-04 개발 DB 에서 재현). 「숫자인지 먼저 보고」 를
+    `AND` 로 쓰면 안 된다 — `WHERE` 의 순서는 플래너 마음이고, `CASE` 는 순서를 지킨다
+    (시험 목록의 `_condition_value` 와 같은 판단).
+    """
+    return case(
+        (func.jsonb_typeof(element) == "number", cast(element.astext, Float)), else_=None
+    )
 
 
 def _catalog_condition_si(key: str) -> Any:
-    """문헌 `conditions` 에서 표준 조건 값을 SI 로 읽는 SQL 식. 없으면 NULL(= 안 걸림)."""
-    standard = standard_conditions.STANDARD[key]
+    """문헌 `conditions` 에서 표준 조건 값을 SI 로 읽는 SQL 식. 없으면 NULL(= 안 걸림).
+
+    어느 키를 어떤 환산으로 읽는지는 `standard_conditions.catalog_keys` 가 정한다 — 커버리지 ·
+    문헌 반영이 파이썬으로 읽는 것과 같은 표다.
+    """
     pieces: list[Any] = []
-    for alias in (key, *standard.aliases):
-        if not alias.isascii():
-            continue
-        raw: Any = cast(CatalogValue.conditions[alias].astext, Float)
-        if key == "temperature" and alias == "temperature_c":
-            raw = raw + 273.15
+    for name, factor, offset in standard_conditions.catalog_keys(key):
+        raw: Any = _json_number(CatalogValue.conditions[name])
+        if factor != 1.0:
+            raw = raw * factor
+        if offset:
+            raw = raw + offset
         pieces.append(raw)
     return func.coalesce(*pieces)
 
@@ -319,6 +497,7 @@ def measured_hits(
     convert: bool = True,
     condition: ConditionFilter | None = None,
     min_tier: int | None = None,
+    center: float | None = None,
 ) -> list[Hit]:
     """**시험으로 잰 값**에서 찾는다 — 채택된 처리 결과의 스칼라.
 
@@ -354,7 +533,14 @@ def measured_hits(
             scalar_value >= low,
             scalar_value <= high,
         )
-        .order_by(scalar_value)
+        .order_by(
+            # 위와 같은 이유로 동점에 앞뒤를 준다.
+            *(
+                (func.abs(scalar_value - center), scalar_value)
+                if center is not None
+                else (scalar_value,)
+            )
+        )
         .limit(MAX_ROWS)
     )
     if visible is not None:
@@ -369,9 +555,8 @@ def measured_hits(
             (field.test_type_id == TestRun.test_type_id)
             & (field.canonical_key == condition.key),
         ).where(
-            cast(TestRun.conditions[field.key].astext, Float).between(
-                condition.low, condition.high
-            )
+            # 조건 칸에 글(「RT」)이 적힌 시험도 있다 — 숫자가 아니면 안 걸릴 뿐 터지지 않는다.
+            _json_number(TestRun.conditions[field.key]).between(condition.low, condition.high)
         )
 
     # **재료·방법별로 묶는다.** 시편 3장이면 값이 셋인데 그것을 3줄로 내면 사람은
@@ -412,7 +597,100 @@ def measured_hits(
                 method=method,
             )
         )
-    made.sort(key=lambda one: one.value_si)
+    made.sort(key=rank(center))
+    return made[:limit]
+
+
+def latest_groups() -> Select[tuple[uuid.UUID]]:
+    """재료마다 **묶음 종류별 가장 최근 결과** 하나 — 다시 돌리면 옛 결과는 물러난다.
+
+    채택이 없는 묶음 결과에서 「그 재료의 값」 을 고르는 규칙이다. 다 세면 같은 S-N 을 두 번
+    돌린 재료가 값을 둘 든다(처리 결과에서 **채택된 것만** 보는 것과 같은 이유).
+    """
+    return (
+        select(GroupResult.id)
+        .distinct(GroupResult.material_id, GroupResult.plugin_id)
+        .order_by(
+            GroupResult.material_id, GroupResult.plugin_id, GroupResult.created_at.desc()
+        )
+    )
+
+
+def _group_value_in(keys: tuple[str, ...], low: float, high: float) -> ColumnElement[bool]:
+    return or_(
+        *(
+            GroupResult.values.has_key(key)
+            & cast(GroupResult.values[key].astext, Float).between(low, high)
+            for key in keys
+        )
+    )
+
+
+def group_hits(
+    db: Session,
+    *,
+    scalar_keys: tuple[str, ...],
+    low: float,
+    high: float,
+    unit: str,
+    limit: int,
+    visible: Select[Any] | None = None,
+    convert: bool = True,
+    condition: ConditionFilter | None = None,
+    min_tier: int | None = None,
+    center: float | None = None,
+) -> list[Hit]:
+    """**묶음 결과**(여러 시험을 묶어 맞춘 값)에서 찾는다 — Cowper-Symonds · Basquin 등.
+
+    잰 값의 한 갈래다(`world="measured"`). 전에는 처리 결과만 읽어, 묶음이 낸 값은 문헌 키를
+    달아도 검색에 안 섰다(2026-10-08). **시험 조건으로 거르면 안 본다** — 묶음 결과에는 시험
+    한 건의 조건이 없고, 지어 붙이면 걸러지지 않은 값이 걸러진 척한다.
+    """
+    if not scalar_keys or condition is not None:
+        return []
+    query = (
+        select(GroupResult, Material.record_name)
+        .join(Material, Material.id == GroupResult.material_id)
+        .where(
+            GroupResult.id.in_(latest_groups()),
+            Material.deleted_at.is_(None),
+            _group_value_in(scalar_keys, low, high),
+        )
+        .limit(MAX_ROWS)
+    )
+    if visible is not None:
+        query = query.where(Material.id.in_(visible))
+    made: list[Hit] = []
+    for group, name in db.execute(query).all():
+        try:
+            plugin = registry.get(group.plugin_id)
+        except KeyError:  # 등록이 사라진 확장의 옛 결과
+            continue
+        count = len(group.used or [])
+        tier = tiers.measured_tier(max(count, 1))
+        if min_tier is not None and tier > min_tier:
+            continue
+        for key in scalar_keys:
+            value = (group.values or {}).get(key)
+            if not isinstance(value, int | float) or isinstance(value, bool):
+                continue
+            if not low <= float(value) <= high:
+                continue
+            made.append(
+                Hit(
+                    world="measured",
+                    material_id=group.material_id,
+                    material_name=name,
+                    value_si=float(value),
+                    value_shown=units.from_si(float(value), unit) if convert else float(value),
+                    unit_shown=unit,
+                    quality_tier=tier,
+                    source_detail=f"{key} · 묶음 {plugin.label} (시험 {count}건)",
+                    count=count,
+                    method=plugin.label,
+                )
+            )
+    made.sort(key=rank(center))
     return made[:limit]
 
 
@@ -462,6 +740,42 @@ def _method_of(scalar_key: str, stages: list[dict[str, Any]] | None) -> str:
     return plugin.label + (" · " + ", ".join(parts) if parts else "")
 
 
+def _declared_path(
+    item: str,
+    low: float,
+    high: float,
+    *,
+    scale: str | None,
+    condition: ConditionFilter | None,
+) -> tuple[str, dict[str, Any]]:
+    """선언 물성 JSON 에서 **범위 안의 점이 있는가** 를 묻는 jsonpath 와 그 변수.
+
+    끝이 열린 범위(±inf)는 JSON 에 못 싣는다 — 그 쪽 비교를 빼는 것으로 연다.
+    """
+    named: dict[str, Any] = {"item": item}
+    entry = "@.item == $item"
+    if scale is not None:
+        entry += " && @.scale == $scale"
+        named["scale"] = scale
+    checks = ['@.value_si.type() == "number"']
+    for name, bound, op in (("low", low, ">="), ("high", high, "<=")):
+        if math.isfinite(bound):
+            checks.append(f"@.value_si {op} ${name}")
+            named[name] = bound
+    if condition is not None:
+        # 점이 안 드는 조건은 부르는 쪽(`internal_hits`)이 먼저 걸러 여기 안 온다.
+        point_key = declared_conditions.POINT_KEY_OF_STANDARD[condition.key]
+        checks.append(f'@.{point_key}.type() == "number"')
+        for name, bound, op in (
+            ("c_low", condition.low, ">="),
+            ("c_high", condition.high, "<="),
+        ):
+            if math.isfinite(bound):
+                checks.append(f"@.{point_key} {op} ${name}")
+                named[name] = bound
+    return f"$[*] ? ({entry}).points[*] ? ({' && '.join(checks)})", named
+
+
 def internal_hits(
     db: Session,
     *,
@@ -475,6 +789,7 @@ def internal_hits(
     convert: bool = True,
     condition: ConditionFilter | None = None,
     min_tier: int | None = None,
+    center: float | None = None,
 ) -> list[Hit]:
     """사내 재료의 선언 물성에서 찾는다.
 
@@ -483,6 +798,13 @@ def internal_hits(
 
     **권한은 부르는 쪽이 준다**(`visible`). 이 모듈은 값만 안다.
     """
+    if (
+        condition is not None
+        and condition.key not in declared_conditions.POINT_KEY_OF_STANDARD
+    ):
+        # 점이 안 드는 조건(변형률속도 · 압력 …)을 물었다 — 선언값은 그 조건에서 잰 것이
+        # 아니라 안 걸린다. 없는 것을 있는 척하지 않는다.
+        return []
     wanted = cast([{"item": item}], JSONB)
     # **재료와 시료 둘 다 본다.** 문헌·규격값은 재료에, 밀시트값(경도·강도)은 시료에
     # 붙는다(ADR 0016) — 재료만 보면 시료 층 항목은 영영 안 잡힌다.
@@ -503,6 +825,24 @@ def internal_hits(
             Sample.declared_properties.op("@>")(wanted),
         )
     )
+    # **값 범위도 SQL 에서 거른다**(2026-10-04). 상한(MAX_ROWS)을 「그 항목을 든 재료」 에
+    # 걸고 범위는 파이썬에서 보니, 그 항목을 가진 재료가 상한보다 많으면 범위 안의 재료가
+    # 임의로 빠졌다 — 검색이 「없다」 고 틀리게 답한다. 아래 파이썬 검사는 그대로 둔다.
+    path, named = _declared_path(item, low, high, scale=scale, condition=condition)
+    query = query.where(
+        func.jsonb_path_exists(
+            Material.declared_properties,
+            cast(literal(path), JSONPATH),
+            cast(literal(named, JSONB), JSONB),
+        )
+    )
+    sample_query = sample_query.where(
+        func.jsonb_path_exists(
+            Sample.declared_properties,
+            cast(literal(path), JSONPATH),
+            cast(literal(named, JSONB), JSONB),
+        )
+    )
     if visible is not None:
         query = query.where(Material.id.in_(visible))
         sample_query = sample_query.where(Material.id.in_(visible))
@@ -519,7 +859,8 @@ def internal_hits(
             # **눈금이 다르면 다른 값이다.** HRC 60 은 비커스 검색에 안 낀다.
             if scale is not None and entry.get("scale") != scale:
                 continue
-            tier = tiers.declared_tier(entry.get("source"))
+            # 승인한 값은 한 단계 위(ADR 0049).
+            tier = declared_approval.tier(entry)
             if min_tier is not None and tier > min_tier:
                 continue
             for point in entry.get("points") or []:
@@ -527,10 +868,10 @@ def internal_hits(
                 if not isinstance(value, int | float):
                     continue
                 if condition is not None:
-                    # 선언 점이 아는 조건은 온도(`temperature_k`)뿐이다. 다른 조건을 물으면
-                    # 선언값은 **그 조건에서 잰 것이 아니라** 안 걸린다 — 없는 것을 있는 척하지
-                    # 않는다.
-                    at = point.get("temperature_k") if condition.key == "temperature" else None
+                    # 선언 점이 드는 조건은 온도 · 주파수다(ADR 0048 — 유전율은 주파수를
+                    # 탄다). 2026-10-04 까지는 온도만 봐서, 10 GHz 에 적은 Dk 가 주파수 검색에
+                    # 안 걸렸다.
+                    at = point.get(declared_conditions.POINT_KEY_OF_STANDARD[condition.key])
                     if not isinstance(at, int | float) or not (
                         condition.low <= float(at) <= condition.high
                     ):
@@ -556,7 +897,7 @@ def internal_hits(
                         )
                     )
                     break
-    made.sort(key=lambda one: one.value_si)
+    made.sort(key=rank(center))
     return made[:limit]
 
 
@@ -565,3 +906,169 @@ def si_unit_of(db: Session, property_key: str) -> str:
         select(CatalogDefinition).where(CatalogDefinition.key == property_key)
     )
     return (definition.si_unit or "") if definition else ""
+
+
+@dataclass(frozen=True)
+class ValueRange:
+    """목록을 **값의 범위**로 거른다 — 「항복강도 200~300 MPa 인 재료」(2026-10-03).
+
+    `low`·`high` 는 저장된 값과 같은 눈금이다(대개 SI). `unit` 은 물은 단위라 걸린 값을 그
+    단위로 되돌려 보여 준다. `raw` 면 환산표가 모르는 눈금(HV·ShoreA)이라 그대로 견준다.
+    """
+
+    key: str
+    low: float
+    high: float
+    unit: str
+    raw: bool
+
+    def clauses(self) -> list[ColumnElement[bool]]:
+        return [
+            CatalogValue.property_key == self.key,
+            CatalogValue.value_num.is_not(None),
+            CatalogValue.value_num >= self.low,
+            CatalogValue.value_num <= self.high,
+            # 원본 스냅샷에서 빠진 값은 걸지 않는다(`mt_import.mark_missing`).
+            CatalogValue.source_missing_at.is_(None),
+            # 변수 달린 값(Prony 의 E0 …)은 그 물성의 스칼라가 아니다 — 값 검색과 같은 규칙
+            # (`representative.term_clause`). 섞으면 범위에 엉뚱한 식의 상수가 걸린다.
+            or_(
+                CatalogValue.conditions.is_(None),
+                ~representative.term_clause(CatalogValue.conditions),
+            ),
+        ]
+
+    def shown(self, value: float) -> float:
+        return value if self.raw else units.from_si(value, self.unit)
+
+
+def value_range(
+    db: Session,
+    key: str | None,
+    unit: str | None,
+    minimum: float | None,
+    maximum: float | None,
+) -> ValueRange | None:
+    """값 범위 인자를 푼다. **단위가 없거나 안 맞으면 거절한다** — 짐작하면 조용히 틀린다.
+
+    값은 SI 로 저장돼 있어 200 MPa 는 `200,000,000` 이다. 단위 없이 「200」 을 그대로 걸면
+    8 Pa 짜리가 나온다(`shared/property_search` 머리말 — 같은 이유, 같은 환산).
+    """
+    if key is None:
+        if unit or minimum is not None or maximum is not None:
+            raise AppError(
+                "MNX-CATALOG-0067",
+                "값 범위는 물성(`value_key`)과 함께 주세요 — 어느 물성의 값인지 모르면 "
+                "못 겁니다.",
+                status=422,
+            )
+        return None
+    definition = db.scalar(select(CatalogDefinition).where(CatalogDefinition.key == key))
+    if definition is None:
+        raise NotFound("MNX-CATALOG-0066", f"없는 물성입니다: {key}")
+    if not unit:
+        raise AppError(
+            "MNX-CATALOG-0067",
+            f"값의 단위(`value_unit`)를 주세요 — 이 물성은 '{definition.si_unit}' 로 저장돼 "
+            "있습니다.",
+            status=422,
+        )
+    if parameters.is_parameterized(db, key):
+        raise AppError(
+            "MNX-CATALOG-0068",
+            f"'{definition.name}' 은 변수 여러 개를 담고 있어 목록에서 범위로 거를 수 "
+            "없습니다 — 값 검색에서 변수(`term`)를 정해 찾으세요.",
+            status=422,
+        )
+    si_unit = definition.si_unit or ""
+    known = units.canonical(si_unit) is not None
+    raw = not known and same_symbol(unit, si_unit)
+    if not known and not raw:
+        # 환산표가 모르는 눈금에 다른 단위로 물으면 차원 검사도 못 한다 — 그대로 환산하면
+        # 「HV 200」 을 200 MPa 로 바꿔 견주는 꼴이 된다.
+        raise AppError(
+            "MNX-CATALOG-0069",
+            f"'{definition.name}' 의 단위 '{si_unit}' 는 환산표에 없어 그 단위로만 거를 수 "
+            "있습니다.",
+            status=422,
+        )
+    low, high = bounds(
+        unit=unit,
+        si_unit=si_unit,
+        minimum=minimum,
+        maximum=maximum,
+        near=None,
+        convert=not raw,
+    )
+    return ValueRange(
+        key=key,
+        low=low,
+        high=high,
+        unit=unit if raw else (units.canonical(unit) or unit),
+        raw=raw,
+    )
+
+
+def material_ids_in(db: Session, window: ValueRange) -> Select[tuple[uuid.UUID]]:
+    """**그 범위의 값을 든 사내 재료** — 시험으로 잰 값 또는 선언 물성(재료 · 시료).
+
+    재료 목록의 「물성 값」 거르기가 쓴다(2026-10-04). 값 검색(`measured_hits` ·
+    `internal_hits`)과 같은 규칙이지만 **자르지 않는다** — 목록을 거르는 데 상한을 걸면
+    상한 밖의 재료가 「없는」 것이 된다. 값을 꺼내지 않고 id 만 묻는다.
+
+    권한은 부르는 쪽이 건다(이 모듈의 머리말).
+    """
+    parts: list[Select[Any]] = []
+    measured = tuple(sorted({scalar for _plugin, scalar in registry.measured_by(window.key)}))
+    if measured:
+        element = func.jsonb_array_elements(ProcessingResult.scalars).table_valued("value")
+        scalar_key = cast(element.c.value, JSONB)["key"].astext
+        scalar_value = cast(cast(element.c.value, JSONB)["value"].astext, Float)
+        parts.append(
+            select(Sample.material_id)
+            .select_from(ProcessingResult)
+            .join(TestRun, TestRun.adopted_result_id == ProcessingResult.id)
+            .join(Specimen, Specimen.id == TestRun.specimen_id)
+            .join(Sample, Sample.id == Specimen.sample_id)
+            .join(element, true())
+            .where(
+                TestRun.deleted_at.is_(None),
+                scalar_key.in_(measured),
+                scalar_value >= window.low,
+                scalar_value <= window.high,
+            )
+        )
+        # **묶음 결과도** — 재료마다 묶음 종류별 최신 하나(`group_hits` 와 같은 규칙).
+        parts.append(
+            select(GroupResult.material_id).where(
+                GroupResult.id.in_(latest_groups()),
+                _group_value_in(measured, window.low, window.high),
+            )
+        )
+    links = select(VocabularyTerm.value, PropertyLink.scale).join(
+        VocabularyTerm, VocabularyTerm.id == PropertyLink.term_id
+    )
+    for item, scale in db.execute(links.where(PropertyLink.property_key == window.key)).all():
+        path, named = _declared_path(
+            item, window.low, window.high, scale=scale, condition=None
+        )
+        wanted = cast([{"item": item}], JSONB)
+        for owner, column, alive in (
+            (Material.id, Material.declared_properties, Material.deleted_at.is_(None)),
+            (Sample.material_id, Sample.declared_properties, Sample.deleted_at.is_(None)),
+        ):
+            parts.append(
+                select(owner).where(
+                    alive,
+                    # GIN 색인을 타는 `@>` 로 먼저 좁힌다(`internal_hits` 와 같다).
+                    column.op("@>")(wanted),
+                    func.jsonb_path_exists(
+                        column,
+                        cast(literal(path), JSONPATH),
+                        cast(literal(named, JSONB), JSONB),
+                    ),
+                )
+            )
+    if not parts:
+        return select(Material.id).where(false())
+    return select(union(*parts).subquery().c[0])

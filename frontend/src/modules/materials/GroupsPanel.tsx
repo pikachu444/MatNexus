@@ -38,11 +38,23 @@
 import { useState } from 'react'
 import { Check, FileDown, Layers, Pencil, RefreshCw, Trash2, X } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
+import { BlockPlotView } from '@/modules/fitting/CardBlocks'
 import { CardFromDialog } from '@/modules/fitting/CardFromDialog'
 import { fittingApi } from '@/modules/fitting/api'
+import type { BlockSpec } from '@/modules/fitting/api'
 
 import { groupsApi } from '@/modules/materials/api.groups'
+import { processingApi } from '@/modules/processing/api'
+import type { ProcessingResult } from '@/modules/processing/api'
+import { fetchAll } from '@/shared/api/paging'
 import { masterCurveGap } from '@/shared/masterCurveGap'
+
+/** 구성원 조건(`needs`)을 사람 말로 — 종류마다 조건이 다른 묶음의 안내에 쓴다. */
+const NEEDS_LABELS: Record<string, string> = {
+  adopted_result: '채택된 처리 결과',
+  master_curve: '대표 마스터커브',
+  summary: '표로 넣은 요약값',
+}
 import type { GroupResult, GroupingSpec } from '@/modules/materials/api.groups'
 import { testsApi } from '@/modules/tests/api'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
@@ -64,12 +76,23 @@ import { useRowSelection } from '@/shared/hooks/useRowSelection'
 import { formatScalar } from '@/shared/units'
 
 /** 값 한 줄. 단위는 **서버가 준 것**을 쓴다(라벨에 손으로 안 적는다). */
-function Value({ label, value, unit }: { label: string; value: number; unit: string }) {
+function Value({
+  label,
+  value,
+  unit,
+  span = false,
+}: {
+  label: string
+  value: number
+  unit: string
+  /** 차이(폭)인 값 — 오프셋을 빼지 않는다(WLF C2 51.6 K 가 -221.6 °C 로 섰다). */
+  span?: boolean
+}) {
   return (
     <div>
       <dt className="text-muted-foreground text-xs">{label}</dt>
       <dd className="font-mono text-sm tabular-nums">
-        {unit === '1' ? value.toPrecision(4) : formatScalar(value, unit, undefined)}
+        {unit === '1' ? value.toPrecision(4) : formatScalar(value, unit, undefined, span)}
       </dd>
     </div>
   )
@@ -86,6 +109,7 @@ interface RateBin {
 function GroupCard({
   row,
   spec,
+  plots = [],
   onCardMade,
   onChanged,
   onError,
@@ -93,6 +117,8 @@ function GroupCard({
 }: {
   row: GroupResult
   spec?: GroupingSpec
+  /** 그래프를 선언한 카드 블록들 — 결과의 점이 그 x · y 키를 들고 있으면 그 선언대로 그린다. */
+  plots?: BlockSpec[]
   /** 카드를 만든 뒤. CAE 카드 탭 안에 있으면 목록을 다시 읽고, 없으면 그 탭으로 간다. */
   onCardMade?: () => void
   /** 메모를 고치거나 지운 뒤 — 목록을 다시 읽는다. */
@@ -133,9 +159,33 @@ function GroupCard({
   const fit = (row.detail?.fit as Record<string, number> | undefined) ?? {}
   // **그 밖의 묶음은 서버가 「카드를 만들 수 있다」 고 말한 것만.** 플러그인이 `card=` 로
   // 블록을 선언했으면 공용 길(`/fitting/cards/from-group`)로 간다 — 확장 폴더의 묶음이
-  // 화면 한 줄 없이 카드까지 가는 자리다. 제 경로가 있는 속도·Prony 는 위에서 잡힌다.
-  const generic = Boolean(spec?.makes_card) && rates.length === 0 && terms.length === 0
+  // 화면 한 줄 없이 카드까지 가는 자리다. 제 경로가 있는 속도 묶음은 위에서 잡힌다.
+  //
+  // **항이 있어도 카드를 선언한 묶음은 공용 길이다(2026-10-13).** 전에는 항이 있으면 DMA 의
+  // 「점탄성 카드 생성 (글로벌 피팅)」 창으로 갔다 — 응력완화의 시간 영역 Prony 가 「마스터커브를
+  // 한 번에 맞춘」 창으로 열렸고, 제 블록(순간 탄성률 E₀ 를 탄성 칸으로)을 두고 DMA 경로로 카드를 지었다.
+  const declaresCard = Boolean(spec?.makes_card)
+  const generic = declaresCard && rates.length === 0
+  const pronyPath = terms.length > 0 && !declaresCard
+  const shiftMethod = row.detail?.shift_method ? String(row.detail.shift_method) : ''
   const makes = (spec?.makes_values ?? []).filter((one) => row.values[one.key] != null)
+  // **그래프도 결과의 모양이 고른다**(2026-10-22). S-N 묶음의 점(`detail.points`)은 S-N 카드
+  // 블록의 행과 같은 키(응력 진폭 · 파단 수명 · 런아웃)를 든다 — 플러그인 id 를 외우지 않고,
+  // 점이 x · y 키를 다 든 블록 선언을 찾아 그 선언대로 그린다. 계수 선은 결과의 값에서.
+  const points = (row.detail?.points as Record<string, unknown>[] | undefined) ?? []
+  // **계수 선의 키가 결과에 있는 블록**을 고른다(2026-11-14). 한 직선 · 2구간 S-N 은 점의 키가
+  // 같아, 점만 보고 고르면 2구간 결과에 한 직선 그래프가 잡혀 선이 빠졌다.
+  const plotted =
+    points.length > 0
+      ? plots.find((one) => {
+          const plot = one.plot
+          return (
+            plot != null &&
+            points.every((point) => plot.x in point && plot.y in point) &&
+            (plot.line == null || row.values[plot.line.coefficient] != null)
+          )
+        })
+      : undefined
 
   return (
     <div className="rounded-md border p-3">
@@ -181,7 +231,9 @@ function GroupCard({
           description={
             <>
               시편 여럿의 마스터커브를 한 번에 맞춘 <b>Prony 계수 한 벌</b>이 점탄성 블록으로,
-              순간 탄성률이 탄성 블록으로 실립니다. 기준 온도 하나에서만 유효합니다.
+              순간 탄성률이 탄성 블록으로 실립니다. 시편들의 이동인자를 모아 다시 맞춘{' '}
+              <b>온도 이동(WLF · Arrhenius)</b>도 함께 실립니다 — 이동을 모르는 시편이 있거나
+              방법이 섞이면 싣지 않고, 그 카드는 기준 온도에서만 유효합니다.
             </>
           }
           preview={
@@ -199,6 +251,7 @@ function GroupCard({
                 {terms.length}항 · 시편 {row.used.length}건
                 {method && ` · ${method}`}
               </li>
+              <li>온도 이동: {shiftMethod || '없음 — 기준 온도에서만 유효'}</li>
             </ul>
           }
           suggestedLabel={`${spec?.label ?? '점탄성'} · ${terms.length}항`}
@@ -218,8 +271,9 @@ function GroupCard({
           title={`${spec.label} 카드 생성`}
           description={
             <>
-              이 묶음의 결과가 카드 블록으로 실립니다. 탄성계수는 구성원의 채택 결과를
-              평균하고, 없으면 재료에 적어 둔 값을 씁니다.
+              이 묶음의 결과가 카드 블록으로 실립니다. 탄성계수는 묶음이 낸 값(예: 순간
+              탄성률 E₀)이 있으면 그것을, 없으면 구성원의 채택 결과 평균을, 그것도 없으면 재료에
+              적어 둔 값을 씁니다. 푸아송비 · 밀도는 재료에서 물려받습니다.
             </>
           }
           preview={
@@ -267,8 +321,9 @@ function GroupCard({
         )}
         {/* **Prony 묶음도 카드가 된다.** 서버는 `group_result_id` 를 받았는데 화면에 단추가
             없어서, 글로벌 피팅을 하고도 카드는 시편 하나의 적합으로만 만들 수 있었다
-            (2026-09-05). 항이 있으면 Prony 결과다 — 플러그인 id 를 화면이 외우지 않는다. */}
-        {terms.length > 0 && (
+            (2026-09-05). 항이 있으면 Prony 결과다 — 플러그인 id 를 화면이 외우지 않는다.
+            카드를 스스로 선언한 묶음(응력완화의 시간 영역 Prony)은 아래 공용 길로 간다. */}
+        {pronyPath && (
           <Button
             size="sm"
             variant="outline"
@@ -386,9 +441,12 @@ function GroupCard({
             label={units.get(key)?.label ?? key}
             value={value}
             unit={units.get(key)?.si_unit ?? '1'}
+            span={units.get(key)?.is_span ?? false}
           />
         ))}
       </dl>
+
+      {plotted && <BlockPlotView spec={plotted} values={row.values} rows={points} />}
 
       <p className="text-muted-foreground mt-2 font-mono text-xs break-all">
         {row.used.join(' · ')}
@@ -448,12 +506,19 @@ function GroupCard({
 export function GroupsPanel({
   materialId,
   appliesTo,
+  only,
   list = true,
   onCardMade,
+  onGroupsChanged,
 }: {
   materialId: string
   /** 묶음 결과로 카드를 만든 뒤. CAE 카드 탭이 목록을 다시 읽는 데 쓴다. */
   onCardMade?: () => void
+  /**
+   * 묶음 결과를 만들거나 지운 뒤 — **재료 화면의 물성 표가 다시 읽는다**(2026-11-28 전반 점검). CAE 카드
+   * 탭에서 만든 · 지운 글로벌 피팅이 「물성」 탭의 `[피팅]` 줄에 새로고침 전까지 안 섰다.
+   */
+  onGroupsChanged?: () => void
   /**
    * 이 시험종류에 쓸 수 있는 방법만. 안 주면 전부.
    *
@@ -461,6 +526,13 @@ export function GroupsPanel({
    * 붙고 인장에는 쓸 방법이 아예 없다.
    */
   appliesTo?: string
+  /**
+   * **이 방법 하나만**(묶음 플러그인 id). CAE 카드 탭의 단추는 방법마다 하나라, 누른 방법의
+   * 창이어야 한다 — 시험종류(`appliesTo`)로만 거르면 같은 종류를 받는 다른 방법이 섞인다.
+   * 실측(2026-11-15): 「응력완화 + DMA」 단추가 DMA Prony 를 기본으로 골라 열렸고 목록에도 DMA
+   * Prony 묶음이 섰다. 거꾸로 DMA 의 「점탄성 카드」 창에는 잇는 묶음이 끼었다.
+   */
+  only?: string
   /**
    * 만든 결과 목록도 여기서 보일까.
    *
@@ -474,6 +546,14 @@ export function GroupsPanel({
   const [open, setOpen] = useState(false)
   const [kind, setKind] = useState('')
   const [options, setOptions] = useState<Record<string, string>>({})
+  /**
+   * **채택하지 않은 결과도 쓴다**(2026-11-14, VOC 49). 부품 · 적층판의 등가 E 처럼 공식 물성으로
+   * 채택하지는 않지만 해석용 선형 카드는 필요한 값이 있다. 켜면 미채택 시험도 후보에 뜨고, 고른
+   * 시험마다 쓸 결과를 고른다 — 채택은 그대로라 재료 통계에는 안 섞인다.
+   */
+  const [anyResult, setAnyResult] = useState(false)
+  const [resultsOf, setResultsOf] = useState<Record<string, ProcessingResult[]>>({})
+  const [useResult, setUseResult] = useState<Record<string, string>>({})
   /** 어느 결과의 설정을 채워 열었나. 모달 머리에 적는다 — 빈 손으로 연 것과 다르다. */
   const [basedOn, setBasedOn] = useState<GroupResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -481,19 +561,32 @@ export function GroupsPanel({
 
   const kinds = useResource(() => groupsApi.kinds(appliesTo), [appliesTo])
   const rows = useResource(() => groupsApi.ofMaterial(materialId), [materialId])
+  // 그래프 선언은 카드 블록이 갖는다 — 묶음 결과도 같은 선언으로 그린다(못 받으면 그래프만 빠진다).
+  const blocks = useResource(() => fittingApi.blocks(), [])
+  const plots = (blocks.data ?? []).filter((one) => one.plot != null)
   // 적합에 쓸 후보는 **채택까지 끝난 것**이 아니라 읽힌 것 전부다 — 마스터커브는
-  // 채택과 무관하게 만든다.
+  // 채택과 무관하게 만든다. **표로 넣은 시험(`imported`)도 읽힌 것이다** — 「완료」 만 받던
+  // 때 피로 시험 26건이 S-N 후보에서 0건이었다(v1.285.0 보고). 곡선이 필요한 묶음은 아래
+  // `needs` 가 거른다(마스터커브 수 · 채택 결과).
+  // **전부 이어 받는다**(2026-11-15 전반 점검). 200건 한 쪽만 받으면 시험이 많은 재료에서 후보가
+  // 말없이 잘렸다 — 종류를 가리지 않고 받은 뒤 화면에서 걸러, DMA 후보가 인장에 밀려 빠지고
+  // 옛 묶음을 「다시 맞추기」 로 열면 200건 밖 구성원이 선택에서 빠진 채 제출됐다.
   const runs = useResource(
-    () => testsApi.runs({ material_id: materialId, status: 'parsed', limit: 200 }),
+    () =>
+      fetchAll((limit, offset) =>
+        testsApi.runs({ material_id: materialId, readable: true, limit, offset })
+      ),
     [materialId]
   )
 
-  const specs = kinds.data ?? []
+  const specs = (kinds.data ?? []).filter((one) => !only || one.id === only)
   const chosen = specs.find((one) => one.id === kind) ?? specs[0]
   // **시험종류로 열었으면 결과도 그 방법의 것만.** 점탄성 창에 속도별 묶음이 섞여 서면
   // 무엇을 보는 창인지 흐려진다. `kinds` 가 아직 안 왔으면 전부 — 비워 두면 「없다」 로 읽힌다.
   const shownRows = (rows.data ?? []).filter(
-    (row) => !appliesTo || !kinds.data || specs.some((one) => one.id === row.plugin_id)
+    (row) =>
+      (!only || row.plugin_id === only) &&
+      (!appliesTo || !kinds.data || specs.some((one) => one.id === row.plugin_id))
   )
 
   /**
@@ -515,14 +608,21 @@ export function GroupsPanel({
   // 속도별 묶음은 채택된 처리 결과가 있어야 한다 — 화면이 플러그인 id 로
   // 알아맞히면 새 묶음마다 여기를 고쳐야 한다. 없으면 마스터커브로 본다(옛 응답).
   const needs = chosen?.needs ?? 'master_curve'
+  /**
+   * **시험 종류마다 조건이 다른 묶음**(2026-11-15, VOC 52) — 응력완화 + DMA 를 잇는 묶음은
+   * 응력완화에는 채택된 결과, DMA 에는 마스터커브가 있어야 한다. 비면 `needs` 하나다.
+   */
+  const byType: Record<string, string> = chosen?.needs_by_type ?? {}
+  const mixedNeeds = Object.keys(byType).length > 0
+  const needsOf = (run: { test_type_key: string }) => byType[run.test_type_key] ?? needs
   // `summary` 는 곡선 없이 표로 넣은 시험(피로) — 종류가 맞으면 전부 후보다. 요약값이
   // 빠진 시험은 서버가 묶을 때 이름을 대고 막는다.
-  const candidates =
-    needs === 'adopted_result'
-      ? kindMatched.filter((run) => !!run.adopted_result_id)
-      : needs === 'summary'
-        ? kindMatched
-        : kindMatched.filter((run) => (run.master_curve_count ?? 0) > 0)
+  const candidates = kindMatched.filter((run) => {
+    const wanted = needsOf(run)
+    if (wanted === 'adopted_result') return anyResult || !!run.adopted_result_id
+    if (wanted === 'summary') return true
+    return (run.master_curve_count ?? 0) > 0
+  })
   const unadopted = kindMatched.length - candidates.length
   // **Shift 로 범위를 고른다.** 온도 여섯 단이면 여섯 번 누르게 된다.
   const selection = useRowSelection(candidates.map((run) => run.id))
@@ -553,14 +653,29 @@ export function GroupsPanel({
     setOpen(true)
   }
 
+  /** 그 시험의 처리 결과 목록 — 고르기 칸을 열 때 한 번만 읽는다. */
+  async function loadResults(runId: string) {
+    if (resultsOf[runId]) return
+    const found = await processingApi.results(runId)
+    setResultsOf((now) => ({ ...now, [runId]: found }))
+  }
+
   async function create() {
     if (!chosen) return
     setBusy(true)
     setFailed(null)
     try {
+      // 채택과 다른 결과를 고른 시험만 보낸다 — 나머지는 서버가 채택 결과를 쓴다.
+      const results = Object.fromEntries(
+        [...picked]
+          .filter((id) => anyResult && useResult[id])
+          .filter((id) => useResult[id] !== kindMatched.find((run) => run.id === id)?.adopted_result_id)
+          .map((id) => [id, useResult[id]])
+      )
       await groupsApi.create({
         plugin_id: chosen.id,
         run_ids: [...picked],
+        ...(Object.keys(results).length > 0 ? { results } : {}),
         options: Object.fromEntries(
           Object.entries(options)
             .filter(([, value]) => value !== '')
@@ -575,6 +690,7 @@ export function GroupsPanel({
       setBasedOn(null)
       selection.clear()
       rows.reload()
+      onGroupsChanged?.()
     } catch (error) {
       setFailed(error as Error)
     } finally {
@@ -649,8 +765,12 @@ export function GroupsPanel({
               key={row.id}
               row={row}
               spec={specs.find((s) => s.id === row.plugin_id)}
+              plots={plots}
               onCardMade={onCardMade}
-              onChanged={() => rows.reload()}
+              onChanged={() => {
+                rows.reload()
+                onGroupsChanged?.()
+              }}
               onError={setFailed}
               onRefit={openFrom}
             />
@@ -672,12 +792,22 @@ export function GroupsPanel({
 
                 **명사형으로 적는다**(2026-09-05). 「~합니다」 로 풀어 쓴 설명은
                 길고 말투가 도드라져 읽히지 않았다 — 보고서처럼 끊는다. */}
-            {needs === 'summary' ? (
+            {mixedNeeds ? (
+              <DialogDescription>
+                <b>종류가 다른 시험을 함께 투입.</b> 시험 종류마다 필요한 것:{' '}
+                {Object.entries(byType)
+                  .map(([key, wanted]) => `${key} — ${NEEDS_LABELS[wanted] ?? wanted}`)
+                  .join(' · ')}
+                .
+              </DialogDescription>
+            ) : needs === 'summary' ? (
               <DialogDescription>
                 <b>표로 넣은 시험 여럿의 조건·요약값을 한 계산에 투입.</b>
                 <br />
                 S-N 의 경우: 시험 조건의 응력 진폭과 요약값의 파단 수명(cycles_to_failure)·
-                런아웃(runout)으로 Basquin 곡선 산출. 채택 결과 불필요.
+                런아웃(runout)으로 Basquin 곡선(한 직선) 또는 2구간 곡선(꺾임 수명 Nc1 · 두
+                기울기) 산출. 2구간은 한 직선과 견준 판정(F 검정 · ΔBIC) 함께 표시. 채택 결과
+                불필요.
               </DialogDescription>
             ) : needs === 'adopted_result' ? (
               <DialogDescription>
@@ -872,6 +1002,30 @@ export function GroupsPanel({
                     />
                     <span className="font-mono text-xs">{run.record_name}</span>
                     <span className="text-muted-foreground text-xs">{run.orientation}</span>
+                    {anyResult && picked.has(run.id) && (
+                      <select
+                        aria-label={`${run.record_name} 쓸 결과`}
+                        className="ml-auto rounded border px-1 text-xs"
+                        value={useResult[run.id] ?? run.adopted_result_id ?? ''}
+                        onFocus={() => void loadResults(run.id)}
+                        onChange={(event) =>
+                          setUseResult((now) => ({ ...now, [run.id]: event.target.value }))
+                        }
+                      >
+                        {!run.adopted_result_id && !useResult[run.id] && (
+                          <option value="">쓸 결과 고르기</option>
+                        )}
+                        {run.adopted_result_id && !resultsOf[run.id] && (
+                          <option value={run.adopted_result_id}>채택된 결과</option>
+                        )}
+                        {(resultsOf[run.id] ?? []).map((one) => (
+                          <option key={one.id} value={one.id}>
+                            {one.is_adopted ? '채택 · ' : '미채택 · '}
+                            {(one.recipe_label ?? '레시피 없이') + ' · ' + one.created_at.slice(0, 16)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </label>
                 ))}
                 {candidates.length === 0 && (
@@ -885,17 +1039,38 @@ export function GroupsPanel({
               {/* **왜 이것만 뜨는지 말한다.** 아무 말 없이 걸러 두면 「내 시험이
                   왜 없지」 가 된다. 그리고 **몇 건이 왜 빠졌는지**가 다음 할 일을
                   가리킨다 — 마스터커브를 만들면 그것도 쓸 수 있다. */}
-              {needs === 'summary' ? (
+              {mixedNeeds ? (
+                <p className="text-muted-foreground text-xs">
+                  시험 종류마다 조건을 갖춘 시험만 표시(
+                  {Object.entries(byType)
+                    .map(([key, wanted]) => `${key}: ${NEEDS_LABELS[wanted] ?? wanted}`)
+                    .join(' · ')}
+                  ).{unadopted > 0 && ` ${unadopted}건은 조건이 없어 제외.`}
+                </p>
+              ) : needs === 'summary' ? (
                 <p className="text-muted-foreground text-xs">
                   이 종류의 시험 전부 표시 — 조건·요약값이 빠진 시험은 묶을 때 이름을 대고
                   막힘.
                 </p>
               ) : needs === 'adopted_result' ? (
-                <p className="text-muted-foreground text-xs">
-                  채택된 처리 결과가 있는 시험만 표시.
-                  {unadopted > 0 &&
-                    ` ${unadopted}건은 미채택으로 제외 — 그 시험의 「결과」 탭에서 채택 후 사용 가능.`}
-                </p>
+                <div className="space-y-1">
+                  <p className="text-muted-foreground text-xs">
+                    {anyResult
+                      ? '처리 결과가 있는 시험 전부 표시 — 고른 시험마다 쓸 결과 선택(기본은 채택된 결과).'
+                      : '채택된 처리 결과가 있는 시험만 표시.'}
+                    {!anyResult &&
+                      unadopted > 0 &&
+                      ` ${unadopted}건은 미채택으로 제외 — 그 시험의 「결과」 탭에서 채택 후 사용 가능.`}
+                  </p>
+                  <label className="flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={anyResult}
+                      onChange={(event) => setAnyResult(event.target.checked)}
+                    />
+                    채택하지 않은 결과도 쓰기 — 카드 · 덱에 「미채택 결과로 만든 카드」 기재
+                  </label>
+                </div>
               ) : (
                 <p className="text-muted-foreground text-xs">
                   마스터커브가 있는 시험만 표시.
@@ -912,7 +1087,11 @@ export function GroupsPanel({
             <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
               취소
             </Button>
-            <Button onClick={() => void create()} disabled={busy || picked.size < 2}>
+            <Button
+              onClick={() => void create()}
+              // 묶음마다 받는 최소 수가 다르다(2026-11-14, VOC 51) — 폼 압축 곡선은 시편 하나.
+              disabled={busy || picked.size < (chosen?.min_members ?? 2)}
+            >
               {busy ? '적합 중…' : `시편 ${picked.size}건 적합`}
             </Button>
           </DialogFooter>

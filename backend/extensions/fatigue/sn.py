@@ -2,6 +2,10 @@
 
 Basquin    S = A · N^b        로그-로그에서 직선: log S = log A + b·log N
 
+**맞출 때는 수명을 응력에 회귀한다**(ASTM E739 — 수명이 종속변수다): log N = c0 + c1·log S 를
+맞추고 b = 1/c1, A = 10^(-c0/c1) 로 뒤집는다. 응력을 수명에 회귀하면 수명의 흩어짐이 회귀변수에
+들어가 기울기가 완만해진다.
+
 런아웃(안 부러진 채 멈춘 시편)은 **적합에서 뺀다** — 그 점은 수명이 아니라 하한이다.
 넣으면 곡선이 위로 휘어 안전하지 않은 쪽으로 틀린다. 뺐다는 사실과 몇 건인지는
 결과에 남고, 점은 표에 런아웃 표시로 남는다.
@@ -73,11 +77,23 @@ def sn_curve(
 
     log_n = np.log10(cycles)
     log_s = np.log10(stress)
-    b, log_a = np.polyfit(log_n, log_s, 1)
-    predicted = log_a + b * log_n
-    residual = log_s - predicted
+    if float(np.ptp(log_s)) == 0.0:
+        raise GroupError(
+            "응력 진폭이 모두 같습니다 — 수명을 응력에 회귀할 수 없습니다. "
+            "다른 응력 진폭의 시험을 더하세요."
+        )
+    # **수명이 종속변수다**(ASTM E739). 흩어짐은 수명 쪽에 있다 — 같은 응력에서 수명이 몇 배
+    # 갈린다. 전에는 log S 를 log N 에 회귀해(2026-10-04 점검) 기울기가 완만해졌고 긴 수명의
+    # 강도가 높게 나왔다(합성 시험: 참 b=-0.100 → -0.092, 1e7 강도 +4.4%). 이제 log N 을
+    # log S 에 맞추고 Basquin 꼴로 뒤집는다: log N = c0 + c1·log S → b = 1/c1, log A = -c0/c1.
+    slope, intercept = (float(one) for one in np.polyfit(log_s, log_n, 1))
+    if slope == 0.0:
+        raise GroupError("수명이 응력에 따라 변하지 않습니다 — 기울기를 정할 수 없습니다.")
+    b = 1.0 / slope
+    log_a = -intercept / slope
+    residual = log_n - (intercept + slope * log_s)
     ss_res = float(np.sum(residual**2))
-    ss_tot = float(np.sum((log_s - log_s.mean()) ** 2))
+    ss_tot = float(np.sum((log_n - log_n.mean()) ** 2))
     r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
     a = float(10.0**log_a)
     if b >= 0:
@@ -89,6 +105,8 @@ def sn_curve(
     values: dict[str, float] = {
         "basquin_a": a,
         "basquin_b": float(b),
+        # 문헌 σf′ 은 2N(역전 수) 기준이다: A·N^b = σf′·(2N)^b → σf′ = A·2^(-b).
+        "fatigue_strength_coefficient": a * 2.0 ** (-float(b)),
         "sn_r_squared": float(r_squared),
         "point_count": float(len(fitted)),
         "runout_count": float(len(runouts)),
@@ -97,7 +115,9 @@ def sn_curve(
     }
     for level in levels:
         values[f"strength_at_{_level_key(level)}"] = float(a * level**b)
-    # 로그 잔차의 표준편차 — 흩어짐. 같은 응력에서 수명이 열 배 갈리는 것이 피로다.
+    warnings.extend(extrapolation_warnings(levels, values["cycles_min"], values["cycles_max"]))
+    # **수명의 흩어짐** — log N 잔차의 표준편차(자릿수). 같은 응력에서 수명이 열 배 갈리는 것이
+    # 피로다. 전에는 log S 잔차라 이 값의 약 |b| 배(≈1/10)였다.
     if len(fitted) > 2:
         values["log_scatter"] = float(np.sqrt(ss_res / (len(fitted) - 2)))
 
@@ -175,6 +195,39 @@ def _levels(raw: str) -> tuple[float, ...]:
     return tuple(sorted(set(found)))
 
 
+#: 범위 끝과 같은 수명을 「안」 으로 읽는 여유 — 1e5 회 파단점에서 읽은 1e5 강도는 외삽이
+#: 아니다.
+_EDGE = 1e-9
+
+
+def extrapolation_warnings(
+    levels: Sequence[float], cycles_min: float, cycles_max: float
+) -> list[str]:
+    """피로 강도를 읽은 수명이 **잰 파단 수명 범위 밖**이면 값마다 「외삽」 경고(2026-11-15).
+
+    값은 그대로 낸다 — 1e7 강도는 관례 수명이라 늘 읽고 싶은 값이다. 다만 파단점 넷(1e4~2e5
+    회)으로 1e7 강도를 읽으면 직선을 두 자릿수 늘린 것이다. 고주기 쪽은 꺾이거나(2구간) 피로
+    한도로 눕는 일이 흔해 범위 밖의 값은 어느 쪽으로든 틀릴 수 있다 — 그런데 전에는 경고 없이
+    범위 안의 값과 똑같이 나갔다. 경고는 묶음 → 카드 근거(`notes`)까지 간다.
+    """
+    found: list[str] = []
+    for level in levels:
+        if cycles_min * (1 - _EDGE) <= level <= cycles_max * (1 + _EDGE):
+            continue
+        side = "짧은" if level < cycles_min else "긴"
+        found.append(
+            f"피로 강도 @{_level_key(level)} 은 외삽입니다 — 수명 {_cycles(level)} 회가 "
+            f"잰 파단 수명 범위({_cycles(cycles_min)} ~ {_cycles(cycles_max)} 회)보다 "
+            f"{side} 쪽이라 곡선을 그 너머로 늘려 읽은 값입니다."
+        )
+    return found
+
+
+def _cycles(value: float) -> str:
+    """수명을 짧게 — `1e4` · `2.35e5` · `500`(`:.3g` 의 `e+04` 를 `e4` 로)."""
+    return f"{value:.3g}".replace("e+0", "e").replace("e+", "e")
+
+
 def _level_key(level: float) -> str:
     """1e6 → `1e6`, 500000 → `5e5`. 값 이름에 든 수명."""
     exponent = math.floor(math.log10(level))
@@ -213,6 +266,13 @@ def card_blocks(
                     "stress_amplitude": float(p["stress_amplitude"]),
                     "cycles_to_failure": float(p["cycles_to_failure"]),
                     "runout": 1.0 if p.get("runout") else 0.0,
+                    # 응력비 — S-N 곡선은 R 하나의 것이라 덱이 그것을 적는다(평균응력 보정을
+                    # 두 번 하지 않게). 모르면 안 싣는다.
+                    **(
+                        {"stress_ratio": float(p["stress_ratio"])}
+                        if isinstance(p.get("stress_ratio"), int | float)
+                        else {}
+                    ),
                 }
                 for p in points
             ],

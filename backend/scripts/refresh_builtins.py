@@ -29,6 +29,13 @@ sys.path.insert(0, str(BACKEND_DIR))
 import app.all_models  # noqa: E402,F401
 from _console import survive_cp949  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
+from app.modules.catalog.descriptions import refresh_property_descriptions  # noqa: E402
+from app.modules.catalog.links import ensure_builtin_property_links  # noqa: E402
+from app.modules.catalog.local_definitions import (  # noqa: E402
+    ensure_axis_extensions,
+    ensure_local_definitions,
+)
+from app.modules.catalog.taxonomy import ensure_builtin_property_fields  # noqa: E402
 from app.modules.tests.definitions import (  # noqa: E402
     ensure_builtin_test_types,
     refresh_builtin_test_types,
@@ -51,7 +58,7 @@ survive_cp949()
 
 def run(db) -> dict[str, list[str]]:  # type: ignore[no-untyped-def]
     """순서가 있다 — 축이 있어야 칸·항목이 붙고, 시험 종류가 있어야 프로파일이 붙는다."""
-    return {
+    report = {
         "축 만듦": ensure_builtin_vocabularies(db),
         "축 칸 만듦": ensure_builtin_axis_fields(db),
         "축 칸 맞춤": refresh_builtin_axis_fields(db),
@@ -62,7 +69,22 @@ def run(db) -> dict[str, list[str]]:  # type: ignore[no-untyped-def]
         "시험 종류 맞춤": refresh_builtin_test_types(db),
         "형식 프로파일 만듦": ensure_builtin_format_profiles(db),
         "형식 프로파일 맞춤": refresh_builtin_format_profiles(db),
+        # 물성 분류의 씨앗 분야(ADR 0054) — 없는 것만. 고친 이름 · 폐기한 분야는 그대로 둔다.
+        "물성 분야 만듦": ensure_builtin_property_fields(db),
+        # MatNexus 가 정한 문헌 정의 키(ADR 0068) — 없는 것만. 반입 묶음이 이 키에 값을 단다.
+        "문헌 기본 정의 만듦": ensure_local_definitions(db),
+        "이관 정의에 축 덧붙임": ensure_axis_extensions(db),
+        # **맨 뒤다.** 항목이 있어야 이을 수 있고, 문헌 정의도 있어야 한다 —
+        # 정의는 배포에서 이 뒤에 적재되므로 갓 설치한 서버에서는 여기서 아무것도
+        # 안 만들어진다. 배포가 카탈로그를 심은 뒤 이 스크립트를 한 번 더 부른다.
+        "물성 항목 연결 만듦": ensure_builtin_property_links(db),
     }
+    # 정의문도 문헌 정의가 있어야 붙는다 — 연결과 같은 까닭으로 맨 뒤(ADR 0050). 사람이 고친
+    # 정의문은 안 덮고 이름만 적는다.
+    filled, kept = refresh_property_descriptions(db)
+    report["물성 정의문 채움"] = filled
+    report["물성 정의문 — 사람이 고쳐 안 덮음"] = kept
+    return report
 
 
 def main() -> int:

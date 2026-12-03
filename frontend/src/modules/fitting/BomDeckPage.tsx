@@ -18,6 +18,7 @@ import { useMemo, useState } from 'react'
 
 import { api } from '@/shared/api/client'
 import type { components } from '@/shared/api/schema'
+import { chosenSystem } from '@/shared/api/unitSystems'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Button } from '@/shared/components/ui/button'
@@ -43,7 +44,7 @@ interface Row {
   cardLabel: string | null
   /** 문헌 매칭 — 사내가 없으면 이걸로 메꾸고, 둘 다면 연결도 건다. */
   catalog: { id: string; name: string } | null
-  /** 문헌 스칼라로 곡선을 지어 *MAT_024 까지 — 사람이 켜야 켜진다(합성 표지 필수). */
+  /** 문헌 스칼라로 곡선을 지어 그 솔버의 탄소성 형식까지 — 사람이 켜야 켜진다(합성 표지 필수). */
   synthesize: boolean
   fromMemory: boolean
 }
@@ -91,12 +92,30 @@ function parseRows(cells: string[][], midCol: number | null, nameCol: number): R
 }
 
 export default function BomDeckPage() {
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="BOM 혼합 덱"
+        description="부품표를 붙여넣으면 부품마다 사내 확정 카드(실측)를 먼저 찾고, 없는 부품은 문헌 물성으로 메꿔 해석 덱 한 파일을 만듭니다. 값마다 출처가 각주로 남습니다."
+      />
+      <BomDeck />
+    </div>
+  )
+}
+
+/**
+ * 본문 — **워크벤치의 「부품표(BOM)로 여러 카드를 한 덱에」 가 그대로 세운다**(ADR 0058).
+ * 화면을 둘로 만들면 매칭 기억 · 단위계 · 솔버 고르기가 두 벌로 갈린다.
+ */
+export function BomDeck() {
   const [pasted, setPasted] = useState('')
   const [midCol, setMidCol] = useState<number | null>(0)
   const [nameCol, setNameCol] = useState(1)
   const [rows, setRows] = useState<Row[] | null>(null)
   const [catalogRows, setCatalogRows] = useState<Map<string, CatalogMatchRow>>(new Map())
-  const [units, setUnits] = useState('si')
+  // 안 고르면 서버가 기본이라 한 계(ADR 0036). 전에는 'si' 를 적어 두고 SI 면 비워
+  // 보냈는데, 비운 것은 이제 mm·N·tonne 이다 — SI 를 고른 사람이 mm 덱을 받을 뻔했다.
+  const [units, setUnits] = useState<string | null>(null)
   // **한 파일은 한 솔버다.** 비우면 전처럼 LS-DYNA 안에서 카드마다 가장 곡선다운 형식.
   const [format, setFormat] = useState('')
   const [busy, setBusy] = useState(false)
@@ -105,6 +124,7 @@ export default function BomDeckPage() {
 
   const systems = useResource(() => api.get<UnitSystemOut[]>('/fitting/unit-systems'), [])
   const formats = useResource(() => api.get<ExportFormat[]>('/fitting/formats'), [])
+  const system = chosenSystem(systems.data ?? [], units)
 
   const columns = useMemo(() => splitColumns(pasted), [pasted])
   const width = Math.max(0, ...columns.map((line) => line.length))
@@ -193,7 +213,7 @@ export default function BomDeckPage() {
           catalog_material_id: row.cardId ? null : (row.catalog?.id ?? null),
           synthesize: !row.cardId && row.synthesize,
         })),
-        units: units === 'si' ? null : units,
+        units: system?.key ?? null,
         format: format || null,
       })
       setBuilt(made)
@@ -233,19 +253,18 @@ export default function BomDeckPage() {
   const download = () => {
     if (!built) return
     const blob = new Blob([built.text], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
-    anchor.href = URL.createObjectURL(blob)
+    anchor.href = url
     anchor.download = built.filename
     anchor.click()
-    URL.revokeObjectURL(anchor.href)
+    // **곧바로 풀지 않는다**(2026-10-04) — 저장이 시작되기 전에 주소가 사라지는 브라우저가
+    // 있다. `downloadFile`(shared/api/client) 과 같은 규칙이다.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        title="BOM 혼합 덱"
-        description="부품표를 붙여넣으면 부품마다 사내 확정 카드(실측)를 먼저 찾고, 없는 부품은 문헌 물성으로 메꿔 해석 덱 한 파일을 만듭니다. 값마다 출처가 각주로 남습니다."
-      />
       <ErrorNotice error={error} />
 
       <div className="space-y-2 rounded-md border p-3">
@@ -362,17 +381,14 @@ export default function BomDeckPage() {
             단위계
             <select
               className="border-input rounded border px-1 py-0.5"
-              value={units}
+              value={system?.key ?? ''}
               onChange={(event) => setUnits(event.target.value)}
             >
-              <option value="si">SI (m·kg·s)</option>
-              {(systems.data ?? [])
-                .filter((one) => one.key !== 'si')
-                .map((one) => (
-                  <option key={one.key} value={one.key}>
-                    {one.label}
-                  </option>
-                ))}
+              {(systems.data ?? []).map((one) => (
+                <option key={one.key} value={one.key}>
+                  {one.label}
+                </option>
+              ))}
             </select>
           </label>
           <Button size="sm" onClick={() => void build()} disabled={busy || ready.length === 0}>
@@ -386,8 +402,18 @@ export default function BomDeckPage() {
               </Button>
               <span className="text-muted-foreground text-xs">
                 사내 카드 {built.card_count} · 문헌 {built.literature_count}
+                {built.literature_count > 0 && built.literature_format
+                  ? ` (${built.literature_format})`
+                  : ''}
+                {/* 잰 곡선과 지은 곡선을 갈라 센다 — 실측을 「합성」 으로 세면 지어낸 것으로 읽힌다. */}
+                {(built.measured_curve_count ?? 0) > 0 &&
+                  ` · 문헌 실측 곡선 ${built.measured_curve_count}`}
+                {/* 그림에서 읽은 곡선은 실측에 넣지 않는다(2026-11-28). */}
+                {(built.digitized_curve_count ?? 0) > 0 &&
+                  ` · 그림에서 읽은 곡선 ${built.digitized_curve_count}`}
                 {built.synthetic_count > 0 && ` · 합성 곡선 ${built.synthetic_count}`}
                 {built.skipped.length > 0 && ` · 건너뜀 ${built.skipped.length}`}
+                {(built.fallbacks?.length ?? 0) > 0 && ` · 소성 없이 ${built.fallbacks?.length}`}
               </span>
             </>
           )}
@@ -399,6 +425,21 @@ export default function BomDeckPage() {
           <div className="mb-1 font-medium">건너뛴 부품 — 조용히 빠지지 않습니다</div>
           <ul className="text-muted-foreground space-y-0.5 text-xs">
             {built.skipped.map((one) => (
+              <li key={one.mid}>
+                MID {one.mid} · {one.name} — {one.why}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* **소성 없이 나간 부품**(2026-11-17) — 전에는 소성 표가 없으면 말없이 탄성 재료로 나갔다.
+          받는 쪽은 곡선 재료인 줄 알고 해석을 돌린다. */}
+      {built && (built.fallbacks?.length ?? 0) > 0 && (
+        <div className="rounded-md border border-amber-300 p-3 text-sm">
+          <div className="mb-1 font-medium">소성 없이 나간 부품 — 탄성 재료로 실렸습니다</div>
+          <ul className="text-muted-foreground space-y-0.5 text-xs">
+            {built.fallbacks?.map((one) => (
               <li key={one.mid}>
                 MID {one.mid} · {one.name} — {one.why}
               </li>
@@ -532,7 +573,8 @@ function MatchRow({
             </option>
           ))}
         </select>
-        {/* 곡선 합성 — 지어낸 곡선은 지어냈다고 말한다. 사내 카드가 있으면 실측이 이긴다. */}
+        {/* 곡선 합성 — 지어낸 곡선은 지어냈다고 말한다. 사내 카드가 있으면 실측이 이긴다.
+            문헌에 응력-변형률 곡선이 있으면 덱은 합성 대신 그것을 쓴다(2026-11-08). */}
         {row.catalog && !row.cardId && (
           <label className="text-muted-foreground mt-1 flex items-center gap-1 text-xs">
             <input
@@ -541,7 +583,8 @@ function MatchRow({
               checked={row.synthesize}
               onChange={(event) => onChange({ ...row, synthesize: event.target.checked })}
             />
-            곡선 합성(*MAT_024) — 실측 아님, 덱에 합성 표지
+            곡선 합성 — 문헌 실측 곡선이 있으면 그것, 없으면 합성(실측 아님, 덱에 합성 표지).
+            고무는 곡선 대신 초탄성
           </label>
         )}
       </td>
@@ -550,7 +593,7 @@ function MatchRow({
           <span className="text-emerald-700 dark:text-emerald-500">사내 카드 (곡선)</span>
         ) : row.catalog ? (
           row.synthesize ? (
-            <span className="text-amber-700 dark:text-amber-500">문헌 합성 곡선</span>
+            <span className="text-amber-700 dark:text-amber-500">문헌 곡선 (실측 · 없으면 합성)</span>
           ) : (
             <span>문헌 스칼라</span>
           )

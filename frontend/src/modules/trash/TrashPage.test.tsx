@@ -19,6 +19,20 @@ const restore = vi.fn()
 const purge = vi.fn()
 const purgeMany = vi.fn()
 
+/**
+ * 보는 사람. 기본은 시스템 관리자 — 영구 삭제까지 하는 사람이다. **누구나 여는 휴지통**
+ * (ADR 0035 3단계)은 아래 `평범한 사람` 이 따로 본다.
+ */
+let viewer: { is_system_admin: boolean; is_data_manager: boolean; memberships: never[] } = {
+  is_system_admin: true,
+  is_data_manager: false,
+  memberships: [],
+}
+
+vi.mock('@/shared/auth/AuthContext', () => ({
+  useAuth: () => ({ user: viewer }),
+}))
+
 vi.mock('@/modules/trash/api', async () => {
   const actual = await vi.importActual<typeof import('@/modules/trash/api')>(
     '@/modules/trash/api'
@@ -69,6 +83,7 @@ const MIDDLE = {
 }
 
 beforeEach(() => {
+  viewer = { is_system_admin: true, is_data_manager: false, memberships: [] }
   list.mockReset()
   restore.mockReset()
   purge.mockReset()
@@ -107,6 +122,54 @@ describe('복원', () => {
 
     await userEvent.click(screen.getAllByRole('button', { name: '복원' })[0])
     await waitFor(() => expect(restore).toHaveBeenCalledWith('specimen', 's1'))
+  })
+})
+
+describe('파일이 정리된 시험', () => {
+  /**
+   * 보존기간이 지나 저장소 정리가 원본 · 곡선 파일을 치운 시험은 되살려도 곡선 없이 돌아온다
+   * (2026-11-15). **막지 않고** 줄에 적고, 복원을 누르면 그 말로 한 번 묻는다.
+   */
+  const CLEANED = {
+    ...FREE,
+    id: 's9',
+    name: 'SECC__01_MD_09',
+    files_cleaned: 2,
+    notice: '파일이 정리된 시험 2건 — 보존기간이 지나 원본 · 곡선 파일을 치웠습니다.',
+  }
+
+  it('줄에 적고, 묻기 전에는 안 부르고, 확인하면 되살리고 그 말을 남긴다', async () => {
+    list.mockResolvedValue([CLEANED])
+    restore.mockResolvedValue({
+      name: 'x',
+      counts: { 시편: 1, 시험: 2 },
+      said: '시편 1건, 시험 2건',
+      files_cleaned: 2,
+      notice: '파일이 정리된 시험 2건 — 되살리면 곡선 없는 시험으로 돌아옵니다.',
+    })
+    render(<MemoryRouter initialEntries={['/admin/trash']}><TrashPage /></MemoryRouter>)
+    // 데이터로 그려진 것을 기다린다 — 줄의 안내 글자가 서야 그 줄이 그려진 것이다.
+    expect(await screen.findByText(/파일이 정리된 시험 2건/)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '복원' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('SECC__01_MD_09')
+    expect(dialog).toHaveTextContent('파일이 정리된 시험 2건')
+    expect(restore).not.toHaveBeenCalled()
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '그래도 되살리기' }))
+    await waitFor(() => expect(restore).toHaveBeenCalledWith('specimen', 's9'))
+    expect(await screen.findByText(/곡선 없는 시험으로 돌아옵니다/)).toBeInTheDocument()
+  })
+
+  it('파일이 그대로인 줄은 전처럼 바로 되살린다', async () => {
+    list.mockResolvedValue([{ ...FREE, files_cleaned: 0, notice: null }])
+    render(<MemoryRouter initialEntries={['/admin/trash']}><TrashPage /></MemoryRouter>)
+    await screen.findByText('SECC__01_MD_01')
+
+    await userEvent.click(screen.getByRole('button', { name: '복원' }))
+    await waitFor(() => expect(restore).toHaveBeenCalledWith('specimen', 's1'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })
 
@@ -304,5 +367,24 @@ describe('골라서 한꺼번에 삭제', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: '선택한 것 영구 삭제' })).toBeNull()
     )
+  })
+})
+
+describe('평범한 사람', () => {
+  it('되살리기만 하고 영구 삭제와 서버 탭은 안 보인다', async () => {
+    /**
+     * **누구나 연다**(ADR 0035 3단계) — 등록자가 제가 지운 것을 되살린다. 영구 삭제는
+     * 되돌릴 수 없고 디스크를 치우는 일이라 그대로 시스템 관리자다. 서버 탭(저장소 정리)도
+     * 그 사람의 것이다.
+     */
+    viewer = { is_system_admin: false, is_data_manager: false, memberships: [] }
+    render(<MemoryRouter initialEntries={['/trash']}><TrashPage /></MemoryRouter>)
+    await screen.findByText('SECC__01_MD_01')
+
+    expect(screen.getAllByRole('button', { name: '복원' })[0]).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: '영구 삭제' })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('이 쪽 전부 선택')).not.toBeInTheDocument()
+    expect(screen.queryByText('저장소 정리')).not.toBeInTheDocument()
+    expect(screen.getByText(/내가 되살릴 수 있는 것/)).toBeInTheDocument()
   })
 })

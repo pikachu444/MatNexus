@@ -22,7 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.modules.materials.models import Specimen
+from app.modules.materials.models import Material, Sample, Specimen
 from app.modules.tests import services as test_services
 from app.modules.tests.definitions import ensure_builtin_test_types
 from app.modules.tests.models import TestRun
@@ -101,7 +101,13 @@ def make_specimen(
 ) -> dict[str, Any]:
     material = client.post(
         "/api/materials",
-        json={"family": "Metal", "category": "Steel", "grade": "SECC", "spec_thickness": 1.0},
+        json={
+            "family": "Metal",
+            "category": "Steel",
+            "grade": "SECC",
+            "spec_thickness": 1.0,
+            "spec_thickness_unit": "mm",
+        },
         headers=headers,
     )
     assert material.status_code == 201, material.text
@@ -291,8 +297,69 @@ class TestValues:
 
         read = client.get(f"/api/specimens/{specimen['id']}", headers=admin_headers)
         assert read.status_code == 200, read.text
-        assert read.json()["thickness"] == pytest.approx(0.98)  # mm 로 나온다
-        assert read.json()["width"] == pytest.approx(12.5)
+        # 응답은 SI 다(2026-09-24) — 치수 칸에 적은 그대로 m 로 나온다.
+        assert read.json()["thickness"] == pytest.approx(0.00098)
+        assert read.json()["width"] == pytest.approx(0.0125)
+        assert read.json()["length_unit"] == "m"
+
+    def test_시편_고치기도_치수_사전을_바꾼다(
+        self, client: TestClient, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """VOC 41c(2026-11-14) — 시편 고치기(PATCH)가 옛 칸만 바꿔, 30 µm 로 잘못 든 두께를
+        3 mm 로 고쳐도 계산은 사전의 30 µm 를 계속 썼다(단면적 1000배)."""
+        make_standard(client, admin_headers, "ASTM E8", attributes={})
+        specimen = make_specimen(client, admin_headers, standard="ASTM E8")
+        client.put(
+            f"/api/specimens/{specimen['id']}/dimensions",
+            json={"dimensions": {"thickness": 3e-5, "width": 0.03}},
+            headers=admin_headers,
+        )
+        fixed = client.patch(
+            f"/api/specimens/{specimen['id']}",
+            json={"thickness": 3.0, "length_unit": "mm"},
+            headers=admin_headers,
+        )
+        assert fixed.status_code == 200, fixed.text
+        sizes = dimensions_of(client, admin_headers, specimen["id"])
+        assert field_named(sizes, "thickness")["measured"] == pytest.approx(0.003)
+        assert field_named(sizes, "width")["measured"] == pytest.approx(
+            0.03
+        )  # 안 보낸 칸은 그대로
+        assert sizes["area"] == pytest.approx(0.003 * 0.03)
+
+        cleared = client.patch(
+            f"/api/specimens/{specimen['id']}", json={"thickness": None}, headers=admin_headers
+        )
+        assert cleared.status_code == 200, cleared.text
+        sizes = dimensions_of(client, admin_headers, specimen["id"])
+        assert field_named(sizes, "thickness")["measured"] is None
+
+    @pytest.mark.dimension_magnitude
+    def test_자릿수가_다른_치수는_시편_화면도_경고한다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """VOC 41c(2026-11-14) — 시험 점검만 있으면 시편 화면에서 30 µm 를 넣은 순간에는
+        모른다."""
+        made = make_standard(client, admin_headers, "공칭 1 mm", attributes={})
+        term = db.get(VocabularyTerm, uuid.UUID(made["id"]))
+        assert term is not None
+        term.attributes = {**(term.attributes or {}), "thickness": 0.001}
+        db.commit()
+        specimen = make_specimen(client, admin_headers, standard="공칭 1 mm")
+        saved = client.put(
+            f"/api/specimens/{specimen['id']}/dimensions",
+            json={"dimensions": {"thickness": 3e-5}},
+            headers=admin_headers,
+        )
+        assert saved.status_code == 200, saved.text
+        warned = [one for one in saved.json()["warnings"] if "자릿수" in one["condition"]]
+        assert len(warned) == 1 and warned[0]["actual"] == pytest.approx(1000 / 30)
+        # 화면은 `kind` 로 규격 비율 경고와 따로 보이고, 이것이 있으면 저장 뒤 창을 닫지
+        # 않는다.
+        assert warned[0]["kind"] == "magnitude"
+        assert all(
+            one["kind"] == "ratio" for one in saved.json()["warnings"] if one not in warned
+        )
 
     def test_규격에서_사라진_칸도_보인다(
         self, client: TestClient, admin_headers: dict[str, str], seeded: None
@@ -362,6 +429,120 @@ class Test시험이_자기_치수를_든다:
         # `.tra` 가 들고 온 값: a0 = 0.986 mm, b0 = 12.473 mm
         assert stored.dimensions["thickness"] == pytest.approx(0.000986)
         assert stored.dimensions["width"] == pytest.approx(0.012473)
+
+    def test_단면_모양을_안_고른_규격에서도_파일의_폭_두께가_담긴다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """게이지 길이만 선언한 규격 — 넓이는 옛 규칙(폭 곱하기 두께)으로 내는데 그 칸이
+        없어서, 파일의 실측 폭 · 두께가 버려지고 다른 값으로 응력이 났다(2026-11-14, VOC 56 ·
+        개발 DB 8건)."""
+        make_standard(client, admin_headers, "게이지만", attributes={})
+        specimen = make_specimen(client, admin_headers, standard="게이지만")
+        run = self.upload(client, admin_headers, db, specimen["id"])
+
+        stored = db.get(TestRun, uuid.UUID(run["id"]))
+        assert stored is not None
+        assert stored.dimensions["thickness"] == pytest.approx(0.000986)
+        assert stored.dimensions["width"] == pytest.approx(0.012473)
+        # 시편 화면에도 그 칸이 선다 — 사람이 잰 값을 적을 자리가 있어야 한다.
+        keys = {
+            one["key"]
+            for one in dimensions_of(client, admin_headers, specimen["id"])["fields"]
+        }
+        assert {"width", "thickness"} <= keys
+
+    def test_못_읽은_파일_치수는_경고로_남긴다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """단위가 없는 두께 — 짐작해 넣지 않되(1000배 틀린 시편), 말없이 버리지도 않는다."""
+        specimen = make_specimen(client, admin_headers)
+        tra = (Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra").read_bytes()
+        old = b'"Specimen thickness a0",0.986,"mm"'
+        assert tra.count(old) == 1
+        made = client.post(
+            "/api/test-runs",
+            data={"specimen_id": specimen["id"], "test_type": "tensile", "conditions": "{}"},
+            files={
+                "file": ("Example.tra", tra.replace(old, b'"Specimen thickness a0",0.986'))
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 202, made.text
+        assert test_services.parse_run(db, uuid.UUID(made.json()["id"])) == "parsed"
+
+        stored = db.get(TestRun, uuid.UUID(made.json()["id"]))
+        assert stored is not None
+        assert "thickness" not in stored.dimensions
+        assert stored.dimensions["width"] == pytest.approx(0.012473)
+        warning = stored.source_metadata["_warnings"]
+        assert "두께 '0.986'(단위 없음)" in warning
+
+    def test_공칭을_실측_칸에_적었으면_점검에_남긴다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """시편의 「실측」 이 규격 공칭과 똑같은데 파일이 잰 값과 다르다(VOC 56) — 개발 DB
+        24건이 공칭 12.5 · 1.0 mm 를 실측 칸에 들고 있었다. 0.5 % 안의 차이는 말하지 않는다."""
+        made = make_standard(client, admin_headers, "공칭 있음", attributes={})
+        term = db.get(VocabularyTerm, uuid.UUID(made["id"]))
+        assert term is not None
+        term.attributes = {**(term.attributes or {}), "thickness": 0.001, "width": 0.0125}
+        specimen = make_specimen(client, admin_headers, standard="공칭 있음")
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        stored.dimensions = {"thickness": 0.001, "width": 0.0125}  # 공칭을 그대로 옮겨 적음
+        db.commit()
+
+        run = self.upload(client, admin_headers, db, specimen["id"])
+        saved = db.get(TestRun, uuid.UUID(run["id"]))
+        assert saved is not None
+        found = [one for one in saved.checks if one["code"] == "dimension_nominal_as_measured"]
+        # 두께 1.0 vs 파일 0.986(1.4 %)만 — 폭 12.5 vs 12.473(0.2 %)은 반올림이다.
+        assert len(found) == 1, saved.checks
+        assert "두께 1 mm" in found[0]["message"] and "0.986 mm" in found[0]["message"]
+
+    @pytest.mark.dimension_magnitude
+    def test_출처끼리_자릿수가_다르면_점검에_남긴다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """VOC 41c(2026-11-14) — 시편 두께 30 µm 와 파일 두께 0.986 mm. 막지 않고 어느 출처를
+        쓰는지와 함께 말한다. 몇 % 차이는 말하지 않는다(폭 12.5 vs 12.473). 출처가 둘뿐이라
+        어느 쪽이 틀렸는지 모른다 — 재료 두께를 비운다."""
+        specimen = make_specimen(client, admin_headers)
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        stored.dimensions = {"thickness": 3e-5, "width": 0.0125}
+        sample = db.get(Sample, stored.sample_id)
+        assert sample is not None
+        material = db.get(Material, sample.material_id)
+        assert material is not None
+        material.spec_thickness_m = None
+        db.commit()
+
+        run = self.upload(client, admin_headers, db, specimen["id"])
+        saved = db.get(TestRun, uuid.UUID(run["id"]))
+        assert saved is not None
+        found = [one for one in saved.checks if one["code"] == "dimension_magnitude"]
+        assert len(found) == 1, saved.checks
+        assert "두께" in found[0]["message"] and "0.03 mm" in found[0]["message"]
+        assert "파일 값을 씁니다" in found[0]["message"]
+
+    @pytest.mark.dimension_magnitude
+    def test_쓰이는_값이_다른_출처와_맞으면_말하지_않는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None
+    ) -> None:
+        """2026-11-14 검토 — 파일 0.986 mm 가 재료 두께 1 mm 와 맞으면, 틀린 시편 30 µm 는
+        이 시험에 쓰이지 않는다. 처음엔 출처 전체의 최대 · 최소를 견줘 맞게 계산된 시험에도
+        걸렸다."""
+        specimen = make_specimen(client, admin_headers)
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        stored.dimensions = {"thickness": 3e-5, "width": 0.0125}
+        db.commit()
+
+        run = self.upload(client, admin_headers, db, specimen["id"])
+        saved = db.get(TestRun, uuid.UUID(run["id"]))
+        assert saved is not None
+        assert not [one for one in saved.checks if one["code"] == "dimension_magnitude"]
 
     def test_시편에_적힌_값보다_먼저다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str], seeded: None

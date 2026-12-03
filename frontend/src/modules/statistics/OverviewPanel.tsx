@@ -25,15 +25,7 @@ import type { Overview } from '@/modules/statistics/api'
 import { Badge } from '@/shared/components/ui/badge'
 import { Skeleton } from '@/shared/components/ui/skeleton'
 
-export function OverviewPanel({
-  data,
-  loading,
-  workspaceSlug,
-}: {
-  data: Overview | null
-  loading: boolean
-  workspaceSlug: string
-}) {
+export function OverviewPanel({ data, loading }: { data: Overview | null; loading: boolean }) {
   if (loading && !data) {
     return (
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -100,12 +92,14 @@ export function OverviewPanel({
         data.card_draft > 0 ||
         data.inbox_waiting > 0 ||
         data.commissions_received_waiting > 0 ||
+        data.commissions_received_testing > 0 ||
+        data.commissions_due_soon > 0 ||
         data.commissions_mine_open > 0) && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm dark:border-amber-900 dark:bg-amber-950/40">
           <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-500" />
           <span className="text-muted-foreground text-xs">남은 일</span>
           {data.parse_failed > 0 && (
-            <Pending to={`/w/${workspaceSlug}/tests?status=failed`}>
+            <Pending to="/tests?status=failed">
               읽기 실패 {data.parse_failed}
             </Pending>
           )}
@@ -126,11 +120,23 @@ export function OverviewPanel({
               받은 의뢰 접수 대기 {data.commissions_received_waiting}
             </Pending>
           )}
+          {/* **받는 쪽의 「시험 중 · 기한 임박」**(2026-10-03). 기한 임박은 하루 한 번 오는
+              알림과 같은 규칙으로 센다 — 내가 담당이거나, 담당이 없으면 받는 부서 관리자. */}
+          {data.commissions_received_testing > 0 && (
+            <Pending to="/commissions?scope=received&status=in_progress">
+              받은 의뢰 시험 중 {data.commissions_received_testing}
+            </Pending>
+          )}
+          {data.commissions_due_soon > 0 && (
+            <Pending to="/commissions?scope=received">
+              의뢰 기한 임박 {data.commissions_due_soon}
+            </Pending>
+          )}
           {data.commissions_mine_open > 0 && (
             <Pending to="/commissions?scope=mine">낸 의뢰 진행 중 {data.commissions_mine_open}</Pending>
           )}
           {data.waiting_to_process > 0 && (
-            <Pending to={`/w/${workspaceSlug}/tests`}>처리 대기 {data.waiting_to_process}</Pending>
+            <Pending to="/tests">처리 대기 {data.waiting_to_process}</Pending>
           )}
           {data.card_draft > 0 && (
             <Pending to="/cards?status=draft">
@@ -142,6 +148,10 @@ export function OverviewPanel({
                   놓은 카드 목록으로 보내고, 확정은 거기서 재료로 넘어가 누른다. */}
               확정 대기 {data.card_draft}
             </Pending>
+          )}
+          {/* **그중 부탁받은 것**(2026-10-16) — 자료 관리자가 알림을 하나씩 열지 않고 모아 본다. */}
+          {data.card_asked > 0 && (
+            <Pending to="/cards?asked=1">확정 요청 {data.card_asked}</Pending>
           )}
         </div>
       )}
@@ -162,7 +172,7 @@ export function OverviewPanel({
 
         <Tile label="시편" value={data.specimen_count} to="/specimens" />
 
-        <Tile label="시험" value={data.run_count} to={`/w/${workspaceSlug}/tests`}>
+        <Tile label="시험" value={data.run_count} to="/tests">
           <Split items={data.test_types} />
         </Tile>
 

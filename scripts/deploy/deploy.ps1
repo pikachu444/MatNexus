@@ -115,7 +115,23 @@ $prevPath = $AppPath + '_prev'
 $stagingPath = $AppPath + '_staging'
 $isFirstRun = -not (Test-Path $AppPath)
 
-if ($isFirstRun) { Write-Log "$AppPath 에 기존 설치가 없습니다 — 첫 배포로 처리합니다." }
+# **「첫 배포」 가 진짜 첫 배포가 아닐 수 있다**(실측 2026-09-21). 교체는 Move 가
+# 두 번인데(운영→_prev, _staging→운영) 둘째가 액세스 거부로 막히면 운영 폴더가 **없는**
+# 상태로 끝난다. 그 뒤에 다시 돌리면 여기서 「기존 설치가 없다」 로 보고 첫 배포 경로로
+# 가는데, 그 경로는 `.env` 를 이어받지 않는다 — DATABASE_URL 이 없어 마이그레이션이
+# 실패하고, 사람은 마이그레이션을 원인으로 읽는다. 아래에서 `_prev` 를 보고 그 사정을
+# 말해 주고, `.env` 도 거기서 이어받는다.
+$interrupted = $isFirstRun -and (Test-Path $prevPath)
+if ($isFirstRun -and -not $interrupted) {
+    Write-Log "$AppPath 에 기존 설치가 없습니다 — 첫 배포로 처리합니다."
+}
+if ($interrupted) {
+    Write-Warning (
+        "$AppPath 가 없는데 $prevPath 가 있습니다 — 지난 배포가 교체 도중에 끊긴 흔적입니다.`n" +
+        "  · 첫 배포처럼 진행하되 `.env` 는 $prevPath 에서 이어받습니다.`n" +
+        "  · $prevPath 는 **다음 배포 때 지워집니다** — 그 전에 이 배포가 제대로 끝났는지 보세요."
+    )
+}
 
 # --- 서비스(service.ps1, 2026-09-15) — 무엇이 돌고 있는지만 먼저 본다 ---------------
 #
@@ -388,22 +404,80 @@ if (-not $isFirstRun) {
             "`n  · 그 폴더나 하위 폴더에 들어가 있는 탐색기·터미널 창을 닫고 다시 시도하세요."
         )
     }
-    if (Test-Path $prevPath) { Write-Log '이전 백업 삭제'; Remove-Item -Recurse -Force $prevPath }
+    # **staging 도 먼저 잰다**(2026-09-21). 아래 Move 가 둘인데 첫째만 재고 있었다 —
+    # 둘째(staging→운영)가 막히면 운영 폴더가 사라진 채로 끝난다. 막 압축을 푼 폴더는
+    # 백신이 훑는 중이거나 탐색기가 들어가 있기 쉽다. 여기서 막으면 **아무것도 안 바뀐다.**
+    if (-not (Test-FolderMovable $stagingPath)) {
+        $holders = Get-FolderHolders $stagingPath
+        Start-KnownServices $runningServices
+        Abort-Staging (
+            "$stagingPath 를 옮길 수 없습니다 — 무언가 새 버전 폴더를 잡고 있습니다.`n" +
+            "운영 폴더는 그대로이고 서비스도 다시 띄웠습니다.`n" +
+            (($holders | ForEach-Object { "  · $_" }) -join "`n") +
+            "`n  · 백신 검사가 방금 푼 파일을 훑는 중일 수 있습니다 — 잠시 뒤 다시 시도하세요." +
+            "`n  · 그 폴더에 들어가 있는 탐색기·터미널 창을 닫으세요."
+        )
+    }
+    if (Test-Path $prevPath) {
+        Write-Log '이전 백업 삭제'
+        # **실패하면 서비스를 되살리고 멈춘다**(2026-11-15 전반 점검). 누가 그 폴더에 탐색기를
+        # 열어 뒀거나 백신이 훑는 중이면 삭제가 중간에 멈추는데, 전에는 그대로 예외로 끝나
+        # 운영 폴더는 멀쩡한데 서비스 셋이 멈춘 채였다(위아래의 다른 실패는 되살린다).
+        try {
+            Remove-Item -Recurse -Force $prevPath -ErrorAction Stop
+        } catch {
+            Start-KnownServices $runningServices
+            Abort-Staging (
+                "이전 백업 폴더 $prevPath 를 지울 수 없습니다 — 운영 폴더는 그대로이고 서비스도 다시 띄웠습니다.`n" +
+                "  · $_`n" +
+                "  · 그 폴더에 들어가 있는 탐색기·터미널 창을 닫고 다시 시도하세요.`n" +
+                "  · 이전 백업은 일부만 지워졌을 수 있습니다 — 롤백 대상으로 쓰지 마세요."
+            )
+        }
+    }
     Write-Log "현재 설치를 $prevPath 로 이동"
     [System.IO.Directory]::Move($AppPath, $prevPath)
 }
 Write-Log "새 버전 배치: $AppPath"
-[System.IO.Directory]::Move($stagingPath, $AppPath)
+try {
+    [System.IO.Directory]::Move($stagingPath, $AppPath)
+} catch {
+    # **여기서 멈추면 운영 폴더가 없다.** 되돌릴 수 있으면 되돌리고, 못 되돌리면
+    # 사람이 손으로 할 한 줄을 준다 — 「액세스 거부」 만 남기고 끝내지 않는다.
+    $failure = $_
+    if (-not $isFirstRun -and -not (Test-Path $AppPath) -and (Test-Path $prevPath)) {
+        try {
+            [System.IO.Directory]::Move($prevPath, $AppPath)
+            Start-KnownServices $runningServices
+            throw (
+                "새 버전을 배치하지 못했습니다: $failure`n" +
+                "**되돌렸습니다** — 운영 폴더는 이전 버전 그대로이고 서비스도 다시 띄웠습니다.`n" +
+                "  · $stagingPath 를 무언가 잡고 있습니다(백신 검사·탐색기 창).`n" +
+                "  · 잠시 뒤 다시 배포하세요."
+            )
+        } catch [System.IO.IOException] {
+            throw (
+                "새 버전을 배치하지 못했고 되돌리지도 못했습니다: $failure`n" +
+                "**지금 $AppPath 가 없습니다.** 손으로 되돌리세요:`n" +
+                "  Move-Item '$prevPath' '$AppPath'`n" +
+                "  .\service.ps1 -AppPath '$AppPath' -Action Start"
+            )
+        }
+    }
+    throw $failure
+}
 
 # --- 패키지에 없는 것 이어받기 -------------------------------------------------
 # .env 는 접속 정보라 git 에도 패키지에도 없다. filestore·logs 는 <AppPath>_data
 # 에 있어 애초에 교체 대상이 아니다 — 52는 배포마다 uploads 를 복사하지만
 # 시험 데이터가 GB 단위가 되면 그 방식은 성립하지 않는다.
-if (-not $isFirstRun) {
+# `$interrupted` 도 함께 본다 — 끊긴 배포 뒤의 「첫 배포」 에서 이것을 안 하면
+# DATABASE_URL 이 없어 바로 아래 마이그레이션이 실패한다(2026-09-21 실측).
+if (-not $isFirstRun -or $interrupted) {
     $envFrom = Join-Path $prevPath 'backend\.env'
     $envTo = Join-Path $AppPath 'backend\.env'
     if (Test-Path $envFrom) {
-        Write-Log '.env 이어받기'
+        Write-Log ('.env 이어받기' + $(if ($interrupted) { " (끊긴 배포의 $prevPath 에서)" } else { '' }))
         Copy-Item -Force $envFrom $envTo
     } else {
         Write-Warning ".env 를 $envFrom 에서 찾지 못했습니다."
@@ -421,24 +495,48 @@ if (-not (Test-Path (Join-Path $AppPath 'backend\.env'))) {
 # 열린다 — 새로고침하면 새 index 를 받아 되고(실측 2026-09-16, 매일 릴리스하니 자주 났다).
 # 해시 이름은 내용이 같으면 같고 다르면 다르므로 옛 파일을 **새 폴더에 그대로 두어도**
 # 충돌이 없다. 한 세대만 이어받는다 — 그 다음 배포 때는 그 사람도 새로고침한 뒤다.
-if (-not $isFirstRun) {
+if (-not $isFirstRun -or $interrupted) {
     $assetsFrom = Join-Path $prevPath 'frontend\dist\assets'
     $assetsTo = Join-Path $AppPath 'frontend\dist\assets'
     if ((Test-Path $assetsFrom) -and (Test-Path $assetsTo)) {
-        $carried = 0
-        foreach ($one in Get-ChildItem -File $assetsFrom) {
-            $target = Join-Path $assetsTo $one.Name
-            if (-not (Test-Path $target)) { Copy-Item $one.FullName $target; $carried++ }
+        # **정말로 한 세대만**(2026-11-15 전반 점검). 직전 폴더에는 그 전 배포가 이어받은 것도
+        # 들어 있어, 그대로 다 복사하면 지난 모든 판의 청크가 끝없이 쌓였다(한 판 23MB, 릴리스는
+        # 매일). 이어받은 이름을 `.carried` 에 적어 두고, 다음 배포는 그 이름을 건너뛴다.
+        $listName = '.carried'
+        $inherited = @{}
+        $oldList = Join-Path $assetsFrom $listName
+        if (Test-Path $oldList) {
+            foreach ($name in Get-Content -Encoding utf8 $oldList) { $inherited[$name.Trim()] = $true }
         }
-        Write-Log "직전 버전의 프론트 자산 $carried 개 이어받기(열어 둔 화면이 배포 중에도 열리게)"
+        $carried = @()
+        foreach ($one in Get-ChildItem -File $assetsFrom) {
+            if ($one.Name -eq $listName -or $inherited.ContainsKey($one.Name)) { continue }
+            $target = Join-Path $assetsTo $one.Name
+            if (-not (Test-Path $target)) { Copy-Item $one.FullName $target; $carried += $one.Name }
+        }
+        Set-Content -Encoding utf8 -Path (Join-Path $assetsTo $listName) -Value $carried
+        Write-Log "직전 버전의 프론트 자산 $($carried.Count) 개 이어받기(열어 둔 화면이 배포 중에도 열리게)"
     }
 }
 
 # --- 가상환경 -----------------------------------------------------------------
 $syncScript = Join-Path $AppPath 'venv_sync.ps1'
 if (-not (Test-Path $syncScript)) { throw "패키지에 venv_sync.ps1 이 없습니다 ($syncScript)." }
-& $syncScript -AppPath $AppPath -PythonExe $interpreter
-if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw "가상환경 준비 실패 (exit $LASTEXITCODE)" }
+# **여기서 실패하면 새 코드는 배치됐고 서비스는 멈춘 채다**(2026-11-15 전반 점검) — 마이그레이션
+# 실패와 같은 자리인데 복구 안내가 없었다. 같은 안내를 내고 끝낸다.
+try {
+    & $syncScript -AppPath $AppPath -PythonExe $interpreter
+    if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw "가상환경 준비 실패 (exit $LASTEXITCODE)" }
+} catch {
+    Write-Host "가상환경 준비 실패: $_" -ForegroundColor Red
+    Write-Host ''
+    Write-Host '새 코드는 배치됐지만 의존성 설치가 끝나지 않았습니다(마이그레이션은 아직 안 돌았습니다).'
+    if ($runningServices.Count -gt 0) {
+        Write-Host "서비스($($runningServices -join ', '))는 멈춘 채입니다 — 롤백 뒤 .\service.ps1 -Action Start 로 띄우세요."
+    }
+    Write-Host "파일만 되돌리려면:  .\rollback.ps1 -AppPath '$AppPath'"
+    exit 11
+}
 
 $backendPython = Join-Path ($AppPath + '_venvs') 'backend\Scripts\python.exe'
 
@@ -454,7 +552,10 @@ if ($SkipMigrations) {
         Write-Log '마이그레이션 완료'
     } catch {
         Pop-Location
-        Write-Error "마이그레이션 실패: $_"
+        # **Write-Error 를 쓰지 않는다**(2026-10-04). 이 스크립트는 $ErrorActionPreference='Stop' 이라
+        # Write-Error 가 그 자리에서 종료성 오류가 된다 — 아래 복구 안내와 `exit 10` 이 한 줄도 안
+        # 돌았다. 사람은 「마이그레이션 실패」 만 보고, 서비스가 멈춘 채라는 것도 롤백 명령도 못 봤다.
+        Write-Host "마이그레이션 실패: $_" -ForegroundColor Red
         Write-Host ''
         Write-Host '새 코드는 배치됐지만 데이터베이스가 일부만 적용됐을 수 있습니다.'
         if ($runningServices.Count -gt 0) {
@@ -482,6 +583,50 @@ if ($SkipMigrations) {
     } catch {
         Write-Log "씨앗 맞추기 실패 (배포는 계속합니다): $_"
     }
+    # **받아 온 문헌 값의 등급을 되살린다**(2026-10-03). 전에 받아 온 줄은 출처로만 등급이
+    # 매겨져 1등급 논문 값이 3 이었다 — 숫자 · 출처 제목이 그 문헌 값과 맞는 줄에만 근거를
+    # 붙인다. 이미 붙은 줄은 건너뛰어 몇 번 돌아도 같다(scripts\backfill_declared_catalog.py).
+    try {
+        Invoke-Native '받아 온 문헌 등급 되살리기 실패' { & $backendPython scripts\backfill_declared_catalog.py --apply }
+    } catch {
+        Write-Log "받아 온 문헌 등급 되살리기 실패 (배포는 계속합니다): $_"
+    }
+    # **옛 데이터의 빈 칸을 채운다**(2026-11-15). 새 칸이 생기기 전에 들어온 행은 비어 있는데, 채우는
+    # 스크립트를 사람이 기억해 돌려야 했다. 셋 다 **빈 칸만** 채우고 이미 찬 칸은 건너뛰어 몇 번
+    # 돌아도 같다 — 값을 고치지 않는다(채택된 결과를 다시 처리하는 것은 사람이 정한다, 아래 보고서).
+    #   backfill_column_evidence    밀도 · 푸아송비에 문헌 근거(VOC 50 — 숫자를 대 본 줄에만)
+    #   backfill_run_dimensions     시험에 파일 헤더의 실측 치수(VOC 56 — 다시 읽지 않는다)
+    #   backfill_curve_fingerprints 곡선에 값 지문(VOC 54 — 중복 점검 · 통계의 「하나로」)
+    # **출력을 파이프로 자르지 않는다**(2026-11-16 운영 배포). `| Select-Object -Last 3` 은 끝 세 줄만
+    # 남겨 곡선 지문의 「몇 개 채웠나」 가 잘리고 중복 묶음 목록만 남았고, 파이프로 받는 순간 파이썬이
+    # CP949 로 써 「—」 가 「?」 로 찍혔다(콘솔에 바로 쓰면 멀쩡하다, scripts\_console.py). 요약만
+    # 찍는 것은 스크립트의 `--brief` 가 한다.
+    foreach ($fill in @(
+        @('backfill_column_evidence.py', '밀도 · 푸아송비 근거 채우기'),
+        @('backfill_run_dimensions.py', '시험 실측 치수 채우기'),
+        @('backfill_curve_fingerprints.py', '곡선 지문 채우기')
+    )) {
+        try {
+            Write-Log $fill[1]
+            Invoke-Native "$($fill[1]) 실패" {
+                & $backendPython "scripts\$($fill[0])" --apply --brief
+            }
+        } catch {
+            Write-Log "$($fill[1]) 실패 (배포는 계속합니다): $_"
+        }
+    }
+    # **알림 규칙을 활성 계정 전부에 맞춘다**(2026-10-04). 규칙은 승인 · 부서 이동 · 알림 설정
+    # 화면을 열 때만 만들어져서, 새 사건 종류(측정 의뢰 `commission.*`)가 코드에 들어와도 그 전에
+    # 승인된 사람은 그 화면을 열기 전까지 알림을 못 받았다 — 오류도 없이. 스크립트는 계정마다
+    # `ensure_rules` 를 부르는 멱등 보정이다(있는 규칙은 안 건드리므로 사람이 끈 것은 꺼진 채다).
+    # 계정마다 찍는 줄은 이메일 목록이라 배포 로그에는 요약 한 줄만 남긴다.
+    try {
+        Invoke-Native '알림 규칙 맞추기 실패' {
+            & $backendPython scripts\ensure_notification_rules.py | Where-Object { $_ -notmatch '^\s' }
+        }
+    } catch {
+        Write-Log "알림 규칙 맞추기 실패 (배포는 계속합니다): $_"
+    }
     Pop-Location
 }
 
@@ -491,8 +636,10 @@ if ($SkipMigrations) {
 # 들어간다 — 실측(2026-08-31): 운영 가이드가 통째로 비어 있었고, 씨앗 파일은
 # 패키지에 실려 서버에 이미 가 있었는데 넣는 명령을 아무도 안 돌렸다.
 #
-# **기본 모드는 아무것도 안 덮는다** — 빠진 문서·절만 채운다. 운영에서 고쳐
-# 승인한 본문은 그대로 둔다(덮으려면 사람이 `--replace` 를 의식적으로 부른다).
+# **기본 모드는 사람이 고친 절을 안 덮는다** — 빠진 문서·절을 채우고, 씨앗이
+# 넣은 판 그대로인 절만 새 씨앗으로 바꾼다. 운영에서 고쳐 승인한 본문과 검토 대기
+# 초안이 있는 절은 그대로 두고 이름을 적는다(덮으려면 사람이 `--replace` 를
+# 의식적으로 부른다).
 #
 # **실패해도 배포는 세우지 않는다.** 가이드가 비는 것은 불편이지 장애가 아닌데,
 # 여기서 세우면 앱이 통째로 안 올라간다. 대신 로그에 남겨 다음 사람이 본다.
@@ -510,6 +657,33 @@ if ($SkipMigrations) {
         Write-Host '가이드 화면이 비어 보일 수 있습니다. 서버에서 직접 돌려 보세요:'
         Write-Host "  cd '$AppPath\backend'"
         Write-Host "  & '$backendPython' scripts\import_guides.py"
+    }
+    Pop-Location
+}
+
+# --- 기본 형식의 정의판 -------------------------------------------------------
+#
+# 코드판이 틀렸을 때 「사용 중단」 하고 대신 켜는 비상용이다(ADR 0037 · 0038 · 0047).
+# 코드판은 배포와 함께 오지만 정의판은 **행**이라 넣는 명령이 따로 있어야 한다 —
+# 전에는 개발 서버에만 손으로 넣어 두어서, 운영에서 사용 중단을 걸면 대신 쓸 것이 없었다.
+#
+# **꺼진 채로만 넣는다**(켜면 메뉴에 같은 형식이 둘 선다). 아무도 손대지 않은 것만 새
+# 씨앗을 따르고, 고쳤거나 켰거나 손으로 들여온 옛 판은 안 덮고 이름을 로그에 남긴다.
+# 실패해도 배포는 세우지 않는다 — 비상용이 비는 것은 장애가 아니다.
+if ($SkipMigrations) {
+    Write-Log '정의판 씨앗 건너뜀 (마이그레이션과 함께)'
+} else {
+    Write-Log '정의판 씨앗 적재'
+    Push-Location (Join-Path $AppPath 'backend')
+    try {
+        Invoke-Native '정의판 씨앗 적재 실패' { & $backendPython scripts\import_export_profiles.py }
+        Write-Log '정의판 씨앗 완료'
+    } catch {
+        Write-Log "정의판 씨앗 실패 (배포는 계속합니다): $_"
+        Write-Host ''
+        Write-Host '기본 형식을 사용 중단할 때 대신 켤 정의판이 없을 수 있습니다. 서버에서 직접 돌려 보세요:'
+        Write-Host "  cd '$AppPath\backend'"
+        Write-Host "  & '$backendPython' scripts\import_export_profiles.py"
     }
     Pop-Location
 }
@@ -552,6 +726,15 @@ if ($SkipMigrations) {
     try {
         Invoke-Native '카탈로그 적재 실패' { & $backendPython scripts\import_materialtwin.py --apply }
         Write-Log '문헌 카탈로그 씨앗 완료'
+        # **씨앗을 한 번 더 맞춘다.** 기본 물성 항목 ↔ 문헌 물성 키 연결은 문헌
+        # 정의를 가리키는데, 위 씨앗 맞추기는 이 적재보다 **앞에** 돈다 — 갓 설치한
+        # 서버에서는 그때 정의가 없어 아무것도 못 잇는다. 멱등이라 두 번째는
+        # 「할 일이 없습니다」 로 끝난다.
+        try {
+            Invoke-Native '씨앗 다시 맞추기 실패' { & $backendPython scripts\refresh_builtins.py }
+        } catch {
+            Write-Log "씨앗 다시 맞추기 실패 (배포는 계속합니다): $_"
+        }
     } catch {
         Write-Log "문헌 카탈로그 씨앗 실패 (배포는 계속합니다): $_"
         Write-Host ''
@@ -584,6 +767,35 @@ if ($SkipMigrations) {
     Pop-Location
 }
 
+# --- 운영 점검 보고서 ---------------------------------------------------------
+#
+# 옛 규칙으로 남은 것(치수가 바뀐 채택 결과 · 단위 실수로 보이는 탄성률 · 옛 카드 · 경고 빈도 …)을
+# **읽기만** 해 한 파일로 남긴다(2026-11-15, scripts\ops_report.py). 사람이 스크립트 일곱을 기억해
+# 돌리지 않게 — 다시 처리할지는 이 보고서를 보고 사람이 정한다. 고치지 않으므로 실패해도 배포는
+# 세우지 않는다.
+#
+# **서비스를 띄운 뒤에 돈다**(2026-11-16 운영 배포). 처음 판은 이 자리(서비스를 내린 채)에서 돌아,
+# 읽기만 하는 보고서를 기다리느라 서비스가 그만큼 더 내려가 있었다. 마이그레이션 · 씨앗 · 채우기가
+# 다 끝난 DB 를 읽으므로 서비스가 떠 있어도 같은 것을 본다. 그래서 여기서는 정의만 하고 맨 끝에서 부른다.
+function Invoke-OpsReport {
+    if ($SkipMigrations) {
+        Write-Log '운영 점검 보고서 건너뜀 (마이그레이션과 함께)'
+        return
+    }
+    $reportPath = Join-Path "$($AppPath)_data\logs" ("ops-report-" + (Get-Date -Format 'yyyyMMdd-HHmm') + '.txt')
+    Write-Log '운영 점검 보고서 (읽기만)'
+    Push-Location (Join-Path $AppPath 'backend')
+    try {
+        Invoke-Native '운영 점검 보고서 실패' { & $backendPython scripts\ops_report.py --out $reportPath }
+        Write-Log "운영 점검 보고서: $reportPath"
+    } catch {
+        Write-Log "운영 점검 보고서 실패 (배포는 계속합니다): $_"
+        Write-Host "  서버에서 직접:  & '$backendPython' scripts\ops_report.py"
+    } finally {
+        Pop-Location
+    }
+}
+
 # **무엇이 깔렸는지 남긴다.** 태그를 지정하지 않고 배포하면 나중에 되짚을 방법이
 # 없었다. 패키지가 자기 버전을 들고 오므로 여기서 읽어 적기만 하면 된다.
 $installed = Get-Content (Join-Path $AppPath 'BUILD_INFO.txt') -ErrorAction SilentlyContinue |
@@ -614,6 +826,8 @@ if ($installedServices.Count -gt 0) {
             }
         }
     }
+    Invoke-OpsReport   # 서비스를 띄운 뒤 — 읽기만 한다
+    Write-Host ''
     Write-Host "  상태:  .\service.ps1 -AppPath '$AppPath' -Action Status"
     Write-Host "  로그:  $($AppPath)_data\logs\service-server.log · service-worker.log · service-mcp.log · watchdog.log"
     if ($installedServices -notcontains 'MatNexusWorker') {
@@ -637,3 +851,7 @@ Write-Host ''
 Write-Host "재부팅해도 저절로 뜨게 하려면(한 번):  .\service.ps1 -AppPath '$AppPath' -Action Install   (관리자 PowerShell)"
 Write-Host ''
 Write-Host "직전 버전은 $prevPath 에 있습니다 (롤백: .\rollback.ps1 -AppPath '$AppPath')"
+Write-Host ''
+# 서비스가 없으면 사람이 창으로 띄운다 — 안내를 먼저 보이고, 보고서를 만드는 동안 띄워도 된다(읽기만).
+Write-Host '이제 운영 점검 보고서를 만듭니다(읽기만) — 그동안 위 창들을 띄워도 됩니다.'
+Invoke-OpsReport

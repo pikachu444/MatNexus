@@ -42,6 +42,7 @@ import {
 } from '@/modules/tests/curves'
 import { NOTABLE_DIFFERENCE, pairSummaries } from '@/modules/tests/summaries'
 import { axisLabel, formatValue, toDisplay } from '@/shared/units'
+import { HoldPanel } from '@/modules/tests/HoldPanel'
 import { useAuth } from '@/shared/auth/AuthContext'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import {
@@ -53,6 +54,9 @@ import {
   DropdownMenuTrigger,
 } from '@/shared/components/ui/dropdown-menu'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
+import { canEdit, lockedTitle } from '@/modules/ownership/access'
+import { AccessLine } from '@/modules/ownership/AccessLine'
+import { CodeChip } from '@/shared/components/CodeChip'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -72,13 +76,17 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui
 import { useResource } from '@/shared/hooks/useResource'
 import { RecordName } from '@/shared/components/RecordName'
 
+/** 주소로 열 수 있는 탭(`?tab=`). 모르는 값이면 원본 탭이다. */
+const DETAIL_TABS = ['source', 'process', 'viscoelastic', 'results']
+
 export default function TestRunDetailPage() {
   const { id = '' } = useParams<{ id: string }>()
   const navigate = useNavigate()
   // **목록이 넘겨 준 「왔던 자리」.** 없으면(주소를 직접 쳤거나 재료에서 왔다)
   // 아래에서 재료로 돌린다. 화면이 스스로 추측하지 않는다 — 시험 목록의 주소는
   // 부서 슬러그를 알아야 만들 수 있는데, 여기는 그것을 모른다.
-  const from = (useLocation().state as { from?: BackTarget } | null)?.from
+  const location = useLocation()
+  const from = (location.state as { from?: BackTarget } | null)?.from
   const run = useResource(() => testsApi.run(id), [id])
   const types = useResource(() => testsApi.types(), [])
   const [axes, setAxes] = useState<{ x: string; y: string } | null>(null)
@@ -103,14 +111,23 @@ export default function TestRunDetailPage() {
   const [notice, setNotice] = useState<string | null>(null)
 
   const { user } = useAuth()
-  /** 관리자인 부서만. 아닌 부서 것으로 레시피를 만들면 서버가 거절한다. */
-  const managed = (user?.memberships ?? [])
-    .filter((membership) => membership.role === 'manager')
+  /**
+   * 레시피를 올릴 부서 — **내가 속한 부서 전부**, 소속이 맨 앞(ADR 0035 3단계 — 전에는
+   * 관리자인 부서만이라 평범한 멤버에게 「레시피로 저장」 이 안 보였다).
+   */
+  const managed = [...(user?.memberships ?? [])]
+    .sort(
+      (a, b) =>
+        Number(b.slug === user?.home_workspace_slug) - Number(a.slug === user?.home_workspace_slug)
+    )
     .map((membership) => ({ slug: membership.slug, name: membership.name }))
 
   const item = run.data
   /** 장비 값과 우리 값을 같은 줄에. 짝이 있는 것이 위로 온다. */
   const pairs = useMemo(() => pairSummaries(item?.summary ?? []), [item?.summary])
+  /** 원본 탭 왼쪽 열(요약값 · 장비 시편 정보)에 그릴 것이 있나 — 없으면 곡선이 한 열을 다 쓴다. */
+  const hasSide =
+    !!item && (item.summary.length > 0 || Object.keys(item.source_metadata).length > 0)
   const pending = item ? isPending(item.status) : false
 
   // 읽는 중이면 스스로 따라간다 — 올린 직후 이 화면으로 오는 경우가 흔하다.
@@ -121,8 +138,14 @@ export default function TestRunDetailPage() {
   }, [pending, run])
 
   /** 지금 켠 탭. **진행 띠가 눌러서 데려간다** — 「채택하러 가기」 가 말만 하고
-   *  사람이 탭을 다시 찾아야 하면 그 안내는 절반만 한 것이다. */
-  const [tab, setTab] = useState('source')
+   *  사람이 탭을 다시 찾아야 하면 그 안내는 절반만 한 것이다.
+   *
+   *  **주소로도 연다**(`?tab=results`, 2026-10-04). 채택 검토대의 「이 시험 열기」 가 결과
+   *  탭으로 데려가야 하는데, 주소에 탭이 없으면 늘 원본 탭에 떨어져 사람이 다시 찾았다. */
+  const [tab, setTab] = useState(() => {
+    const asked = new URLSearchParams(location.search).get('tab')
+    return asked && DETAIL_TABS.includes(asked) ? asked : 'source'
+  })
   // **전체 화면.** 곡선과 표를 나란히 보는 화면이라 폭이 곧 읽히는 양이다 —
   // 사이드바·머리말이 덮는 자리를 잠시 걷는다. 탭은 그대로 두고 자리만 넓히므로
   // 들어가고 나올 때 보던 것을 잃지 않는다.
@@ -316,7 +339,17 @@ export default function TestRunDetailPage() {
         // **이 화면은 길다.** 곡선·요약값·처리 단계·결과가 탭마다 쌓여, 아래로
         // 내려가면 어느 시험을 보고 있었는지가 화면에서 사라진다.
         sticky
-        title={item ? <RecordName name={item.record_name} /> : '시험'}
+        title={
+          item ? (
+            // **번호가 이름 곁에 선다**(ADR 0043) — 이름은 옮기면 바뀌고 길어서 말로 못 전한다.
+            <span className="inline-flex flex-wrap items-baseline gap-2">
+              <RecordName name={item.record_name} />
+              <CodeChip code={item.code} />
+            </span>
+          ) : (
+            '시험'
+          )
+        }
         description={
           item ? (
             <>
@@ -352,7 +385,13 @@ export default function TestRunDetailPage() {
             </Button>
             {/* **등록한 뒤에 적을 자리.** 지그·시험자·조건과 원본 교체 — 일괄
                 수정은 한 칸씩이고 단위 딸린 조건은 못 받는다(VOC 2026-09-13). */}
-            <Button variant="outline" size="sm" onClick={() => setEditing(true)} disabled={!item}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setEditing(true)}
+              disabled={!item || !canEdit(item.access)}
+              title={lockedTitle(item?.access)}
+            >
               <Pencil className="size-4" />
               편집
             </Button>
@@ -361,7 +400,12 @@ export default function TestRunDetailPage() {
                 없었다. */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!canEdit(item?.access)}
+                  title={lockedTitle(item?.access)}
+                >
                   <RefreshCw className="size-4" />
                   다시 읽기
                   <ChevronDown className="size-3.5" />
@@ -429,12 +473,26 @@ export default function TestRunDetailPage() {
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button variant="outline" size="sm" onClick={() => setRemoving(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setRemoving(true)}
+              disabled={!canEdit(item?.access)}
+              title={lockedTitle(item?.access) ?? '시험 삭제'}
+            >
               <Trash2 className="size-4" />
             </Button>
           </>
         }
       />
+
+      {/* **누가 고치나를 누르기 전에 말한다**(ADR 0035). 채택·다시 읽기·치수 채우기도
+          이 시험을 고치는 일이다 — 올린 사람과 해석하는 사람이 다르면 그 부서에 편집을 준다. */}
+      {item && (
+        <div className="mb-3">
+          <AccessLine kind="test_run" id={item.id} access={item.access} onChanged={run.reload} />
+        </div>
+      )}
 
       <ErrorNotice error={run.error ?? action} className="mb-4" />
 
@@ -449,6 +507,17 @@ export default function TestRunDetailPage() {
           <Badge variant={item.status === 'failed' ? 'destructive' : 'secondary'}>
             {RUN_STATUS_LABEL[item.status] ?? item.status}
           </Badge>
+          {/* **실측이 아닌 곡선**(ADR 0096) — 덱 카드에서 복원한 곡선이 실측처럼 쓰였다. 막지 않고
+              보인다. 고치기는 「시험 정보 고치기」 의 「곡선 출처」. */}
+          {item.curve_origin && item.curve_origin !== 'measured' && (
+            <Badge
+              variant="outline"
+              className="border-amber-500/60 text-amber-700 dark:text-amber-400"
+              title="이 시험의 값은 실측이 아닙니다 — 카드 근거 · 덱 머리에 표시됩니다"
+            >
+              곡선 출처 · {item.curve_origin_label}
+            </Badge>
+          )}
           {/* **이 시험이 어느 의뢰의 것인지.** 의뢰 상세에서는 보이는데 시험 쪽에서는 보이지
               않으면, 결과를 채택하는 사람이 「이게 그 의뢰 건이었나」 를 모른다(2단계). */}
           {item.commission && (
@@ -498,9 +567,19 @@ export default function TestRunDetailPage() {
             <p className="mt-2 text-xs opacity-80">
               원본을 내려받아 형식을 확인하세요. <b>「다시 읽기」 를 열면 형식을 골라
               읽을 수 있습니다</b> — 자동으로 고른 것이 틀렸을 때 쓰는 길입니다. 맞는
-              형식이 없으면 <b>기준정보 · 파일 형식</b>에서 새로 만들고 다시 읽습니다.
+              형식이 없으면 <b>장비 파일 정의</b>에서 새로 만들고 다시 읽습니다.
             </p>
           </div>
+        )}
+
+        {item && (
+          <HoldPanel
+            runId={item.id}
+            holdReason={item.hold_reason}
+            heldBy={item.held_by}
+            canSteward={Boolean(user?.is_system_admin || user?.is_data_manager)}
+            onChanged={run.reload}
+          />
         )}
 
         {item?.note && (
@@ -595,10 +674,15 @@ export default function TestRunDetailPage() {
                   양쪽 다 못 쓴다 — 안쪽은 `2xl`(1536) 부터 갈린다. 폭은
                   `minmax` 로 두어 요약값은 300~420 에 묶고 **남는 것은 전부
                   곡선**이 가져간다. */}
-              {/* **둘 다 늘어난다.** 왼쪽을 고정폭으로 묶으면 넓은 화면에서
-                  요약값 칸만 남고 곡선이 혼자 커진다 — 처리 탭과 같은 4:6 이다. */}
-              <div className="grid gap-6 2xl:grid-cols-[minmax(0,4fr)_minmax(0,6fr)] 2xl:items-start">
-                <div className="space-y-8 2xl:order-1">
+              {/* **왼쪽이 비면 한 열, 있으면 왼쪽은 300~420 px**(2026-11-14, VOC 41). 전에는
+                  내용과 상관없이 4:6 이라, 요약값이 짧은 굽힘 · 압축에서 40 % 가 비고 곡선은 남은
+                  폭의 60 % 만 썼다(사이드바까지 빼면 화면의 1/3). */}
+              <div
+                className={`grid gap-6 2xl:items-start ${
+                  hasSide ? '2xl:grid-cols-[minmax(300px,420px)_minmax(0,1fr)]' : ''
+                }`}
+              >
+                <div className={`order-2 space-y-8 2xl:order-1 ${hasSide ? '' : 'hidden'}`}>
                   {item && item.summary.length > 0 && (
                     <section className="mb-8">
                       <h2 className="mb-1 font-medium">요약값</h2>
@@ -696,7 +780,7 @@ export default function TestRunDetailPage() {
 
                 {/* **머리글이 맨 위를 차지한다.** `top-4` 로 두면 곡선 윗부분이
                     그 아래로 기어들어 축 라벨이 잘린다 — 머리글 높이만큼 내린다. */}
-                <div className="2xl:order-2 2xl:sticky 2xl:top-28">
+                <div className="order-1 2xl:order-2 2xl:sticky 2xl:top-28">
                   {item?.status === 'parsed' && (
                     <section className="mb-8">
                       <h2 className="mb-2 font-medium">곡선</h2>
@@ -814,6 +898,7 @@ export default function TestRunDetailPage() {
                   managedWorkspaces={managed}
                   // 「이 단계 그대로 여러 건에」 가 형제를 찾는 데 쓴다.
                   materialId={item.material_id}
+                  onSaved={run.reload}
                 />
               ) : (
                 <p className="text-muted-foreground py-12 text-center text-sm">
@@ -824,12 +909,17 @@ export default function TestRunDetailPage() {
 
             {isViscoelastic && (
               <TabsContent value="viscoelastic">
-                <ViscoelasticPanel testRunId={item.id} materialId={item.material_id ?? undefined} />
+                <ViscoelasticPanel
+                  testRunId={item.id}
+                  materialId={item.material_id ?? undefined}
+                  onChanged={run.reload}
+                  access={item.access}
+                />
               </TabsContent>
             )}
 
             <TabsContent value="results">
-              <ResultsPanel testRunId={item.id} onAdoptChange={run.reload} />
+              <ResultsPanel testRunId={item.id} onAdoptChange={run.reload} access={item.access} />
               {/* **이 시험이 낸 것을 한 자리에서 본다.** 점탄성은 다른 탭에서
                   만들어지고 여기 결과를 안 남기는데, 그 사실을 아무도 안 말해 줘서
                   통째로 건너뛴 채 재료에서 물성이 비었다고 여기는 일이 생겼다.

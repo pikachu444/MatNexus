@@ -100,6 +100,27 @@ NOT_YET_CHANNELS = {
     "tensile.true_plastic",
 }
 
+#: **채널로는 안 가려지는 계산**(2026-10-16). 굽힘 · 압축은 인장과 같은 하중 · 변위를 잰다 —
+#: 채널로 거르면 인장 시험의 단계 목록에 굽힘 · 압축 단계가 뜨고(반대도), 사람은 단계를 고를
+#: 때마다 그것을 걸러 내야 한다. 위 목록이 미뤄 둔 판단을 이 둘에는 내렸다: **키로만 거른다.**
+#: 대가 — 부서가 굽힘 · 압축 종류를 따로 만들면 이 단계가 안 보인다(기본 종류를 쓴다).
+SAME_SHAPE_AS_TENSILE = {
+    "flexural.engineering",
+    "flexural.modulus",
+    "flexural.strength",
+    "compression.engineering",
+    "compression.modulus",
+    "compression.indices",
+    # 토우 보정(2026-10-20) — 인장의 계산을 굽힘 · 압축 열로. 같은 이유로 키로만 거른다.
+    "flexural.toe_compensation",
+    "compression.toe_compensation",
+    # 폼 압축 곡선 묶음(2026-10-20) — 구성원이 압축 처리의 열이라 같은 이유로 키로만.
+    "compression.foam",
+    # 박리 · 이탈력(2026-10-20) — 하중 · 변위는 인장과 같은 모양이라 키로만 거른다.
+    "adhesion.peel",
+    "adhesion.summary",
+}
+
 
 def test_시험종류를_가리키면_채널도_함께_적는다() -> None:
     """**키만 적힌 계산은 부서가 만든 종류에서 사라진다.**
@@ -120,11 +141,22 @@ def test_시험종류를_가리키면_채널도_함께_적는다() -> None:
         for plugin in registry.list_plugins()
         if plugin.kind in ("processing", "grouping")
         and plugin.id not in NOT_YET_CHANNELS
+        and plugin.id not in SAME_SHAPE_AS_TENSILE
         and any(target in known for target in plugin.applies_to)
         and not plugin.requires_channels
         # **요약값 묶음은 채널이 없다** — 피로는 시편마다 점 하나라 곡선 채널이 없는 것이
         # 그 종류의 데이터 모양이다. 적을 채널이 없으니 키로만 거른다.
-        and (plugin.meta.get("members") or {}).get("from") != "summary"
+        #
+        # 「잰 값 또는 적은 값」 도 같다(ADR 0034): 폭 채널이 있는 장비의 시험은 곡선에서
+        # 재고 없는 장비의 시험은 사람이 표로 적는다. 채널을 요구하면 **뒤쪽 시험이
+        # 후보에서 빠져** 세 방향을 한 묶음에 못 넣는다.
+        and (plugin.meta.get("members") or {}).get("from")
+        not in ("summary", "measured_or_stated")
+        # **종류마다 규칙이 다른 묶음**(2026-11-15, VOC 52 — 응력완화 + DMA)은 채널 조건을
+        # 하나로 못 적는다(`requires_channels` 는 모두 갖춰야 하는데 두 종류의 채널이 다르다).
+        # 규칙이 종류 키로 갈리므로(`by_test_type`) 부서가 만든 종류는 묶을 때 이름을 대고
+        # 막힌다.
+        and not (plugin.meta.get("members") or {}).get("by_test_type")
     ]
     assert not naked, (
         "시험종류 키만 보고 거릅니다 — `requires_channels` 를 함께 적으세요: "
@@ -139,7 +171,7 @@ def test_안_옮긴_목록이_실제로_남아_있다() -> None:
     구나」 로 읽는다. 없는 계산을 가리키는 것도 같은 이유로 막는다.
     """
     ids = {plugin.id for plugin in registry.list_plugins()}
-    gone = sorted(NOT_YET_CHANNELS - ids)
+    gone = sorted((NOT_YET_CHANNELS | SAME_SHAPE_AS_TENSILE) - ids)
     assert not gone, f"없는 계산이 목록에 있습니다: {gone}"
     done = sorted(one for one in NOT_YET_CHANNELS if registry.get(one).requires_channels)
     assert not done, f"이미 옮겼습니다 — 목록에서 빼세요: {done}"

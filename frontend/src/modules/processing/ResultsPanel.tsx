@@ -27,6 +27,7 @@ import { CurveChart } from '@/modules/tests/CurveChart'
 import { axisLabel, formatScalar, toDisplay } from '@/shared/units'
 import type { ProcessingResult } from '@/modules/processing/api'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
+import { WarningList } from '@/shared/components/WarningList'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -38,6 +39,11 @@ import {
   SelectValue,
 } from '@/shared/components/ui/select'
 import { useResource } from '@/shared/hooks/useResource'
+import { canEdit, lockedTitle } from '@/modules/ownership/access'
+import type { EditAccess } from '@/modules/ownership/api'
+
+/** 서버가 낡은 까닭을 싣는 경고 줄의 이름(`shared/result_staleness.LABEL`). */
+const STALE_LABEL = '낡은 결과'
 
 const when = (iso: string) =>
   new Date(iso).toLocaleString('ko-KR', {
@@ -51,9 +57,14 @@ interface Props {
   testRunId: string
   /** 채택이 바뀌면 요약값 표가 달라진다 — 상위가 다시 읽게 알린다. */
   onAdoptChange?: () => void
+  /** 그 시험을 이 사람이 고칠 수 있나 — 채택 단추를 끌지(시험의 `access`). */
+  access?: EditAccess | null
 }
 
-export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
+export function ResultsPanel({ testRunId, onAdoptChange, access }: Props) {
+  // **고칠 수 없으면 단추를 끄고 까닭을 말한다**(2026-11-28 전반 점검) — 서버는 막는데(require_edit)
+  // 단추가 서 있어, 남의 자료를 보는 사람이 눌러 보고 403 을 받은 뒤에야 규칙을 알았다.
+  const editable = canEdit(access)
   const results = useResource(() => processingApi.results(testRunId), [testRunId])
   const [error, setError] = useState<Error | null>(null)
   const [open, setOpen] = useState<string | null>(null)
@@ -93,6 +104,8 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
    * 수 있다.
    */
   const [removing, setRemoving] = useState<ProcessingResult | null>(null)
+  /** 경고가 있는 결과를 채택하려는 중 — 경고를 보이고 확인을 받는다(2026-11-14). */
+  const [confirming, setConfirming] = useState<ProcessingResult | null>(null)
 
   async function remove(item: ProcessingResult) {
     setBusy(true)
@@ -112,12 +125,19 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
     }
   }
 
-  async function toggle(item: ProcessingResult) {
+  async function toggle(item: ProcessingResult, confirmed = false) {
+    // **경고가 있으면 먼저 보인다.** 서버도 확인 없이는 409 로 막는다 — 여기서 묻는 것은 그
+    // 409 를 사람이 읽을 수 있는 대화로 바꾸는 것이다.
+    if (!item.is_adopted && !confirmed && (item.warnings?.length ?? 0) > 0) {
+      setConfirming(item)
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       if (item.is_adopted) await processingApi.unadopt(item.id)
-      else await processingApi.adopt(item.id)
+      else await processingApi.adopt(item.id, confirmed)
+      setConfirming(null)
       results.reload()
       onAdoptChange?.()
     } catch (caught) {
@@ -196,15 +216,43 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                       채택됨
                     </Badge>
                   )}
-                  {/* **원본이 바뀐 뒤의 결과가 아니다.** 옛 곡선으로 돈 것 — 결과는
-                      불변이라 지우지 않고 표시만 한다. 다시 돌릴지는 사람이 정한다. */}
+                  {/* **낡은 결과** — 원본을 바꾼 뒤의 결과가 아니거나, 처리할 때 쓴 시편 치수가
+                      지금과 다르다(2026-11-15). 결과는 불변이라 지우지 않고 표시만 한다. 다시
+                      돌릴지는 사람이 정하고, 채택할 때는 확인을 받는다. 까닭은 서버가 경고 줄
+                      (「낡은 결과」)로 준다. */}
                   {item.stale && (
                     <Badge
                       variant="outline"
                       className="border-amber-500/60 text-amber-700 dark:text-amber-400"
-                      title="이 결과를 만든 뒤 원본 파일이 바뀌었습니다. 새 원본으로 다시 돌리세요."
+                      title={
+                        (item.warnings ?? [])
+                          .filter((one) => one.label === STALE_LABEL)
+                          .map((one) => one.message)
+                          .join('\n') ||
+                        '이 결과를 만든 뒤 원본 파일이나 시편 치수가 바뀌었습니다. 다시 처리하세요.'
+                      }
                     >
-                      옛 원본의 결과
+                      낡은 결과
+                    </Badge>
+                  )}
+                  {/* **부분 결과**(2026-10-22) — 실패한 단계가 있었다. 나온 값은 맞지만 다 나오지는
+                      않았다 — 채택하기 전에 무엇이 빠졌는지 보이게 한다. */}
+                  {(item.failures?.length ?? 0) > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="border-amber-500/60 text-amber-700 dark:text-amber-400"
+                      title={item.failures?.map((one) => one.message).join('\n')}
+                    >
+                      부분 결과 · 실패 {item.failures?.length}단계
+                    </Badge>
+                  )}
+                  {(item.warnings?.length ?? 0) > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="border-amber-500/60 text-amber-700 dark:text-amber-400"
+                      title={item.warnings?.map((one) => one.message).join('\n')}
+                    >
+                      경고 {item.warnings?.length}
                     </Badge>
                   )}
                   <span className="text-muted-foreground text-xs">
@@ -221,8 +269,14 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                     </Badge>
                   )}
                   {item.recipe_label && (
-                    <Badge variant="outline" className="text-xs">
+                    <Badge
+                      variant="outline"
+                      className="text-xs"
+                      title={item.steps_hash ? `단계 지문 ${item.steps_hash.slice(0, 12)}` : undefined}
+                    >
                       {item.recipe_label}
+                      {/* 몇 번째 판으로 돌렸나(2026-11-14, VOC 45) — 옛 결과는 모름이라 안 적는다. */}
+                      {item.recipe_revision ? ` · ${item.recipe_revision}판` : ''}
                     </Badge>
                   )}
 
@@ -239,7 +293,8 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                     <Button
                       size="sm"
                       variant={item.is_adopted ? 'outline' : 'default'}
-                      disabled={busy}
+                      disabled={busy || !editable}
+                      title={lockedTitle(access)}
                       onClick={() => toggle(item)}
                     >
                       {item.is_adopted ? '채택 거두기' : <><Check className="size-3.5" />채택</>}
@@ -262,7 +317,9 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                 </div>
 
                 {expanded && (
-                  <div className="grid gap-4 border-t px-3 py-3 2xl:grid-cols-[minmax(0,4fr)_minmax(0,6fr)] 2xl:items-start">
+                  // 왼쪽(읽는 값)은 300~420 px, 나머지는 곡선(2026-11-14, VOC 41) — 4:6 이면 값
+                  // 몇 개에 40 % 를 내주고 곡선이 좁았다. 시험 상세 원본 탭과 같다.
+                  <div className="grid gap-4 border-t px-3 py-3 2xl:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] 2xl:items-start">
                     {/* **곡선을 오른쪽에, 읽는 값을 왼쪽에.** 채택은 이 곡선을
                         물성으로 삼는 결정인데, 세로로 쌓으면 곡선을 보고 스크롤을
                         내려 숫자를 보고 다시 올라와야 한다 — 「이 곡선에서 이 값이
@@ -270,7 +327,7 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
 
                         좁은 화면에서는 한 열로 돌아가고 그때는 **곡선이 먼저다**
                         (`order`) — 무엇을 계산했는지 보고 나서 숫자를 본다. */}
-                    <div className="space-y-3 2xl:order-1">
+                    <div className="order-2 space-y-3 2xl:order-1">
                       {/* 칸이 좁아 두 열이면 한 줄에 하나꼴로 늘어졌다. 값은
                           짧고(숫자+단위) 이름도 짧아 셋이 들어간다. */}
                       {item.scalars.length > 0 && (
@@ -286,6 +343,7 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                         </div>
                       )}
 
+                      <WarningList items={item.warnings ?? []} className="mb-3" />
                       {/* **이 값이 무엇으로 나왔나.** 스냅샷이라 레시피가 나중에
                           바뀌어도 여기 적힌 것은 그대로다. */}
                       <ol className="space-y-1.5">
@@ -308,7 +366,7 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
                       </ol>
                     </div>
 
-                    <div className="2xl:order-2 2xl:sticky 2xl:top-28">
+                    <div className="order-1 2xl:order-2 2xl:sticky 2xl:top-28">
                       <ResultCurve resultId={item.id} />
                     </div>
                   </div>
@@ -324,8 +382,29 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
         예전 결과는 그때의 단계를 그대로 갖고 있습니다. <b>채택</b>은 그중 무엇이
         이 시험의 물성인지를 정하는 것이고, 채택된 값만 요약값 표·통계·내보내기로
         갑니다. 견주려고 돌린 시도는 <b>지울 수 있습니다</b> — 채택된 것과 반복
-        시편 통계의 근거로 실린 것은 지워지지 않습니다.
+        시편 통계 · 묶음(글로벌 피팅)의 근거로 실린 것은 지워지지 않습니다.
       </p>
+
+      <ConfirmDialog
+        open={confirming !== null}
+        title="경고를 확인하고 채택할까요?"
+        busy={busy}
+        confirmLabel="확인하고 채택"
+        undoable="채택은 언제든 거두거나 다른 결과로 바꿀 수 있습니다."
+        body={
+          confirming && (
+            <>
+              <WarningList items={confirming.warnings ?? []} />
+              <p className="mt-2">
+                채택하면 이 값이 요약값 · 통계 · 카드로 갑니다. 경고는 결과와 카드 근거에
+                그대로 남습니다.
+              </p>
+            </>
+          )
+        }
+        onConfirm={() => confirming && toggle(confirming, true)}
+        onClose={() => setConfirming(null)}
+      />
 
       {/* **무엇이 사라지는지 적는다.** 「정말 지울까요」 만으로는 사람이 어느
           줄을 눌렀는지 확인할 수 없다 — 결과는 되살릴 데가 없다. */}
@@ -372,8 +451,16 @@ export function ResultsPanel({ testRunId, onAdoptChange }: Props) {
  * **축 목록이 곧 레시피가 한 일이다.** 진응력 축이 목록에 없다면 레시피에
  * '진응력·진소성변형률' 단계가 없는 것이다. 그래서 없을 때는 그 사실을 적는다 —
  * 빈 선택지를 보고 스스로 알아내야 하면 그건 알려 준 것이 아니다.
+ *
+ * **공칭 축에서는 탄성 구간까지 그린다**(2026-10-03 운영 지적). 진응력 단계가 항복 앞의
+ * 점을 모든 열에서 버려서 곡선이 항복점에서 시작했고, 채택 직전에 「E 를 제대로 잡았나」
+ * 를 볼 수 없었다. 서버가 자르기 전 공칭 곡선 · 탄성 직선 · 오프셋 선 · 항복점을 함께
+ * 주면 뒤에 깐다(ADR 0053). 이 기능 전에 저장한 결과는 서버가 다시 돌린 참고 곡선이라
+ * 점선으로 그리고 그렇다고 적는다.
+ *
+ * **채택 검토대도 이 그림을 그대로 쓴다**(ADR 0058) — 한 건을 자세히 볼 때 같은 선 · 같은 범례.
  */
-function ResultCurve({ resultId }: { resultId: string }) {
+export function ResultCurve({ resultId }: { resultId: string }) {
   const [axes, setAxes] = useState<{ x: string; y: string } | null>(null)
   const curve = useResource(
     () => processingApi.curve(resultId, axes ?? undefined),
@@ -390,6 +477,44 @@ function ResultCurve({ resultId }: { resultId: string }) {
       ]),
     [data]
   )
+
+  // 뒤에 깔 것 — 앞쪽 곡선과 보조선. 점과 **같은 단위로** 옮긴다.
+  const extras = useMemo(() => {
+    if (!data) return { background: [], marker: undefined }
+    const unitX = data.units[data.x]
+    const unitY = data.units[data.y]
+    const shown = (line: [number, number][]): [number, number][] =>
+      line.map(([x, y]) => [toDisplay(x, unitX), toDisplay(y, unitY)])
+    const background: ChartLine[] = []
+    if (data.context) {
+      background.push({
+        label: data.context.recomputed
+          ? `자르기 전 공칭 곡선 (다시 계산한 참고 · ${data.context.stage_label} 뒤)`
+          : `자르기 전 공칭 곡선 (${data.context.stage_label} 뒤)`,
+        points: shown(data.context.points),
+        ...GUIDE_TONES.context,
+        dashed: data.context.recomputed,
+      })
+    }
+    for (const guide of data.guides ?? []) {
+      background.push({
+        label:
+          guide.kind === 'elastic'
+            ? `탄성 직선 E ${formatScalar(guide.modulus, 'Pa')}`
+            : `오프셋 ${formatScalar(guide.offset ?? 0, '1', 'strain')} 선`,
+        points: shown(guide.points),
+        ...GUIDE_TONES[guide.kind],
+        dashed: true,
+      })
+    }
+    const marker = data.yield_point
+      ? {
+          x: toDisplay(data.yield_point[0], unitX),
+          label: `항복강도 ${formatScalar(data.yield_point[1], 'Pa')}`,
+        }
+      : undefined
+    return { background, marker }
+  }, [data])
 
   if (curve.error) return <ErrorNotice error={curve.error} />
   if (!data) return <p className="text-muted-foreground text-xs">곡선을 읽는 중…</p>
@@ -434,7 +559,51 @@ function ResultCurve({ resultId }: { resultId: string }) {
         // **2열로 가면서 세로가 남았다.** 곡선이 오른쪽 한 칸을 통째로 쓰는데
         // 280 은 왼쪽 목록보다 훨씬 짧아, 채택 직전에 봐야 할 모양이 작게 눌린다.
         height={420}
+        background={extras.background.length > 0 ? extras.background : undefined}
+        marker={extras.marker}
       />
+
+      {/* **선마다 무엇인지 적는다.** 색만 다르면 어느 선이 E 인지 사람이 추론해야 한다. */}
+      {(extras.background.length > 0 || extras.marker) && (
+        <ul
+          aria-label="곡선 범례"
+          className="text-muted-foreground mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs"
+        >
+          <li className="flex items-center gap-1.5">
+            <span className="bg-primary inline-block h-0.5 w-4" />이 결과의 곡선
+          </li>
+          {extras.background.map((line) => (
+            <li key={line.label} className="flex items-center gap-1.5">
+              <span
+                className={`inline-block w-4 border-t-2 ${line.dashed ? 'border-dashed' : ''} ${line.legend}`}
+              />
+              {line.label}
+            </li>
+          ))}
+          {extras.marker && (
+            <li className="flex items-center gap-1.5">
+              <span className="inline-block h-3 w-px bg-current" />
+              {extras.marker.label}
+            </li>
+          )}
+        </ul>
+      )}
+
+      {data.context?.recomputed && (
+        // **다시 계산한 그림이라는 것을 말한다.** 결과는 다시 계산하지 않는다는 것이 원칙이라
+        // (ADR 0007), 이 점선은 저장된 값이 아니다.
+        <p className="text-muted-foreground mt-2 text-xs">
+          앞쪽 점선은 이 결과의 단계를 지금 원본에 다시 돌린 <b>참고 곡선</b>입니다 — 이 결과를
+          저장할 때는 자르기 전 곡선을 함께 남기지 않았습니다. 다시 처리하면 저장된 곡선으로
+          그립니다.
+        </p>
+      )}
+      {data.context?.note && (
+        <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">{data.context.note}</p>
+      )}
+      {data.context_note && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">{data.context_note}</p>
+      )}
 
       {!hasTrue && (
         // **없는 것을 없다고 말한다.** 축 목록에 진응력이 안 보이는 이유를
@@ -448,3 +617,26 @@ function ResultCurve({ resultId }: { resultId: string }) {
     </div>
   )
 }
+
+/** 뒤에 까는 선 하나 — 그리는 색(`tone`)과 범례의 색(`legend`)을 함께 든다. */
+type ChartLine = {
+  points: [number, number][]
+  label: string
+  tone: string
+  legend: string
+  dashed?: boolean
+}
+
+/** 뒤에 까는 선의 색 — 이 결과의 곡선(primary)과 겹쳐도 갈린다. 범례는 같은 색을 테두리로
+ *  쓴다(Tailwind 가 찾도록 클래스를 통째로 적는다). */
+const GUIDE_TONES = {
+  context: { tone: 'stroke-zinc-500 dark:stroke-zinc-300', legend: 'border-zinc-500 dark:border-zinc-300' },
+  elastic: {
+    tone: 'stroke-amber-600 dark:stroke-amber-400',
+    legend: 'border-amber-600 dark:border-amber-400',
+  },
+  offset: {
+    tone: 'stroke-rose-600 dark:stroke-rose-400',
+    legend: 'border-rose-600 dark:border-rose-400',
+  },
+} as const

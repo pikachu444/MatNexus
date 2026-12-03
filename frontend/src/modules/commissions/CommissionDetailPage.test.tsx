@@ -20,6 +20,8 @@ const linkRun = vi.fn()
 const unlinkRun = vi.fn()
 const attachSample = vi.fn()
 const resolveItem = vi.fn()
+const update = vi.fn()
+const types = vi.fn()
 
 vi.mock('@/modules/commissions/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/commissions/api')>()),
@@ -29,7 +31,7 @@ vi.mock('@/modules/commissions/api', async (importOriginal) => ({
     linkRun: (...args: unknown[]) => linkRun(...args),
     unlinkRun: (...args: unknown[]) => unlinkRun(...args),
     assign: vi.fn(),
-    update: vi.fn(),
+    update: (...args: unknown[]) => update(...args),
     remove: vi.fn(),
     attachSample: (...args: unknown[]) => attachSample(...args),
     resolveItem: (...args: unknown[]) => resolveItem(...args),
@@ -38,40 +40,45 @@ vi.mock('@/modules/commissions/api', async (importOriginal) => ({
 
 vi.mock('@/modules/tests/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/tests/api')>()),
-  testsApi: {
-    types: () =>
-      Promise.resolve([
-        {
-          key: 'tensile',
-          label: '인장시험',
-          abbr: 'TEN',
-          conditions: [
-            {
-              key: 'temperature',
-              label: '온도',
-              value_type: 'number',
-              dimension: 'temperature',
-              si_unit: 'K',
-              choices: null,
-              is_required: false,
-              sort_order: 0,
-            },
-            {
-              key: 'speed_elastic',
-              label: '탄성 구간 속도',
-              value_type: 'number',
-              dimension: 'velocity',
-              si_unit: 'm/s',
-              choices: null,
-              is_required: false,
-              sort_order: 1,
-            },
-          ],
-          channels: [],
-        },
-      ]),
-  },
+  testsApi: { types: () => types() },
 }))
+
+/** 시험 종류 정의 — 조건 칸이 여기서 온다. 늦게 오거나 못 오는 경우를 시험마다 바꾼다. */
+const TYPES = [
+  {
+    key: 'tensile',
+    label: '인장시험',
+    abbr: 'TEN',
+    conditions: [
+      {
+        key: 'temperature',
+        label: '온도',
+        value_type: 'number',
+        dimension: 'temperature',
+        si_unit: 'K',
+        choices: null,
+        is_required: false,
+        sort_order: 0,
+      },
+      {
+        key: 'speed_elastic',
+        label: '탄성 구간 속도',
+        value_type: 'number',
+        dimension: 'velocity',
+        si_unit: 'm/s',
+        choices: null,
+        is_required: false,
+        sort_order: 1,
+      },
+    ],
+    channels: [],
+  },
+]
+
+beforeEach(() => {
+  types.mockReset()
+  types.mockResolvedValue(TYPES)
+})
 
 vi.mock('@/modules/fitting/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/fitting/api')>()),
@@ -81,6 +88,17 @@ vi.mock('@/modules/fitting/api', async (importOriginal) => ({
         { key: 'elastic', label: '탄성', help: '', produces: [], rows: [], kind_priority: null },
         { key: 'hardening', label: '경화식', help: '', produces: [], rows: [], kind_priority: 10 },
       ]),
+  },
+}))
+
+const specimens = vi.fn()
+const createSpecimen = vi.fn()
+
+vi.mock('@/modules/materials/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/modules/materials/api')>()),
+  materialsApi: {
+    specimens: (...args: unknown[]) => specimens(...args),
+    createSpecimen: (...args: unknown[]) => createSpecimen(...args),
   },
 }))
 
@@ -171,6 +189,7 @@ const detail = (over: Record<string, unknown> = {}) => ({
   can_assign: true,
   can_resolve: true,
   can_delete: false,
+  can_comment: true,
   assignees: [{ id: 'u-2', name: '박측정' }],
   ...over,
 })
@@ -306,5 +325,160 @@ describe('측정 의뢰 상세', () => {
     expect(within(rows[0]).getByText('등록 · 접수 대기')).toBeInTheDocument()
     expect(within(rows[1]).getByText('접수 로 옮김')).toBeInTheDocument()
     expect(within(rows[1]).getByText('10월 첫 주')).toBeInTheDocument()
+  })
+  it('제3부서는 읽기만 하고 누구에게 물을지를 본다', async () => {
+    // **보기는 전원, 움직이고 말하는 것은 두 쪽**(ADR 0035 3단계). 전에는 제3부서에
+    // 「없다」 였다 — 「이 시료를 누가 재 달라고 했나」 를 옆 부서가 물을 데가 없었다.
+    await show(
+      detail({
+        side: 'viewer',
+        can_comment: false,
+        can_link: false,
+        can_assign: false,
+        can_resolve: false,
+        assignees: [],
+        allowed: [],
+        allowed_labels: {},
+        note_required: [],
+      })
+    )
+    expect(screen.queryByLabelText('댓글 등록')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '말만 남기기' })).not.toBeInTheDocument()
+    expect(screen.getByText(/읽기만 됩니다/)).toBeInTheDocument()
+  })
+})
+
+describe('2단계 마무리 (2026-10-03)', () => {
+  beforeEach(() => {
+    get.mockReset()
+    specimens.mockReset()
+    createSpecimen.mockReset()
+    specimens.mockResolvedValue([])
+    createSpecimen.mockImplementation((_sample: string, body: { orientation: string }) =>
+      Promise.resolve({ id: `sp-${body.orientation}`, orientation: body.orientation })
+    )
+  })
+
+  it('항목의 시험으로 만든 카드가 잇힌다 — 받을 블록이 든 것과 아닌 것을 가른다', async () => {
+    await show(
+      detail({
+        items: [
+          item({
+            cards: [
+              { id: 'k-1', label: 'SECC 탄소성', status: 'draft', material_id: 'm-1', has_deliverable: true },
+              { id: 'k-2', label: 'SECC 탄성만', status: 'published', material_id: 'm-1', has_deliverable: false },
+            ],
+          }),
+        ],
+      })
+    )
+    const cards = screen.getByRole('list', { name: '1번 항목의 카드' })
+    expect(within(cards).getByRole('link', { name: '카드 SECC 탄소성' })).toHaveAttribute(
+      'href',
+      '/materials/m-1?tab=cards'
+    )
+    expect(within(cards).getByText('초안')).toBeInTheDocument()
+    expect(within(cards).getByText('받을 블록은 이 카드에 없음')).toBeInTheDocument()
+    expect(screen.queryByText(/받을 카드가 아직 없습니다/)).not.toBeInTheDocument()
+  })
+
+  it('채택은 됐는데 받을 카드가 아직이면 그렇다고 말한다', async () => {
+    await show(detail({ items: [item({ cards: [] })] }))
+    expect(screen.getByText(/받을 카드가 아직 없습니다/)).toBeInTheDocument()
+  })
+
+  it('시편 만들기 — 수량을 방향에 나눈 안을 고쳐서 하나씩 만든다', async () => {
+    const user = userEvent.setup()
+    specimens.mockResolvedValue([{ id: 'old', orientation: 'MD' }])
+    await show(detail())
+    await user.click(screen.getByRole('button', { name: /시편 만들기/ }))
+    const dialog = await screen.findByRole('dialog')
+    // 수량 3 을 MD · TD 에 — 나머지는 앞 방향부터.
+    expect(within(dialog).getByLabelText('MD 시편 수')).toHaveValue(2)
+    expect(within(dialog).getByLabelText('TD 시편 수')).toHaveValue(1)
+    expect(await within(dialog).findByText('이 시료에 이미 1개')).toBeInTheDocument()
+
+    await user.clear(within(dialog).getByLabelText('TD 시편 수'))
+    await user.type(within(dialog).getByLabelText('TD 시편 수'), '2')
+    await user.click(within(dialog).getByRole('button', { name: '시편 4개 만들기' }))
+
+    await waitFor(() => expect(createSpecimen).toHaveBeenCalledTimes(4))
+    expect(createSpecimen.mock.calls.map((call) => (call[1] as { orientation: string }).orientation)).toEqual([
+      'MD',
+      'MD',
+      'TD',
+      'TD',
+    ])
+    expect(await screen.findByText(/시편 4개를 만들었습니다/)).toBeInTheDocument()
+  })
+
+  it('여러 파일은 일괄 등록으로 — 시료 · 의뢰 · 항목을 실어 보내고, 의뢰의 시험 목록으로도 간다', async () => {
+    await show(detail())
+    expect(screen.getByRole('link', { name: /여러 파일 한꺼번에/ })).toHaveAttribute(
+      'href',
+      '/tests/upload?material=m-1&sample=s-1&commission=c-1&item=i-1'
+    )
+    expect(screen.getByRole('link', { name: /이 의뢰의 시험 목록/ })).toHaveAttribute(
+      'href',
+      '/tests?commission=c-1'
+    )
+  })
+})
+
+/**
+ * 의뢰 편집 — 항목은 **통째로 갈아 끼운다.** 시험 종류 정의를 못 읽은 채 열면 조건 칸을 그릴
+ * 수 없어, 전에는 조건을 버린 항목이 그대로 저장됐다 — 제목만 고쳐도 모든 항목의 조건이
+ * 지워졌다(2026-10-04).
+ */
+describe('의뢰 편집 — 시험 종류를 못 읽었을 때', () => {
+  beforeEach(() => {
+    get.mockReset()
+    update.mockReset()
+    update.mockResolvedValue(detail())
+  })
+
+  async function openEdit() {
+    const user = userEvent.setup()
+    await show(detail({ can_edit: true }))
+    await user.click(screen.getByRole('button', { name: '편집' }))
+    const dialog = await screen.findByRole('dialog')
+    return { user, dialog }
+  }
+
+  it('못 읽어도 제목만 고치면 항목 조건은 저장된 값 그대로 간다', async () => {
+    types.mockRejectedValue(new Error('시험 종류를 못 읽었습니다'))
+    const { user, dialog } = await openEdit()
+    expect(await within(dialog).findByText(/조건 정의를 못 읽어/)).toBeInTheDocument()
+    await user.type(within(dialog).getByLabelText('제목'), ' (수정)')
+    await user.click(within(dialog).getByRole('button', { name: '저장' }))
+
+    await waitFor(() => expect(update).toHaveBeenCalled())
+    const [, body] = update.mock.calls[0] as [string, { items: Record<string, unknown>[] }]
+    // 저장된 SI 를 단위 없이 — 서버는 정의의 SI 로 읽으므로 값이 그대로 남는다.
+    expect(body.items[0]).toMatchObject({
+      test_type_key: 'tensile',
+      conditions: { temperature: 298.15, speed_elastic: 10 / 60000 },
+      condition_units: {},
+    })
+  })
+
+  it('늦게 오면 그때 조건 칸을 채우고, 화면 단위로 보낸다', async () => {
+    let arrive: (value: unknown) => void = () => {}
+    types.mockReturnValue(new Promise((resolve) => (arrive = resolve)))
+    const { user, dialog } = await openEdit()
+    arrive(TYPES)
+
+    const temperature = await within(dialog).findByLabelText(/온도/)
+    await waitFor(() => expect(Number((temperature as HTMLInputElement).value)).toBeCloseTo(25))
+    await user.click(within(dialog).getByRole('button', { name: '저장' }))
+
+    await waitFor(() => expect(update).toHaveBeenCalled())
+    const [, body] = update.mock.calls[0] as [
+      string,
+      { items: { conditions: Record<string, number>; condition_units: Record<string, string> }[] },
+    ]
+    expect(body.items[0].conditions.temperature).toBeCloseTo(25)
+    expect(body.items[0].conditions.speed_elastic).toBeCloseTo(10)
+    expect(body.items[0].condition_units).toMatchObject({ speed_elastic: 'mm/min' })
   })
 })

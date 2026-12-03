@@ -26,6 +26,18 @@ const forMaterial = vi.fn()
 const deprecate = vi.fn()
 const restore = vi.fn()
 const create = vi.fn()
+const requestPublish = vi.fn()
+const addRemark = vi.fn()
+const removeRemark = vi.fn()
+
+// **확정·내리기·되살리기는 자료 관리자의 단추다**(ADR 0035). 이 파일은 그 단추들이
+// 무엇을 하는지를 보므로 자료 관리자로 연다 — 확정 요청만 평범한 멤버로 본다.
+const role = vi.hoisted(() => ({ steward: true }))
+vi.mock('@/shared/auth/AuthContext', () => ({
+  useAuth: () => ({
+    user: { id: 'u1', is_system_admin: false, is_data_manager: role.steward, memberships: [] },
+  }),
+}))
 
 vi.mock('@/modules/fitting/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/fitting/api')>()),
@@ -39,6 +51,9 @@ vi.mock('@/modules/fitting/api', async (importOriginal) => ({
     // 카드 줄에는 내보내기 메뉴가 딸려 있다 — 그 안이 단위계를 읽는다.
     unitSystems: () => Promise.resolve([{ key: 'si', label: 'SI', is_default: true }]),
     create: (...args: unknown[]) => create(...args),
+    requestPublish: (...args: unknown[]) => requestPublish(...args),
+    addRemark: (...args: unknown[]) => addRemark(...args),
+    removeRemark: (...args: unknown[]) => removeRemark(...args),
     // 방법 목록은 서버가 준다 — 차례가 곧 추천 순서다.
     resampleMethods: () =>
       Promise.resolve([
@@ -177,7 +192,7 @@ async function compare() {
 }
 
 /** 카드 한 장이 있는 화면. 상태를 바꿔 가며 단추를 본다. */
-function withCard(status: string) {
+function withCard(status: string, extra: Record<string, unknown> = {}) {
   // **실제 응답과 같은 모양이어야 한다.** 칸이 빠지면 화면이 그것을 읽다 죽는데,
   // 그 죽음은 빈 화면으로만 보여서 원인을 못 찾는다 — 실제로 여기서 겪었다.
   cards.mockResolvedValue({
@@ -203,6 +218,7 @@ function withCard(status: string) {
         is_global: false,
         published_at: status === 'published' ? '2026-09-01T00:00:00Z' : null,
         created_at: '2026-08-25T00:00:00Z',
+        ...extra,
       },
     ],
   })
@@ -286,6 +302,159 @@ describe('확정한 값을 못 쓰게 만들 때', () => {
     panel()
     await userEvent.click(await screen.findByRole('button', { name: '초안으로 복원' }))
     await waitFor(() => expect(restore).toHaveBeenCalledWith('c1'))
+  })
+})
+
+describe('확정 요청', () => {
+  // 확정은 자료 관리자만 한다 — 만든 사람에게는 **부탁할 길**이 있어야 한다(2026-10-15).
+  beforeEach(() => {
+    role.steward = false
+    return () => {
+      role.steward = true
+    }
+  })
+
+  it('고칠 수 있는 멤버는 초안의 확정을 부탁하고, 몇 명에게 갔는지 본다', async () => {
+    withCard('draft', { access: { can_edit: true } })
+    requestPublish.mockResolvedValue({ notified: 2, card: {} })
+    panel()
+    expect(await screen.findByText('인장 MD')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '확정' })).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '확정 요청' }))
+    await userEvent.type(screen.getByLabelText('남길 말'), '다음 주 해석')
+    await userEvent.click(screen.getByRole('button', { name: '요청 보내기' }))
+
+    expect(await screen.findByText('자료 관리자 2명에게 알렸습니다.')).toBeInTheDocument()
+    expect(requestPublish).toHaveBeenCalledWith('c1', '다음 주 해석')
+  })
+
+  it('받을 사람이 없으면 그렇다고 말한다', async () => {
+    withCard('draft', { access: { can_edit: true } })
+    requestPublish.mockResolvedValue({ notified: 0, card: {} })
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: '확정 요청' }))
+    await userEvent.click(screen.getByRole('button', { name: '요청 보내기' }))
+    expect(await screen.findByText(/알릴 자료 관리자가 없습니다/)).toBeInTheDocument()
+  })
+
+  it('하루 안에 다시 보내면 서버의 이유를 창 안에 적는다', async () => {
+    withCard('draft', { access: { can_edit: true } })
+    requestPublish.mockRejectedValue(new Error('이 카드는 하루 안에 이미 확정을 요청했습니다'))
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: '확정 요청' }))
+    await userEvent.click(screen.getByRole('button', { name: '요청 보내기' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('하루 안에 이미')
+  })
+
+  it('못 고치는 사람에게는 단추가 없다', async () => {
+    withCard('draft', { access: { can_edit: false } })
+    panel()
+    expect(await screen.findByText('인장 MD')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '확정 요청' })).not.toBeInTheDocument()
+  })
+
+  it('부탁이 와 있는 초안에는 표지가 붙는다', async () => {
+    withCard('draft', {
+      remarks: [
+        {
+          id: 'r1',
+          kind: 'publish_requested',
+          message: '자료 관리자에게 확정을 요청했습니다',
+          comment: null,
+          created_by_name: '앨리스',
+          created_at: '2026-10-15T00:00:00Z',
+        },
+      ],
+    })
+    panel()
+    expect(await screen.findByText('확정 요청됨')).toBeInTheDocument()
+    // 경고 코멘트가 아니다 — 노란 「코멘트 N」 으로 세지 않는다.
+    expect(screen.queryByText(/코멘트 1/)).not.toBeInTheDocument()
+  })
+})
+
+describe('카드 번호 · 코멘트', () => {
+  // 같은 재료에 「인장 MD」 가 여러 장이라 번호가 한 장을 가리킨다(2026-10-16).
+  it('줄에 번호가 서고 누르면 복사할 수 있다', async () => {
+    withCard('draft', { code: 'C-000038' })
+    panel()
+    expect(await screen.findByRole('button', { name: '번호 C-000038 복사' })).toBeInTheDocument()
+  })
+
+  it('코멘트를 남기면 보내고 목록을 다시 읽는다', async () => {
+    withCard('published', { code: 'C-000038' })
+    addRemark.mockResolvedValue({})
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: '인장 MD 코멘트 남기기' }))
+    await userEvent.type(screen.getByLabelText('코멘트'), '푸아송비 근거 보완 필요')
+    await userEvent.click(screen.getByRole('button', { name: '코멘트 남기기' }))
+    await waitFor(() => expect(addRemark).toHaveBeenCalledWith('c1', '푸아송비 근거 보완 필요'))
+    // 다시 읽는다 — 처음 한 번 + 남긴 뒤 한 번.
+    await waitFor(() => expect(cards.mock.calls.length).toBeGreaterThanOrEqual(2))
+  })
+
+  it('AI 가 남긴 코멘트는 이름 곁에 경유를 적는다', async () => {
+    // 이름만 보이면 그 사람이 직접 쓴 말로 읽힌다(2026-10-16).
+    withCard('draft', {
+      remarks: [
+        {
+          id: 'r9',
+          kind: 'comment',
+          message: '코멘트',
+          comment: '네킹 미절단 — 보완 필요',
+          created_by_id: 'u2',
+          created_by_name: '앨리스',
+          via: 'AI(MCP)',
+          created_at: '2026-10-16T00:00:00Z',
+        },
+      ],
+    })
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: '인장 MD 펼치기' }))
+    expect(await screen.findByText('네킹 미절단 — 보완 필요')).toBeInTheDocument()
+    expect(screen.getByText(/앨리스 · AI\(MCP\) 경유/)).toBeInTheDocument()
+  })
+
+  it('내가 남긴 코멘트에만 지우기 단추가 선다', async () => {
+    role.steward = false
+    try {
+      withCard('draft', {
+        remarks: [
+          {
+            id: 'r1',
+            kind: 'comment',
+            message: '코멘트',
+            comment: '내가 쓴 말',
+            created_by_id: 'u1',
+            created_by_name: '나',
+            created_at: '2026-10-16T00:00:00Z',
+          },
+          {
+            id: 'r2',
+            kind: 'comment',
+            message: '코멘트',
+            comment: '남이 쓴 말',
+            created_by_id: 'u2',
+            created_by_name: '남',
+            created_at: '2026-10-16T00:00:00Z',
+          },
+        ],
+      })
+      removeRemark.mockResolvedValue(undefined)
+      panel()
+      // 사람의 코멘트뿐이면 노란 경고가 아니라 평범한 「코멘트 2」.
+      expect(await screen.findByText('코멘트 2')).toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: '인장 MD 펼치기' }))
+      expect(await screen.findByText('내가 쓴 말')).toBeInTheDocument()
+      expect(screen.getByText('남이 쓴 말')).toBeInTheDocument()
+      const removes = screen.getAllByRole('button', { name: '코멘트 지우기' })
+      expect(removes).toHaveLength(1)
+      await userEvent.click(removes[0])
+      await waitFor(() => expect(removeRemark).toHaveBeenCalledWith('c1', 'r1'))
+    } finally {
+      role.steward = true
+    }
   })
 })
 
@@ -578,6 +747,51 @@ describe('시험 종류에 맞는 길만 연다', () => {
     expect(screen.queryByRole('button', { name: /^점탄성 카드$/ })).not.toBeInTheDocument()
   })
 
+  it('시험 종류를 여럿 받는 묶음은 그 종류가 다 있을 때만 서고, 단추는 누른 방법의 창을 연다', async () => {
+    // 2026-11-15 실측: 「응력완화 + DMA」 단추가 DMA 만 있는 재료에도 섰고, 누르면 DMA Prony 를
+    // 기본으로 고른 창이 열렸다. 거꾸로 「점탄성 카드」 창의 방법 목록에 잇는 묶음이 끼었다.
+    const coupled = {
+      id: 'relaxation.dma_coupled',
+      label: '응력완화 + DMA 마스터커브',
+      applies_to: ['stress_relaxation', 'dma_sweep'],
+      params: [],
+      makes_values: [],
+      needs: 'adopted_result',
+      needs_by_type: { stress_relaxation: 'adopted_result', dma_sweep: 'master_curve' },
+    }
+    groupKinds.mockResolvedValue([PRONY_WAY, coupled])
+    forMaterial.mockResolvedValue({ material_id: 'm1', material_name: 'X', groups: [dma()] })
+    const first = panel()
+    expect(await screen.findByRole('button', { name: /^점탄성 카드$/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /응력완화 \+ DMA/ })).not.toBeInTheDocument()
+    first.unmount()
+
+    const relaxation = { ...dma(), test_type_key: 'stress_relaxation', test_type_label: '응력완화' }
+    forMaterial.mockResolvedValue({
+      material_id: 'm1',
+      material_name: 'X',
+      groups: [dma(), relaxation],
+    })
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: /응력완화 \+ DMA/ }))
+    let dialog = await screen.findByRole('dialog')
+    await userEvent.click(await within(dialog).findByRole('button', { name: /^글로벌 피팅$/ }))
+    let methods = await screen.findByLabelText('적합 계산')
+    expect(within(methods).getAllByRole('option').map((one) => one.textContent)).toEqual([
+      '응력완화 + DMA 마스터커브',
+    ])
+    await userEvent.keyboard('{Escape}')
+    await userEvent.keyboard('{Escape}')
+
+    await userEvent.click(await screen.findByRole('button', { name: /^점탄성 카드$/ }))
+    dialog = await screen.findByRole('dialog')
+    await userEvent.click(await within(dialog).findByRole('button', { name: /^글로벌 피팅$/ }))
+    methods = await screen.findByLabelText('적합 계산')
+    expect(within(methods).getAllByRole('option').map((one) => one.textContent)).toEqual([
+      'Prony 글로벌 피팅',
+    ])
+  })
+
   it('「정보」 가 카드 종류의 입력과 결과를 표로 보인다', async () => {
     panel()
     await userEvent.click(await screen.findByRole('button', { name: '카드 종류 설명' }))
@@ -586,6 +800,11 @@ describe('시험 종류에 맞는 길만 연다', () => {
       expect(within(dialog).getByText(name)).toBeInTheDocument()
     }
     expect(dialog).toHaveTextContent('*ELASTIC + *PLASTIC')
+    // 점탄성 카드는 v1.280 부터 온도 이동을 담고, 식 후보는 블록별로 걸러진다 —
+    // 「기준 온도 하나」 · 「초탄성 식도 섞여」 는 낡은 설명이었다(2026-10-13).
+    expect(dialog).toHaveTextContent('온도 이동(WLF · Arrhenius, 있으면)')
+    expect(dialog).not.toHaveTextContent('기준 온도 하나')
+    expect(dialog).not.toHaveTextContent('초탄성 식도')
   })
 
   it('인장이면 경화식 길이 열린다 — 옛 응답(fittable 없음)도 된다', async () => {
@@ -804,5 +1023,139 @@ describe('구간이 짧은 시편', () => {
         expect.objectContaining({ test_run_ids: ['r-1', 'r-3'] })
       )
     )
+  })
+})
+
+describe('대표 곡선 — 평균만이 아니라 하한·상한으로도 (2026-09-29)', () => {
+  /** 「탄소성 카드」 로 모달을 연다 — 아직 맞춰 보지 않는다. */
+  async function openFit() {
+    panel()
+    await userEvent.click(await screen.findByRole('button', { name: /^탄소성 카드$/ }))
+    return screen.findByRole('group', { name: '대표 곡선' })
+  }
+
+  it('하한과 방법을 고르면 그 기준으로 맞춰 보고, 카드에도 싣는다', async () => {
+    preview.mockResolvedValue({
+      ...body([fit()]),
+      basis_label: '하한 — 평균 - 2σ',
+      reference_points: [
+        [0.001, 2.7e8],
+        [0.2, 4.6e8],
+      ],
+    })
+    create.mockResolvedValue({})
+    const kinds = await openFit()
+
+    await userEvent.click(within(kinds).getByRole('button', { name: '하한' }))
+    // **방법까지 골라야 선다** — 반쯤 고른 기준으로 맞춰 보게 두지 않는다.
+    const fitButton = screen.getByRole('button', { name: /경화식 맞춰 보기/ })
+    expect(fitButton).toBeDisabled()
+    const methods = screen.getByRole('group', { name: '하한을 내는 방법' })
+    await userEvent.click(within(methods).getByRole('button', { name: '평균 - 2σ' }))
+    expect(fitButton).toBeEnabled()
+
+    await userEvent.click(fitButton)
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    expect(preview.mock.calls.at(-1)?.[0]).toMatchObject({
+      basis: { kind: 'lower', method: 'sd', k: 2 },
+    })
+    // 무엇의 그림인지 머리에 적는다 — 그리고 평균이 어느 선인지 말한다.
+    expect(
+      await screen.findByText(/시편 3개의 대표 곡선\(하한 — 평균 - 2σ\)/)
+    ).toBeInTheDocument()
+    expect(screen.getByText(/회색 점선이 평균/)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: /이 값으로 카드 생성/ }))
+    // 이름에 기준이 붙는다 — 「인장 MD」 두 장이 평균과 하한이면 목록에서 못 가른다.
+    expect(await screen.findByDisplayValue('인장 MD · 하한 -2σ')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '초안으로 저장' }))
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    expect(create.mock.calls[0][0]).toMatchObject({
+      basis: { kind: 'lower', method: 'sd', k: 2 },
+      label: '인장 MD · 하한 -2σ',
+    })
+  })
+
+  it('평균이면 기준을 안 싣는다 — 전과 같은 카드다', async () => {
+    preview.mockResolvedValue(body([fit()]))
+    panel()
+    await compare()
+    expect(preview.mock.calls.at(-1)?.[0]).toMatchObject({ basis: null })
+  })
+
+  it('시편이 1개면 하한·상한을 못 고른다 — 흩어짐을 모른다', async () => {
+    forMaterial.mockResolvedValue({
+      material_id: 'm1',
+      material_name: 'DP600',
+      groups: [
+        {
+          test_type_key: 'tensile',
+          test_type_label: '인장',
+          orientation: 'MD',
+          sample_count: 1,
+          test_run_ids: ['r-1'],
+          record_names: ['SECC__01__MD_01__TEN_01'],
+          scalars: [],
+          curve: null,
+          notes: [],
+          skipped_unadopted: 0,
+        },
+      ],
+    })
+    const kinds = await openFit()
+    expect(within(kinds).getByRole('button', { name: '하한' })).toBeDisabled()
+    expect(within(kinds).getByRole('button', { name: '상한' })).toBeDisabled()
+    expect(within(kinds).getByRole('button', { name: '평균' })).toBeEnabled()
+  })
+})
+
+describe('시험 온도가 다른 묶음 (2026-11-15)', () => {
+  /** 같은 인장 · MD 에 23 °C · 80 °C 두 묶음 — 전에는 한 평균 · 한 카드였다. */
+  function twoTemperatures() {
+    const group = (temperature_k: number, ids: string[]) => ({
+      test_type_key: 'tensile',
+      test_type_label: '인장',
+      orientation: 'MD',
+      temperature_k,
+      sample_count: ids.length,
+      test_run_ids: ids,
+      record_names: ids,
+      scalars: [],
+      curve: null,
+      notes: [],
+      skipped_unadopted: 0,
+    })
+    forMaterial.mockResolvedValue({
+      material_id: 'm1',
+      material_name: 'DP600',
+      groups: [group(296.15, ['r-1', 'r-2']), group(353.15, ['h-1', 'h-2', 'h-3'])],
+    })
+  }
+
+  it('카드 단추에 온도가 서고, 맞춰 보기와 저장이 그 온도를 싣는다', async () => {
+    twoTemperatures()
+    preview.mockResolvedValue(body([fit()]))
+    create.mockResolvedValue({})
+    panel()
+    expect(await screen.findByRole('button', { name: /^탄소성 카드 · 23 °C$/ })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /^탄소성 카드 · 80 °C$/ }))
+    await userEvent.click(await screen.findByRole('button', { name: /경화식 맞춰 보기/ }))
+    await waitFor(() =>
+      expect(preview).toHaveBeenLastCalledWith(
+        expect.objectContaining({ orientation: 'MD', temperature_k: 353.15 })
+      )
+    )
+    await userEvent.click(await screen.findByRole('button', { name: /이 값으로 카드 생성/ }))
+    // 이름 기본값에 온도가 붙는다 — 「인장 MD · 80 °C」.
+    expect(await screen.findByDisplayValue('인장 MD · 80 °C')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '초안으로 저장' }))
+    await waitFor(() => expect(create).toHaveBeenCalled())
+    expect(create.mock.calls[0][0]).toMatchObject({ temperature_k: 353.15, label: '인장 MD · 80 °C' })
+  })
+
+  it('온도가 하나면 단추는 전과 같다', async () => {
+    panel()
+    expect(await screen.findByRole('button', { name: /^탄소성 카드$/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /°C/ })).toBeNull()
   })
 })

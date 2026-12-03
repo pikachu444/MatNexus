@@ -18,6 +18,7 @@ CI 가 그 파일을 최신으로 강제하므로(스키마를 바꾸면 다시 
 
     반환 표기가 dict 인데 배열 경로를 그대로 돌려주는 도구가 없다
     도구에는 설명이 있다 (AI 가 고르는 근거가 설명뿐이다)
+    설명은 예산 안에 있다 (대화마다 실리는 상주 비용이다 — 2026-10-03)
     지도에 적은 들머리·길잡이가 **실재하는 이름만** 쓴다
 
 경로를 **그대로 돌려주는** 것만 본다. 안에서 받아 쓰고 자기 모양으로 감싸는 것은
@@ -38,6 +39,32 @@ from app.shared import relations
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = ROOT / "mcp_server" / "server.py"
 OPENAPI = ROOT / "backend" / "openapi.json"
+
+#: 도구 하나의 설명 상한(글자). 실측 최대는 `find_by_property` 1,975자(2026-10-03).
+DESCRIPTION_MAX = 2_000
+#: 설명 전체의 예산(글자). 실측 96개 49,457자(2026-10-03) — 보통 도구 다섯 개쯤의 여유.
+#: **올릴 때는 이유를 여기 적는다.** 말없이 올리면 예산이 아니라 기록이 된다.
+#:
+#: 2026-10-14: 52,000 → 56,500. ADR 0061 로 사람만 하던 일곱 가지(확정 · 채택 · 의뢰 제출과
+#: 상태 · 시험 파일 올리기 · 기준정보 새 값 · 시험 종류 저장 · 해석용 정의 켜고 끄기)를 도구
+#: 10개로 냈다 — 설명을 줄여 넣고도 108개 54,1xx자. 다시 도구 다섯 개쯤의 여유를 둔다.
+#:
+#: 2026-10-21: 56,500 → 58,500(사용자 결정). SP 코어 온톨로지 받기 · 연결(ADR 0063)의 도구
+#: 여섯(상태 · 찾기 · 대조 · 잇기 · 끊기 · 받기) — 잇는 일을 운영에서 AI 가 한다. 그 전날
+#: `reparse_test_run` 을 넣느라 형식 검사의 배경 문단을 안내서로 옮겨 이미 꽉 차 있었다(121개
+#: 57,3xx자). 다시 도구 두셋의 여유를 둔다.
+#:
+#: 2026-10-25: 58,500 → 64,000(사용자 결정). ADR 0072 의 `get_catalog_series` 를 넣느라 다른
+#: 설명을 깎아 40자가 남았고, 의뢰 받는 부서 추천(ADR 0069 C) · 조건 칸 경고(ADR 0071)를 붙이며
+#: 넘었다(125개 58,585자). 다음 후보(DMA 온도별 카드 · 재료의 부품 · 합성 곡선) 자리까지 도구
+#: 열 개쯤의 여유를 둔다. 도구 하나의 상한(2,000자)은 그대로다 — 길면 안 읽힌다.
+#:
+#: 2026-11-17: 64,000 → 66,000. HWAX 연결(ADR 0093 · 0095)의 도구 셋(`card_lineage` ·
+#: `get_criteria` · `curve_quality`) — 연결된 플랫폼이 손으로 하던 일(덱 값의 출처 되짚기 ·
+#: 허용치 모으기 · 곡선 출처 확인)을 도구로 낸다. `card_lineage` 는 `build_deck` 의 배경 문단을
+#: 안내서로 옮겨 넣었고(132개 63,991자), 둘째부터는 넘었다(133개 64,576자). 다시 도구 둘셋의
+#: 여유를 둔다.
+DESCRIPTIONS_BUDGET = 66_000
 
 
 def _placeholders(path: str) -> str:
@@ -155,6 +182,31 @@ class TestMcp도구:
         empty = [tool.name for tool in _tools() if not ast.get_docstring(tool)]
         assert not empty, f"설명 없는 도구: {empty}"
 
+    def test_설명은_예산_안에_있다(self) -> None:
+        """도구 설명은 **매 요청 상주 비용**이다([계획] MCP 서버 — 위험과 주의).
+
+        클라이언트는 대화마다 도구 목록 전체를 싣는다. 실측(2026-10-03): 96개의 목록이
+        104,331자 — 설명 49,552 · 인자 스키마 36,794 · 반환 스키마 8,498
+        (`mcp_server/tool_budget.py` 가 잰다). 설명은 사람이 쓰는 부분이라 여기서 건다.
+
+        넘으면 설명을 줄이거나(예시 · 배경은 `get_guide` 로 — 안내는 부를 때만 실린다),
+        안 쓰는 도구를 뺀다(`usage_report.py` 가 부른 횟수를 센다).
+        """
+        sizes = {tool.name: len(ast.get_docstring(tool) or "") for tool in _tools()}
+        assert len(sizes) >= 50, f"도구를 {len(sizes)}개만 찾았다 — 재는 방법이 틀렸다"
+        too_long = {name: size for name, size in sizes.items() if size > DESCRIPTION_MAX}
+        assert not too_long, (
+            f"설명이 {DESCRIPTION_MAX:,}자를 넘는 도구 — 예시 · 배경은 안내(get_guide)로 "
+            f"옮겨라: {too_long}"
+        )
+        total = sum(sizes.values())
+        biggest = sorted(sizes.items(), key=lambda one: -one[1])[:5]
+        assert total <= DESCRIPTIONS_BUDGET, (
+            f"도구 설명이 모두 {total:,}자로 예산 {DESCRIPTIONS_BUDGET:,}자를 넘었다 — "
+            f"줄이거나 안 쓰는 도구를 빼라(가장 긴 것: {biggest}). 올려야 하면 이유를 "
+            "DESCRIPTIONS_BUDGET 옆에 적는다."
+        )
+
     def test_덱_도구의_단위계_기본은_SI_가_아니다(self) -> None:
         """**안 고르면 SI 로 나가면 안 된다**(2026-09-12 결정).
 
@@ -264,3 +316,77 @@ class Test지도의_길잡이:
         called = set(re.findall(r"\b([a-z][a-z_]{3,})\(", source))
         unknown = sorted(called - known)
         assert not unknown, f"없는 도구를 길잡이가 가리킨다: {unknown}"
+
+
+def test_미리보기_안내는_사람의_확인을_말한다() -> None:
+    """2026-11-15 — AI 평가에서 「코멘트 남겨 줘」 에 미리보기 직후 확인 없이 실행했다. 쓰기
+    도구 스물여섯의 안내가 「이대로 …하려면 dry_run=False 로 다시 부르세요」 뿐이었다 — 그
+    문장은 「바로 다시 부르라」 로 읽힌다."""
+    source = SERVER.read_text(encoding="utf-8")
+    marker = "dry_run=False 로 다시"
+    bare = []
+    start = 0
+    while (at := source.find(marker, start)) != -1:
+        before = source[max(0, at - 160) : at]
+        if not any(word in before for word in ("확인", "「그대로」")):
+            bare.append(source.count("\n", 0, at) + 1)
+        start = at + len(marker)
+    assert not bare, f"확인을 말하지 않는 미리보기 안내: server.py {bare} 줄"
+
+
+def test_지우기_폐기_도구는_미리보기가_기본이다() -> None:
+    """2026-11-15 — 문헌 값 · 곡선 지우기와 키 폐기는 부르는 즉시 썼다(되돌릴 수 없다)."""
+    import ast
+
+    tree = ast.parse(SERVER.read_text(encoding="utf-8"))
+    wanted = {"delete_catalog_value", "delete_catalog_series", "deprecate_catalog_property"}
+    seen = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in wanted:
+            names = [one.arg for one in node.args.args]
+            defaults = dict(zip(reversed(names), reversed(node.args.defaults), strict=False))
+            default = defaults.get("dry_run")
+            seen[node.name] = isinstance(default, ast.Constant) and default.value is True
+    assert seen == dict.fromkeys(wanted, True), seen
+
+
+def test_dry_run_을_받는_도구는_전부_미리보기가_기본이다() -> None:
+    """2026-11-15 — 묶음을 만드는 `create_group` 을 더하며 넓혔다. 위 시험은 지우기 셋만
+    이름으로 보는데, 쓰기 도구가 늘 때마다 그 목록에 더하는 것을 잊으면 새 도구가 부르는 즉시
+    쓴다.
+    **`dry_run` 을 받는다는 것 자체가 쓰기 도구라는 선언**이라 이름 없이 전부 본다."""
+    bad = []
+    checked = set()
+    for tool in _tools():
+        names = [one.arg for one in tool.args.args]
+        if "dry_run" not in names:
+            continue
+        defaults = dict(zip(reversed(names), reversed(tool.args.defaults), strict=False))
+        default = defaults.get("dry_run")
+        checked.add(tool.name)
+        if not (isinstance(default, ast.Constant) and default.value is True):
+            bad.append(tool.name)
+    assert {"create_group", "create_card_from_group"} <= checked, sorted(checked)
+    assert not bad, f"dry_run 기본이 True 가 아닌 쓰기 도구: {bad}"
+
+
+def test_쓰기_도구는_이름을_쓰기로_해소한다() -> None:
+    """2026-11-15 전반 점검 — 이름 해소가 포함 검색에 하나만 걸리면 이름을 안 견주고 그
+    id 를 썼다. 「SUS304」 에 `SUS304L 0.5t` 하나만 걸리면 묻지 않고 그 재료에 적었다. 해소
+    함수는 `write` 를 받아 쓰기면 정확히 같지 않은 것을 후보로 되묻는다 — **쓰기 도구
+    (`dry_run` 을 받는 도구)가 그것을 안 넘기면** 다시 짐작한 재료에 쓴다."""
+    resolvers = {"_resolve_material", "_resolve_run", "_resolve_card"}
+    bare = []
+    for tool in _tools():
+        names = {one.arg for one in (*tool.args.args, *tool.args.kwonlyargs)}
+        if "dry_run" not in names:
+            continue
+        for inner in ast.walk(tool):
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Name)
+                and inner.func.id in resolvers
+                and not any(keyword.arg == "write" for keyword in inner.keywords)
+            ):
+                bare.append(f"{tool.name}:{inner.lineno}")
+    assert not bare, f"쓰기 도구가 이름을 읽기로 해소한다(write= 없음): {bare}"

@@ -109,8 +109,12 @@ test('로그인부터 곡선까지', async ({ page }) => {
     // **채우기만 해서는 검색되지 않는다.** 예전에 채우고 끝냈는데, 그때는 새
     // 재료가 우연히 첫 쪽 50건 안에 있어서 통과했다. 재료가 52건이 되자
     // 깨졌다 — 위 주석이 예고한 바로 그 실패다. 눌러야 좁혀진다.
-    await page.getByPlaceholder('이름 · 별칭 · Grade 로 찾기').fill(RUN_ID)
-    await page.getByRole('button', { name: '찾기' }).click()
+    //
+    // **자리표시 글자가 아니라 칸 이름으로 찾는다.** 찾는 칸이 늘어 자리표시를 바꾸자
+    // (「이름 · 별칭 · Grade」 → 용도·제조사·로트까지, 2026-09-29) 이 줄이 90초를
+    // 기다리다 죽었다 — vitest 는 칸 이름으로 찾아서 못 봤다.
+    await page.getByLabel('재료 찾기', { exact: true }).fill(RUN_ID)
+    await page.getByRole('button', { name: '찾기', exact: true }).click()
     await expect(page.getByRole('link', { name: new RegExp(RUN_ID) })).toBeVisible()
   })
 
@@ -124,7 +128,7 @@ test('로그인부터 곡선까지', async ({ page }) => {
   })
 
   await test.step('파일 올리기', async () => {
-    await page.goto('/w/default/tests/upload')
+    await page.goto('/tests/upload')
     await page.locator('input[type="file"]').setInputFiles(TRA)
 
     // 종류는 서버가 추정한다(확장자 또는 프로파일 지문). 사람이 안 골라도 채워진다.
@@ -247,7 +251,7 @@ test('읽지 못한 파일은 이유를 보여 준다', async ({ page }) => {
   await page.getByRole('button', { name: '로그인' }).click()
   await expect(page.getByRole('banner')).toBeVisible()
 
-  await page.goto('/w/default/tests')
+  await page.goto('/tests')
   // 목록 화면이 뜨는 것까지만 본다 — 실패한 시험이 있으면 상태로 보인다.
   await expect(page.getByRole('heading', { name: /시험/ })).toBeVisible()
 })
@@ -291,19 +295,22 @@ test('덱을 뽑는 길이 열려 있다', async ({ page }) => {
   await expect(page.getByText('kg, m, s, Pa')).toBeVisible()
 
   await page.getByRole('button', { name: /mm · N · tonne/ }).click()
-  // **고르고 나서도 메뉴가 열려 있어야 한다** — 여기가 jsdom 이 못 보던 자리다.
+  // **고르고 나서도 창이 열려 있어야 한다** — 여기가 jsdom 이 못 보던 자리다.
   await expect(page.getByText('덱의 단위계')).toBeVisible()
   await expect(page.getByText('tonne, mm, s, MPa')).toBeVisible()
 
   // 고른 계로 실제로 받아진다. 파일 이름에 계가 들어간다.
   //
   // **형식을 못 박지 않는다.** 목록 첫 카드가 무엇을 낼 수 있는지는 데이터가
-  // 정한다 — Abaqus 로 못 내는 카드가 첫 자리에 오자 disabled 항목을 눌러
+  // 정한다 — Abaqus 로 못 내는 카드가 첫 자리에 오자 막힌 항목을 눌러
   // 다운로드가 영영 안 왔다(실측 2026-09-06, 형식이 늘며 드러남). 여기서 보는
-  // 것은 단위계이므로 **낼 수 있는 형식 아무거나**면 된다.
+  // 것은 단위계이므로 **낼 수 있는 형식 아무거나**면 된다. 형식을 고르면 칸 배치가
+  // 서고(2026-10-04 — 고르고, 보고, 받는다), 그 뒤에 「내려받기」 가 열린다.
+  await page.locator('[data-format-available="true"]').first().click()
+  await expect(page.getByRole('table', { name: '칸 배치' })).toBeVisible()
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    page.getByRole('menuitem', { disabled: false }).first().click(),
+    page.getByRole('button', { name: /내려받기/ }).click(),
   ])
   expect(download.suggestedFilename()).toContain('mm_n_tonne')
 })

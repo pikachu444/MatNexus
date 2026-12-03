@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -233,3 +234,239 @@ class Test마스터커브:
     def test_모르는_방법은_거절한다(self) -> None:
         with pytest.raises(ViscoelasticError, match="모르는 방법"):
             master_curve(SWEEPS, reference_temperature_k=REFERENCE_K, method="magic")
+
+
+class Test온도별_탄성률_표:
+    """주파수 하나에서 본 온도별 E′ · E″ · tan δ(2026-10-22, v1.285.0 보고).
+
+    다온도 파일은 온도마다 곡선(등온 주파수 스윕)이고, 1 Hz 온도 스윕은 한 곡선에 온도축이다.
+    """
+
+    @staticmethod
+    def _sweep(temperature: float, scale: float, low: float = 0.1, high: float = 10.0) -> Any:
+        from matcore.viscoelastic import Segment
+
+        frequency = np.geomspace(low, high, 8)
+        # E′ = scale · f^0.2 — log-log 직선이라 보간이 정확해야 한다.
+        storage = scale * frequency**0.2
+        return Segment(
+            label=f"{temperature} K",
+            temperature_k=np.full(8, temperature) + np.linspace(0, 0.2, 8),
+            frequency_hz=frequency,
+            storage_pa=storage,
+            loss_pa=storage * 0.1,
+        )
+
+    def test_등온_스윕은_그_주파수로_보간한다(self) -> None:
+        from matcore.viscoelastic import modulus_table
+
+        rows, notes = modulus_table(
+            [self._sweep(253.15, 2e9), self._sweep(293.15, 1e9)], frequency_hz=2.0
+        )
+        assert [round(one.temperature_k, 1) for one in rows] == [253.2, 293.2]
+        assert rows[0].storage_pa == pytest.approx(2e9 * 2.0**0.2, rel=1e-9)
+        assert rows[1].loss_pa == pytest.approx(1e8 * 2.0**0.2, rel=1e-9)
+        assert rows[1].tan_delta == pytest.approx(0.1, rel=1e-9)
+        assert notes == []
+
+    def test_스윕_범위_밖_주파수는_그_온도를_뺀다(self) -> None:
+        """외삽하지 않는다 — 범위 밖 값은 그럴듯하지만 잰 것이 아니다."""
+        from matcore.viscoelastic import modulus_table
+
+        rows, notes = modulus_table(
+            [self._sweep(253.15, 2e9), self._sweep(293.15, 1e9, low=5.0, high=50.0)],
+            frequency_hz=2.0,
+        )
+        assert len(rows) == 1
+        assert any("범위 밖" in note for note in notes)
+
+    def test_램프는_그_주파수의_점을_고르고_다른_주파수와_섞지_않는다(self) -> None:
+        from matcore.viscoelastic import Segment, modulus_table
+
+        temperature = np.repeat(np.linspace(230.0, 330.0, 6), 2)
+        frequency = np.tile([1.0, 10.0], 6)
+        storage = np.where(frequency == 1.0, 1e9, 5e9) * np.exp(-(temperature - 230) / 100)
+        rows, _ = modulus_table(
+            [Segment("램프", temperature, frequency * 0.9999, storage, storage * 0.05)],
+            frequency_hz=1.0,
+        )
+        assert len(rows) == 6
+        assert rows[0].storage_pa == pytest.approx(1e9, rel=1e-9)
+        assert all(one.storage_pa < 1.01e9 for one in rows), "10 Hz 점이 섞였다"
+
+    def test_램프에_그_주파수가_없으면_있는_주파수를_댄다(self) -> None:
+        from matcore.viscoelastic import Segment, modulus_table
+
+        temperature = np.linspace(230.0, 330.0, 6)
+        rows, notes = modulus_table(
+            [Segment("램프", temperature, np.full(6, 10.0), np.full(6, 1e9))], frequency_hz=1.0
+        )
+        assert rows == []
+        assert "10 Hz" in notes[0]
+
+    def test_가까운_온도는_한_줄로_합친다(self) -> None:
+        from matcore.viscoelastic import modulus_table
+
+        rows, notes = modulus_table(
+            [self._sweep(293.15, 1e9), self._sweep(293.18, 1.2e9)], frequency_hz=1.0
+        )
+        assert len(rows) == 1
+        assert rows[0].storage_pa == pytest.approx(1.1e9, rel=1e-9)
+        assert any("합쳤습니다" in note for note in notes)
+
+
+class Test시편_평균:
+    """여러 시편의 온도별 표를 **온도마다** 평균한다(2026-10-22). 조용히 틀리면 카드에
+    남는다."""
+
+    @staticmethod
+    def _table(*pairs: tuple[float, float], loss: bool = True) -> list[Any]:
+        from matcore.viscoelastic import TableRow
+
+        return [
+            TableRow(t, e, e * 0.1 if loss else None, 0.1 if loss else None) for t, e in pairs
+        ]
+
+    def test_모든_표에_있는_온도만_평균한다(self) -> None:
+        from matcore.viscoelastic import average_tables
+
+        rows, notes = average_tables(
+            [
+                self._table((293.15, 1.0e9), (313.15, 5.0e8), (333.15, 1.0e8)),
+                self._table((293.40, 1.2e9), (313.00, 7.0e8)),
+            ]
+        )
+        assert [round(one.temperature_k, 3) for one in rows] == [293.275, 313.075]
+        assert rows[0].storage_pa == pytest.approx(1.1e9)
+        assert rows[1].storage_pa == pytest.approx(6.0e8)
+        assert rows[0].storage_cv == pytest.approx(np.std([1.0e9, 1.2e9], ddof=1) / 1.1e9)
+        assert rows[0].count == 2
+        # 333.15 K 는 한 시편에만 있다 — 빼고, 뺐다고 말한다.
+        assert any("60.0 °C" in note for note in notes)
+
+    def test_짝은_가장_가까운_줄_하나이고_두_번_쓰지_않는다(self) -> None:
+        from matcore.viscoelastic import average_tables
+
+        rows, notes = average_tables(
+            [
+                self._table((300.0, 1.0e9), (300.3, 2.0e9)),
+                self._table((300.25, 3.0e9)),
+            ]
+        )
+        # 300.25 의 짝은 더 가까운 300.3 이다 — 첫 표의 차례대로 정하면 300.0 이 가로챈다.
+        # 짝을 잃은 300.0 은 빠지고, 뺐다고 말한다.
+        assert len(rows) == 1
+        assert rows[0].temperature_k == pytest.approx(300.275)
+        assert rows[0].storage_pa == pytest.approx(2.5e9)
+        assert any("26.9 °C" in note for note in notes)
+
+    def test_어긋남이_문턱을_넘으면_짝이_아니다(self) -> None:
+        from matcore.viscoelastic import average_tables
+
+        rows, _ = average_tables(
+            [self._table((300.0, 1.0e9)), self._table((300.6, 1.0e9))], match_k=0.5
+        )
+        assert rows == []
+
+    def test_손실이_한_표라도_없으면_비운다(self) -> None:
+        from matcore.viscoelastic import average_tables
+
+        rows, _ = average_tables(
+            [self._table((300.0, 1.0e9)), self._table((300.0, 1.0e9), loss=False)]
+        )
+        assert rows[0].loss_pa is None and rows[0].tan_delta is None
+
+    def test_표가_하나면_그대로이고_변동계수가_없다(self) -> None:
+        from matcore.viscoelastic import average_tables
+
+        table = self._table((300.0, 1.0e9), (320.0, 5.0e8))
+        rows, notes = average_tables([table])
+        assert [one.storage_pa for one in rows] == [1.0e9, 5.0e8]
+        assert all(one.storage_cv is None and one.count == 1 for one in rows)
+        assert notes == []
+
+
+class Test격자_합집합_평균:
+    """VOC 48(2026-11-14) — 짝짓기(±0.5 K · 모든 시편에 짝)는 온도를 올리며 잰 시험이 거의 다
+    빠지고(간격 1.5 K 이상이면 0줄), 한 온도씩 잰 시험은 한 표로 못 합쳤다."""
+
+    @staticmethod
+    def _ramp(start: float, step: float, count: int) -> list[Any]:
+        from matcore.viscoelastic import TableRow
+
+        # log E′ 가 온도에 선형인 곡선 — 보간이 정확해야 하는 모양이다.
+        return [
+            TableRow(
+                start + i * step, 1e9 * 10 ** (-(start + i * step - 300.0) / 50.0), None, None
+            )
+            for i in range(count)
+        ]
+
+    def test_짝짓기로는_0줄인_램프도_격자로는_평균된다(self) -> None:
+        from matcore.viscoelastic import average_grid, average_tables
+
+        tables = [self._ramp(300.0, 1.5, 40), self._ramp(300.7, 1.5, 40)]
+        matched, _ = average_tables(tables)
+        assert matched == []
+        rows, notes = average_grid(tables, step_k=1.0)
+        assert rows
+        at = next(one for one in rows if abs(one.temperature_k - 320.0) < 1e-9)
+        # 두 시편 모두 같은 곡선 — 로그 보간 평균이 그 곡선 값이다.
+        assert at.storage_pa == pytest.approx(1e9 * 10 ** (-20.0 / 50.0), rel=1e-9)
+        assert at.count == 2
+        assert any("늘이지 않음" in one for one in notes)
+        # 「외삽」 이라 쓰면 카드 각주 판정이 경고로 센다(2026-11-14 검토).
+        assert not any("외삽" in one for one in notes)
+
+    def test_잰_범위_밖으로_늘이지_않고_한_시편_줄은_말한다(self) -> None:
+        from matcore.viscoelastic import average_grid
+
+        rows, notes = average_grid([self._ramp(300.0, 1.0, 11), self._ramp(305.0, 1.0, 11)])
+        first = rows[0]
+        assert first.temperature_k == pytest.approx(300.0) and first.count == 1
+        assert max(one.count for one in rows) == 2
+        assert any("2개 미만" in one for one in notes)
+
+    def test_한_온도씩_잰_시험에_격자를_쓰면_보간한_줄이라고_말한다(self) -> None:
+        """2026-11-14 검토 — 20 K 간격으로 잰 표 셋을 1 K 격자로 평균하면 사이 줄이 보간으로
+        생기고 「시편 3」 이 찍힌다(전이 구간에서 참값의 0.70배). 촘촘한 램프에는 말하지
+        않는다."""
+        from matcore.viscoelastic import average_grid
+
+        _, sparse = average_grid([self._ramp(300.0, 20.0, 5), self._ramp(300.3, 20.0, 5)])
+        assert any("보간한 값" in one and "온도 모으기" in one for one in sparse)
+        _, dense = average_grid([self._ramp(300.0, 1.5, 40), self._ramp(300.7, 1.5, 40)])
+        assert not any("보간한 값" in one for one in dense)
+
+    def test_한_온도씩_잰_시험을_합집합으로_모은다(self) -> None:
+        from matcore.viscoelastic import TableRow, average_union
+
+        rows, _ = average_union(
+            [
+                [TableRow(298.15, 2.0e9, None, None), TableRow(323.15, 1.0e9, None, None)],
+                [TableRow(298.40, 8.0e9, None, None), TableRow(348.15, 5.0e8, None, None)],
+            ]
+        )
+        assert [one.count for one in rows] == [2, 1, 1]
+        # 로그 평균(기하 평균) — 2 GPa 와 8 GPa 의 평균은 4 GPa.
+        assert rows[0].storage_pa == pytest.approx(4.0e9)
+
+    def test_합집합은_시편마다_먼저_평균해_촘촘한_시편이_끌지_않는다(self) -> None:
+        """2026-11-14 검토 — 묶인 점을 한데 로그 평균해, E′ 가 20 % 낮은 시편이 점 셋을
+        넣자 평균이 0.928 이 아니라 0.875 로 끌렸다. 변동계수도 점으로 셌다."""
+        from matcore.viscoelastic import TableRow, average_union
+
+        dense = [TableRow(298.0 + 0.2 * i, 0.8e9, None, None) for i in range(3)]
+        rows, _ = average_union(
+            [
+                dense,
+                [TableRow(298.1, 1.0e9, None, None)],
+                [TableRow(298.3, 1.0e9, None, None)],
+            ]
+        )
+        assert len(rows) == 1 and rows[0].count == 3
+        assert rows[0].storage_pa == pytest.approx(1e9 * 0.8 ** (1 / 3))
+        per_specimen = np.array([0.8e9, 1.0e9, 1.0e9])
+        assert rows[0].storage_cv == pytest.approx(
+            np.std(per_specimen, ddof=1) / np.mean(per_specimen)
+        )

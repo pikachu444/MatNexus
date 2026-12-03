@@ -76,6 +76,21 @@ class TestDerived:
         with pytest.raises(ProcessingError):
             run("dma.derived", frame(storage_modulus=[0.0, 500.0], loss_modulus=[1.0, 2.0]))
 
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"storage": "storage_modulus", "loss": "loss_modulus"}],
+        ids=["열을_비움(API)", "기본값을_채움(화면)"],
+    )
+    def test_전단_채널이면_G_열을_쓴다(self, options: dict[str, str]) -> None:
+        """레오미터 진동(2026-10-20) — 화면은 열 칸의 기본값을 채워 보낸다. 빈 값만 대체하면
+        화면에서는 「저장 탄성률 열이 없습니다」 로 막혔다(검토에서 드러남)."""
+        result = run(
+            "dma.derived",
+            frame(shear_storage_modulus=[1000.0, 500.0], shear_loss_modulus=[100.0, 250.0]),
+            **options,
+        )
+        assert result.frame.columns["tan_delta"] == pytest.approx([0.1, 0.5])
+
 
 class TestFrequency:
     def test_주파수에서_각주파수를_만든다(self) -> None:
@@ -160,6 +175,86 @@ class TestGlassTransition:
             )
         assert "떨어지는 지점이 없습니다" in str(caught.value)
 
+    @pytest.mark.parametrize("method", ["loss_peak", "tan_delta_peak"])
+    def test_빈_칸_하나가_피크가_되지_않는다(self, method: str) -> None:
+        """2026-11-28 전반 점검: `np.argmax` 는 NaN 자리를 돌려줘, 손실 탄성률 칸 하나가 빈
+        행이 Tg 가 됐다. 빈 행은 빼고 찾고, 뺐다고 말한다."""
+        sweep = {key: list(values) for key, values in self.SWEEP.items()}
+        sweep["loss_modulus"][1] = math.nan
+        sweep["tan_delta"][1] = math.nan
+        result = run("dma.glass_transition", frame(**sweep), method=method)
+        value = next(s.value for s in result.scalars if s.key == "glass_transition")
+        assert value == pytest.approx(320.0 if method == "loss_peak" else 330.0)
+        assert any("값이 빈 행 1개" in note for note in result.notes)
+
+
+def _log_sweep(corner: float = 300.0) -> Frame:
+    """log E′ 가 꺾인 직선 셋 — **답을 안다.** 유리 영역 기울기 -0.002/K, `corner` 부터
+    -0.05/K 로 40 K, 그 뒤 고무 영역. 두 접선(유리 기준선과 가장 가파른 직선)은 정확히
+    `corner` 에서 만난다."""
+    t = np.arange(200.0, 401.0, 5.0)
+    glassy = 9.5 - 0.002 * (t - 200.0)
+    at_corner = 9.5 - 0.002 * (corner - 200.0)
+    steep = at_corner - 0.05 * (t - corner)
+    rubbery = at_corner - 0.05 * 40.0 - 0.001 * (t - corner - 40.0)
+    y = np.where(t <= corner, glassy, np.where(t <= corner + 40.0, steep, rubbery))
+    storage = 10.0**y
+    return Frame(
+        {
+            "temperature": t,
+            "storage_modulus": storage,
+            "loss_modulus": storage * 0.1,
+            "tan_delta": np.full_like(t, 0.1),
+        },
+        {"temperature": "K", "storage_modulus": "Pa", "loss_modulus": "Pa", "tan_delta": "1"},
+    )
+
+
+class Test접선_교점_온셋:
+    """ASTM E1640 — log E′ 의 유리 기준선과 변곡점 접선이 만나는 온도.
+
+    전에는 「온셋」 이라는 라벨 아래 낙폭 절반 지점(전이의 한가운데)을 냈다(2026-09-30
+    바로잡음). 온셋으로 보고된 Tg 와 견주려면 이 정의가 따로 있어야 한다.
+    """
+
+    def test_두_접선이_만나는_온도를_낸다(self) -> None:
+        result = run("dma.glass_transition", _log_sweep(), method="storage_tangent_onset")
+        values = {s.key: s.value for s in result.scalars}
+        assert values["glass_transition"] == pytest.approx(300.0, abs=1e-6)
+        # 그 온도의 기준선 위 E′ — 10^(9.5 - 0.2)
+        assert values["glass_transition_peak"] == pytest.approx(10**9.3, rel=1e-9)
+        assert any("기준선(자동)" in note for note in result.notes)
+
+    def test_낙폭_절반_지점보다_낮다(self) -> None:
+        """온셋은 전이의 시작이다 — 낙폭 절반(한가운데)보다 늘 낮게 나와야 한다."""
+        sweep = _log_sweep()
+        onset = run("dma.glass_transition", sweep, method="storage_tangent_onset")
+        middle = run("dma.glass_transition", sweep, method="storage_onset", drop=0.5)
+
+        def tg(result: processing.PipelineResult) -> float:
+            return next(s.value for s in result.scalars if s.key == "glass_transition")
+
+        assert tg(onset) < tg(middle)
+
+    def test_기준선_구간을_직접_줄_수_있다(self) -> None:
+        result = run(
+            "dma.glass_transition",
+            _log_sweep(),
+            method="storage_tangent_onset",
+            baseline_start=220.0,
+            baseline_end=280.0,
+        )
+        assert next(s.value for s in result.scalars if s.key == "glass_transition") == (
+            pytest.approx(300.0, abs=1e-6)
+        )
+        assert any("기준선(지정): 220~280 K" in note for note in result.notes)
+
+    def test_전이_한가운데서_시작한_스윕은_짐작하지_않는다(self) -> None:
+        """평탄부가 없으면 첫 두 점에 그은 「기준선」 이 그럴듯한 온도를 낸다."""
+        sweep = _log_sweep(corner=205.0)
+        with pytest.raises(ProcessingError, match="유리 영역"):
+            run("dma.glass_transition", sweep, method="storage_tangent_onset")
+
 
 class TestToShear:
     def test_등방_변환으로_전단을_낸다(self) -> None:
@@ -229,6 +324,19 @@ class Test선형점탄성_탄성률:
         assert values["youngs_modulus"] == pytest.approx(1.1968e9, rel=1e-3)
         assert values["lve_point_count"] == 4
 
+    def test_빈_칸이_있어도_평균이_NaN_이_되지_않는다(self) -> None:
+        """2026-11-28: 빈 칸 하나에 평탄 높이가 NaN 이 되어 모든 점이 선형으로 세어졌다."""
+        storage = list(self.STORAGE)
+        storage[5] = math.nan
+        result = run(
+            "dma.lve_modulus",
+            frame(oscillation_strain=self.STRAIN, storage_modulus=storage),
+        )
+        values = {one.key: one.value for one in result.scalars}
+        assert values["youngs_modulus"] == pytest.approx(1.1968e9, rel=1e-3)
+        assert values["lve_point_count"] == 4
+        assert any("값이 빈 행 1개" in note for note in result.notes)
+
     def test_선형_한계를_함께_낸다(self) -> None:
         """**이보다 크게 흔들면 그 값은 선형이 아니다.** 값만 주고 한계를 안
         주면 다음 사람이 어디까지 믿을 수 있는지 모른다."""
@@ -280,3 +388,25 @@ class Test선형점탄성_탄성률:
         narrow = {one.key: one.value for one in self._run(tolerance=0.05).scalars}
         wide = {one.key: one.value for one in self._run(tolerance=0.30).scalars}
         assert wide["lve_point_count"] > narrow["lve_point_count"]
+
+
+class Test낙폭_Tg_는_점_순서를_타지_않는다:
+    """2026-11-15 전반 점검 — 「떨어진 첫 온도」 를 배열의 첫 점으로 잡아, 높은 온도부터 적힌
+    파일(냉각 스캔)에서는 스윕의 최고 온도가 Tg 가 됐다."""
+
+    HEATING: ClassVar[dict[str, list[float]]] = dict(
+        temperature=[300.0, 320.0, 340.0, 360.0, 380.0, 400.0],
+        storage_modulus=[1000.0, 950.0, 800.0, 400.0, 60.0, 50.0],
+        loss_modulus=[10.0, 30.0, 90.0, 150.0, 55.0, 8.0],
+        tan_delta=[0.01, 0.03, 0.11, 0.38, 0.92, 0.16],
+    )
+
+    @staticmethod
+    def _onset(columns: dict[str, list[float]]) -> float:
+        result = run("dma.glass_transition", frame(**columns), method="storage_onset")
+        return next(s.value for s in result.scalars if s.key == "glass_transition")
+
+    def test_가열_순서와_냉각_순서가_같은_값을_낸다(self) -> None:
+        cooling = {key: values[::-1] for key, values in self.HEATING.items()}
+        assert self._onset(self.HEATING) == 360.0
+        assert self._onset(cooling) == 360.0

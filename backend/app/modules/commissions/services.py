@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import uuid
-from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import Select, and_, func, select
+from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
 from app.jobs import kinds, queue
@@ -30,10 +30,12 @@ from app.modules.commissions.models import (
     CommissionItem,
 )
 from app.modules.commissions.schemas import CommissionItemIn
+from app.modules.fitting.models import PropertyCard
 from app.modules.materials.models import Material, Sample, Specimen
 from app.modules.tests.models import TestRun, TestType
 from app.modules.workspaces.models import Workspace, WorkspaceMember
-from app.shared import conditions, permissions
+from app.shared import commission_due, conditions, permissions
+from app.shared.commission_due import due_soon
 from app.shared.errors import AppError, Forbidden, NotFound
 from matcore import cards
 
@@ -58,10 +60,12 @@ def _now() -> datetime:
 
 
 def visible(db: Session, user: User) -> Select[tuple[Commission]]:
-    """낸 부서 멤버 + 받는 부서 멤버 + 시스템 관리자. 작성 중은 낸 사람만.
+    """**낸 것은 전원이 본다.** 작성 중은 낸 사람만(ADR 0035 3단계).
 
-    시료의 가시 범위를 따르지 않는 이유: 의뢰는 두 부서 사이의 약속이라 제3부서가
-    볼 것이 아니다 — 시료가 열린 부서 것이어도 그렇다.
+    전에는 낸 부서·받는 부서 멤버만 봤다 — 두 부서 사이의 약속이라 제3부서가 볼
+    것이 아니라는 판단이었다. 그런데 그 판정이 움직이는 권한과 한 자리여서, 「이
+    시료를 누가 재 달라고 했나」 를 옆 부서가 물을 길이 없었다. **움직이고 말을
+    보태는 것은 여전히 두 쪽이다**(`side_of`·`can_comment`).
     """
     # 규칙은 `shared/permissions.visible_commissions` 한 곳 — 그래프·홈 요약이 같은 것을 쓴다.
     return permissions.visible_commissions(db, user)
@@ -86,6 +90,15 @@ def side_of(db: Session, item: Commission, user: User) -> str:
     if lab:
         return "lab"
     return "viewer"
+
+
+def can_comment(side: str, user: User) -> bool:
+    """말을 보탤 수 있는가 — **낸 쪽과 받는 쪽**(시스템 관리자는 막힌 건을 푸는 사람).
+
+    보기를 전원에게 열면서 떼었다. 전에는 보는 사람이 곧 두 쪽이라 「보면 말한다」
+    였다 — 그대로 두면 제3부서의 말이 두 부서의 약속 한가운데 끼어든다.
+    """
+    return user.is_system_admin or side != "viewer"
 
 
 def is_lab_side(side: str, user: User) -> bool:
@@ -158,6 +171,38 @@ def linked_runs(db: Session, item_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[
         assert run.commission_item_id is not None
         out[run.commission_item_id].append(run)
     return out
+
+
+def item_cards(
+    db: Session, linked: dict[uuid.UUID, list[TestRun]]
+) -> dict[uuid.UUID, list[PropertyCard]]:
+    """항목 → **그 항목에 붙은 시험으로 만든 카드**(최근 것부터).
+
+    카드는 쓴 시험을 근거로 든다(`source.test_run_ids`). 같은 재료의 카드라도 이 항목의 시험을
+    안 쓴 것은 이 의뢰의 결과가 아니다 — 재료로만 고르면 의뢰 전에 있던 카드가 「받았다」 로
+    읽힌다.
+    """
+    wanted = sorted({str(run.id) for runs in linked.values() for run in runs})
+    if not wanted:
+        return {}
+    cards = list(
+        db.scalars(
+            select(PropertyCard)
+            .where(PropertyCard.source["test_run_ids"].has_any(postgresql.array(wanted)))
+            .order_by(PropertyCard.created_at.desc())
+        )
+    )
+    made: dict[uuid.UUID, list[PropertyCard]] = {}
+    for item_id, runs in linked.items():
+        mine = {str(run.id) for run in runs}
+        hits = [
+            card
+            for card in cards
+            if mine & {str(one) for one in (card.source or {}).get("test_run_ids") or []}
+        ]
+        if hits:
+            made[item_id] = hits
+    return made
 
 
 def candidate_runs(
@@ -242,13 +287,14 @@ def _deliverable_keys() -> set[str]:
     return {spec.key for spec in cards.list_blocks()} | {DELIVERABLE_CURVES}
 
 
-def visible_test_type(db: Session, user: User, key: str) -> TestType:
+def visible_test_type(db: Session, key: str) -> TestType:
+    """의뢰에 적을 수 있는 시험 종류 — 살아 있고 쓰는 것. **부서를 안 가린다**(ADR 0035):
+    받는 부서의 종류로 재 달라고 하는 것이 의뢰의 흔한 모양이다."""
     test_type = db.scalar(
         select(TestType).where(
             TestType.key == key,
             TestType.deleted_at.is_(None),
             TestType.is_active.is_(True),
-            permissions.visible_owner_clause(db, user, TestType.owner_workspace_id),
         )
     )
     if test_type is None:
@@ -274,7 +320,7 @@ def build_items(
         values: dict[str, Any] = {}
         input_units: dict[str, str] = {}
         if key:
-            test_type = visible_test_type(db, user, key)
+            test_type = visible_test_type(db, key)
             values, input_units = conditions.normalize_conditions(
                 db, test_type, dict(one.conditions), dict(one.condition_units)
             )
@@ -486,66 +532,8 @@ def notify_changed(
     )
 
 
-#: 기한을 며칠 앞두고 말하는가. 하루면 이미 늦고(시료를 받아 시험을 거는 데 하루로는
-#: 모자란다), 일주일이면 매일 오는 잔소리가 되어 사람이 알림 자체를 끈다.
-DUE_SOON_DAYS = 3
-
-#: 기한이 뜻을 잃은 상태. 아직 안 낸 것(`draft`)·끝난 것·반려된 것에 기한을 말하면
-#: **알림이 틀린 말을 하는 것**이고, 한 번 그러면 다음 알림도 안 읽힌다.
-DUE_QUIET_STATUSES = frozenset({"draft", "delivered", "closed", "rejected"})
-
-
-def due_soon(db: Session, *, today: date) -> dict[uuid.UUID, list[Commission]]:
-    """기한이 다가왔거나 지난 의뢰 → **말할 사람별로.**
-
-    받을 사람은 **받는 쪽**이다. 담당자가 정해졌으면 그 사람, 아직이면 받는 부서
-    관리자 전원 — 담당자가 없다는 것은 아무도 안 맡았다는 뜻이고, 그때야말로 기한이
-    조용히 지나간다.
-
-    낸 사람에게는 안 보낸다. 낸 사람이 할 수 있는 일이 없기 때문이다 — 재촉은
-    알림이 아니라 말로 하는 것이고, 그 화면에는 이미 기한이 보인다.
-    """
-    rows = list(
-        db.scalars(
-            select(Commission).where(
-                Commission.due_on.is_not(None),
-                Commission.due_on <= today + timedelta(days=DUE_SOON_DAYS),
-                Commission.status.not_in(tuple(DUE_QUIET_STATUSES)),
-            )
-        )
-    )
-    if not rows:
-        return {}
-
-    # 담당자 없는 건의 받는 부서 관리자 — **한 번에 읽는다**(건마다 물으면 N+1).
-    unassigned = {one.lab_workspace_id for one in rows if one.assignee_id is None}
-    managers: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
-    if unassigned:
-        found = db.execute(
-            select(WorkspaceMember.workspace_id, WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id.in_(unassigned),
-                WorkspaceMember.role == "manager",
-            )
-        ).all()
-        for workspace_id, user_id in found:
-            managers[workspace_id].append(user_id)
-
-    made: dict[uuid.UUID, list[Commission]] = defaultdict(list)
-    for one in rows:
-        targets = (
-            [one.assignee_id]
-            if one.assignee_id is not None
-            else managers.get(one.lab_workspace_id, [])
-        )
-        for user_id in targets:
-            made[user_id].append(one)
-    return {user_id: sorted(items, key=_due_key) for user_id, items in made.items()}
-
-
-def _due_key(item: Commission) -> tuple[date, int]:
-    """급한 것부터 — 같은 날이면 번호 순."""
-    assert item.due_on is not None
-    return (item.due_on, item.seq)
+# 「기한이 다가온 의뢰를 누가 봐야 하나」 는 공용 규칙이다(`shared/commission_due`) — 알림
+# (`notify_due_soon`)과 홈의 「기한 임박」 이 같은 줄을 센다(2026-10-03).
 
 
 def due_phrase(item: Commission, *, today: date) -> str:
@@ -568,7 +556,7 @@ def notify_due_soon(db: Session, *, today: date | None = None) -> int:
 
     **커밋은 부르는 쪽이 한다** — 다른 알림과 같은 규칙이다.
     """
-    day = today or datetime.now(UTC).date()
+    day = today or commission_due.today()
     found = due_soon(db, today=day)
     for user_id, items in found.items():
         first = items[0]
@@ -692,11 +680,23 @@ def specimen_names(db: Session, runs: list[TestRun]) -> dict[uuid.UUID, str]:
 
 
 def scope_clause(db: Session, user: User, scope: str) -> Any:
-    """목록 탭 — `mine`(내가 낸 것) · `received`(우리 부서가 받은 것) · `all`."""
+    """목록 탭 — `ours`(우리 부서가 낸 것·받은 것) · `mine`(내가 낸 것) ·
+    `received`(우리 부서가 받은 것) · `all`(전사).
+
+    **`ours` 가 전에는 「전체」 였다.** 보는 범위가 곧 두 쪽이었으므로 「전체」 가 곧 우리
+    부서 것이었다. 보기를 전원에게 연 뒤(ADR 0035 3단계) 「전체」 는 정말 전사가 됐고,
+    게시판이 매일 보던 모양을 지키려고 그 자리를 이름을 붙여 남겼다.
+    """
+    mine = select(WorkspaceMember.workspace_id).where(WorkspaceMember.user_id == user.id)
+    if scope == "ours":
+        return or_(
+            Commission.requester_workspace_id.in_(mine),
+            Commission.lab_workspace_id.in_(mine),
+            Commission.created_by_id == user.id,
+        )
     if scope == "mine":
         return Commission.created_by_id == user.id
     if scope == "received":
-        mine = select(WorkspaceMember.workspace_id).where(WorkspaceMember.user_id == user.id)
         return and_(Commission.lab_workspace_id.in_(mine), Commission.status != "draft")
     if scope == "all":
         return None

@@ -16,7 +16,7 @@
  * 모양으로 보인다.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Blend,
@@ -27,6 +27,7 @@ import {
   FileDown,
   Info,
   Layers,
+  MessageSquarePlus,
   Pencil,
   Plus,
   Trash2,
@@ -37,11 +38,14 @@ import { DeclaredCardDialog } from '@/modules/fitting/DeclaredCardDialog'
 import { GroupsPanel } from '@/modules/materials/GroupsPanel'
 import { groupsApi } from '@/modules/materials/api.groups'
 import { InheritedFields, densityToSi } from '@/modules/fitting/InheritedFields'
-import { DeckReadinessTable } from '@/modules/fitting/DeckReadinessTable'
+import { DeckReadinessCheck } from '@/modules/fitting/DeckReadinessTable'
 import { ExportMenu } from '@/modules/fitting/ExportMenu'
 import { STATUS_LABELS, fittingApi } from '@/modules/fitting/api'
 import { RunPicker } from '@/modules/fitting/RunPicker'
 import type { RunChoice } from '@/modules/fitting/RunPicker'
+import { CurveBasisPicker } from '@/modules/fitting/CurveBasisPicker'
+import { basisReady, basisRequest, basisSuffix } from '@/modules/fitting/curveBasis'
+import type { CurveBasis } from '@/modules/fitting/curveBasis'
 import type {
   Fit,
   FitPreview,
@@ -50,11 +54,20 @@ import type {
 } from '@/modules/fitting/api'
 import { statisticsApi } from '@/modules/statistics/api'
 import type { StatisticsGroup } from '@/modules/statistics/api'
+import {
+  groupKey,
+  hasTemperatureSiblings,
+  sameGroup,
+  temperatureSuffix,
+  temperatureText,
+} from '@/modules/statistics/temperature'
 import { CurveChart } from '@/modules/tests/CurveChart'
 import { ApiError } from '@/shared/api/client'
 import { CreatedOn } from '@/shared/components/CreatedOn'
+import { WarningList } from '@/shared/components/WarningList'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Badge } from '@/shared/components/ui/badge'
+import { AskDialog, askedMessage } from '@/shared/components/AskDialog'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -68,10 +81,16 @@ import {
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { BlockChips, CardBlocks } from '@/modules/fitting/CardBlocks'
+import { AskedBadge, COMMENT, RemarkBadge } from '@/modules/fitting/CardRemarks'
+import { RemarkDialog } from '@/modules/fitting/RemarkDialog'
+import { CodeChip } from '@/shared/components/CodeChip'
 import { cardKind, kindLabel } from '@/modules/fitting/cardKind'
 import { LveCardDialog } from '@/modules/fitting/LveCardDialog'
 import { hasLve } from '@/modules/fitting/lve'
 import { useResource } from '@/shared/hooks/useResource'
+import { canEdit, lockedTitle } from '@/modules/ownership/access'
+import { useAuth } from '@/shared/auth/AuthContext'
+import { isDataSteward } from '@/shared/auth/roles'
 import { axisLabel, formatScalar, toDisplay } from '@/shared/units'
 
 /** 이 이상 어긋나면 눈에 띄게 한다. 커널이 같은 값에서 경고를 단다. */
@@ -79,6 +98,8 @@ const NOTABLE_RMSE = 0.05
 
 interface Props {
   materialId: string
+  /** 묶음 결과를 만들거나 지웠다 — 재료 화면의 물성 표가 다시 읽는다(2026-11-28). */
+  onGroupsChanged?: () => void
 }
 
 interface GroupKey {
@@ -89,6 +110,8 @@ interface GroupKey {
   /** 이 묶음의 곡선에 맞출 수 있는 식이 담기는 블록 — 단추 이름의 근거. */
   fit_blocks: string[]
   orientation: string
+  /** 묶음의 시험 온도(K, `null` 은 미기재) — 묶음은 종류 · 방향 · 온도다(2026-11-15). 요청에 싣는다. */
+  temperature_k: number | null
   sample_count: number
 }
 
@@ -124,7 +147,7 @@ const CARD_KINDS: { name: string; input: string; output: string; deck: string }[
   {
     name: '재료 기본 정보 카드',
     input: '재료에 적어 둔 값(문헌·규격·밀시트) + 밀도·푸아송비. 시험이 없어도 됩니다.',
-    output: '탄성 · 열물성 블록',
+    output: '탄성 · 열물성 블록 + 「함께 실을 항목란」 에서 고른 블록(전기 · 광학 · 흡습 등) · 참고 물성',
     deck: '*ELASTIC · *EXPANSION 등',
   },
   {
@@ -153,8 +176,9 @@ const CARD_KINDS: { name: string; input: string; output: string; deck: string }[
   },
   {
     name: '점탄성 카드',
-    input: '마스터커브의 Prony 적합 — 시편 하나 또는 글로벌 피팅 묶음',
-    output: 'Prony 계수 한 벌 + 순간 탄성률 (기준 온도 하나)',
+    input:
+      'DMA 마스터커브의 Prony 적합(시편 하나 또는 글로벌 피팅 묶음) · 응력완화의 시간 영역 Prony 묶음',
+    output: 'Prony 계수 한 벌 + 순간 탄성률 + 온도 이동(WLF · Arrhenius, 있으면)',
     deck: '*ELASTIC + *VISCOELASTIC',
   },
   {
@@ -173,9 +197,10 @@ const CARD_KINDS: { name: string; input: string; output: string; deck: string }[
 const GROUP_CARD_LABELS: Record<string, string> = {
   'viscoelastic.prony_group': '점탄성 카드',
   'tensile.rate_family': '속도 의존 카드',
+  'flexural.equivalent': '굽힘 등가 E 카드',
 }
 
-export function FittingPanel({ materialId }: Props) {
+export function FittingPanel({ materialId, onGroupsChanged }: Props) {
   const stats = useResource(() => statisticsApi.forMaterial(materialId), [materialId])
   // **재료 상세는 그 재료의 카드만 본다.** 쪽으로 오지만 한 재료의 카드가
   // 상한을 넘는 일은 없다 — 넘으면 그것 자체가 알아야 할 일이다.
@@ -190,6 +215,11 @@ export function FittingPanel({ materialId }: Props) {
    * 사실이 카드 근거에도 그대로 남는다.
    */
   const [usedRuns, setUsedRuns] = useState<string[] | null>(null)
+  /**
+   * 대표 곡선을 무엇으로 — 평균 · 중앙값 · 하한 · 상한(2026-09-29). 전에는 늘 평균이었다.
+   * 통계 화면이 「어느 것을 쓸지는 피팅할 때 고르면 된다」 고 적어 두고도 고를 자리가 없었다.
+   */
+  const [basis, setBasis] = useState<CurveBasis>({ kind: 'mean' })
   // **눈으로 보고 정하는 값들이다.** 저장 모달에 있었더니 숫자를 타이핑하고
   // 저장 버튼을 누른 뒤에야 결과를 봤다 — 194 MPa 가 갈리는 결정을 눈 감고
   // 내리는 셈이었다. 여기로 올려 그래프와 함께 움직이게 한다.
@@ -226,6 +256,7 @@ export function FittingPanel({ materialId }: Props) {
       test_type_key: item.test_type_key,
       test_type_label: item.test_type_label,
       orientation: item.orientation,
+      temperature_k: item.temperature_k ?? null,
       sample_count: item.sample_count,
       // 옛 응답(칸이 없음)은 된다고 본다 — 서버가 늘 보내므로 실제로는 안 걸린다.
       fittable: item.fittable ?? true,
@@ -239,7 +270,19 @@ export function FittingPanel({ materialId }: Props) {
   const fitButtons = fittableGroups.flatMap((item) =>
     item.fit_blocks.map((block) => ({ item, block }))
   )
-  const blockCount = (block: string) => fitButtons.filter((one) => one.block === block).length
+  /**
+   * 단추 꼬리 — 같은 블록의 단추가 여럿일 때 **무엇이 갈리는지만** 붙인다. 방향이 갈리면 방향,
+   * 같은 종류 · 방향에 온도 묶음이 둘 이상이면 온도(2026-11-15). 하나뿐이면 전과 같다.
+   */
+  const fitSuffix = (item: GroupKey, block: string) => {
+    const same = fitButtons.filter((one) => one.block === block).map((one) => one.item)
+    const orientations = new Set(same.map((one) => one.orientation))
+    const parts = [
+      orientations.size > 1 ? item.orientation : null,
+      hasTemperatureSiblings(item, same) ? temperatureText(item.temperature_k) : null,
+    ].filter(Boolean)
+    return parts.length > 0 ? ` · ${parts.join(' · ')}` : ''
+  }
   // 선형탄성구간(LVE) 길 — 선형 한계 변형률을 낸 DMA 묶음.
   const lveGroups = (stats.data?.groups ?? []).filter(
     (item) => item.sample_count >= 1 && hasLve(item)
@@ -251,12 +294,18 @@ export function FittingPanel({ materialId }: Props) {
   // 글로벌 피팅과 그 결과, 결과마다 카드 만들기가 있다.
   const groupKinds = useResource(() => groupsApi.kinds(), [])
   const testTypeKeys = new Set((stats.data?.groups ?? []).map((item) => item.test_type_key))
+  // **시험 종류를 여럿 함께 받는 묶음은 그 종류가 다 있을 때만**(2026-11-15). 응력완화 + DMA
+  // 를 잇는 묶음이 DMA 만 있는 재료에도 서서, 눌러도 응력완화 후보가 없는 창이 열렸다.
   const groupWays = (groupKinds.data ?? [])
     .map((spec) => ({
       spec,
       appliesTo: spec.applies_to.find((key) => testTypeKeys.has(key)) ?? null,
     }))
-    .filter((one) => one.appliesTo !== null)
+    .filter(
+      (one) =>
+        one.appliesTo !== null &&
+        Object.keys(one.spec.needs_by_type ?? {}).every((key) => testTypeKeys.has(key))
+    )
   const [groupsFor, setGroupsFor] = useState<(typeof groupWays)[number] | null>(null)
   const [showingKinds, setShowingKinds] = useState(false)
 
@@ -272,15 +321,23 @@ export function FittingPanel({ materialId }: Props) {
   // **묶음이 바뀌면 고른 시험도 버린다.** 남겨 두면 다른 묶음의 id 를 보내게
   // 되고, 서버가 「이 묶음에 채택돼 있지 않다」 로 막는다 — 사람은 왜 막혔는지
   // 알 수 없다.
+  /**
+   * **가장 마지막에 보낸 요청의 답만 받는다**(2026-11-15 전반 점검). MD 로 「맞춰 보기」 를 누르고
+   * 답이 오기 전에 TD 를 누르면 TD 가 켜진 채 MD 의 그림이 섰고 「생성」 은 TD 로 나갔다. 설정을
+   * 연달아 바꿀 때도 재요청 둘의 답이 뒤집혀 오면 옛 설정의 그림이 남았다.
+   */
+  const asked = useRef(0)
   useEffect(() => {
     setUsedRuns(null)
-  }, [group?.test_type_key, group?.orientation])
+    asked.current += 1
+  }, [group?.test_type_key, group?.orientation, group?.temperature_k, materialId])
 
   useEffect(() => {
     if (!group && fittableGroups.length > 0) setGroup(fittableGroups[0])
   }, [group, fittableGroups])
 
   async function run(target: GroupKey, keep = false) {
+    const mine = ++asked.current
     setBusy(true)
     setError(null)
     if (!keep) {
@@ -292,17 +349,22 @@ export function FittingPanel({ materialId }: Props) {
         material_id: materialId,
         test_type_key: target.test_type_key,
         orientation: target.orientation,
+        // **어느 온도 묶음인가**(2026-11-15). `null` 은 미기재 묶음 — 서버가 그대로 고른다.
+        temperature_k: target.temperature_k,
         // 연 단추의 블록에 담기는 식만 — 비우면 이 묶음의 열에 맞는 식 전부를 견준다.
         families: familiesOf(fitBlock),
         // **저장하고 나서야 알면 늦다.** 뺀 것과 안 뺀 것의 적합이 어떻게
         // 다른지 눈으로 보고 정해야 한다.
         test_run_ids: usedRuns,
+        // 평균이면 안 싣는다 — 서버 기본이 평균이다.
+        basis: basisRequest(basis),
         extrapolate_to: extrapolate === '' ? null : Number(extrapolate),
         // 셋을 함께 줘야 혼합 곡선이 후보에 하나 더 붙는다.
         blend_primary: blendWith && chosen ? chosen : null,
         blend_with: blendWith || null,
         blend_weight: blendWith ? blendWeight : null,
       })
+      if (mine !== asked.current) return // 그 사이 묶음 · 설정이 바뀌었다 — 옛 답이다
       setPreview(result)
       if (!keep) {
         // 가장 잘 맞는 것을 **미리 켜 두기만** 한다. 고른 것은 아니다 — 바꿀 수
@@ -310,9 +372,10 @@ export function FittingPanel({ materialId }: Props) {
         setChosen(result.fits[0]?.family ?? null)
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught : new Error('적합에 실패했습니다.'))
+      if (mine === asked.current)
+        setError(caught instanceof Error ? caught : new Error('적합에 실패했습니다.'))
     } finally {
-      setBusy(false)
+      if (mine === asked.current) setBusy(false)
     }
   }
 
@@ -333,11 +396,12 @@ export function FittingPanel({ materialId }: Props) {
   // **조정하면 다시 그린다.** 계산은 서버가 한다 — 화면이 식을 복제하면 두
   // 곳이 갈리고, 그때 그래프가 카드와 다른 곡선을 보여 준다.
   useEffect(() => {
-    if (!group || !preview) return
+    // 상·하한은 방법까지 골라야 선다 — 고르는 중에는 옛 그림을 둔다(머리에 무엇의 그림인지 적혀 있다).
+    if (!group || !preview || !basisReady(basis)) return
     const timer = setTimeout(() => void run(group, true), 350)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [extrapolate, blendWith, blendWeight, chosen, usedRuns])
+  }, [extrapolate, blendWith, blendWeight, chosen, usedRuns, basis])
 
   /**
    * 고른 묶음의 시험들. **이상치 후보에 표를 달아 둔다** — 통계 화면과 같은
@@ -348,11 +412,7 @@ export function FittingPanel({ materialId }: Props) {
    * 정하면 나머지의 뒤쪽이 통째로 잘린다 — 빼는 것은 여기서 사람이 정한다.
    */
   const runChoices: RunChoice[] = useMemo(() => {
-    const found = (stats.data?.groups ?? []).find(
-      (item) =>
-        item.test_type_key === group?.test_type_key &&
-        item.orientation === group?.orientation
-    )
+    const found = (stats.data?.groups ?? []).find((item) => sameGroup(item, group))
     if (!found) return []
     const flagged = new Map<string, string[]>()
     for (const scalar of found.scalars ?? []) {
@@ -370,7 +430,7 @@ export function FittingPanel({ materialId }: Props) {
       name: found.record_names?.[at] ?? String(id),
       flags: flagged.get(String(id)) ?? [],
     }))
-  }, [stats.data, group?.test_type_key, group?.orientation, preview?.short_runs])
+  }, [stats.data, group, preview?.short_runs])
 
   // 묶음도 없고 카드도 없다 — 무엇을 하라고 할지가 갈리는 자리다.
   const nothing = !stats.loading && groups.length === 0 && cardRows.length === 0
@@ -407,7 +467,7 @@ export function FittingPanel({ materialId }: Props) {
           const label = kindLabel(block, blockSpecs.data ?? [])
           return (
             <Button
-              key={`${block}-${item.test_type_key}-${item.orientation}`}
+              key={`${block}-${groupKey(item)}`}
               size="sm"
               variant="outline"
               onClick={() => {
@@ -415,19 +475,26 @@ export function FittingPanel({ materialId }: Props) {
                 setFitBlock(block)
                 setPreview(null)
                 setChosen(null)
+                // **앞 카드의 조정값을 물려받지 않는다**(2026-11-15 전반 점검) — 탄소성에서 정한
+                // 늘릴 한계 · 혼합 상대가 다른 블록 · 다른 방향의 맞춰 보기에 그대로 실렸다.
+                setExtrapolate('')
+                setBlendWith('')
+                setBlendWeight(0.5)
+                setBusy(false)
+                setError(null)
                 setFitting(true)
               }}
               title={`${item.test_type_label} 채택 곡선의 대표 곡선에 ${label} 식을 맞춰 카드로 만듭니다.`}
             >
               <FileDown className="size-3.5" />
               {label} 카드
-              {blockCount(block) > 1 && ` · ${item.orientation}`}
+              {fitSuffix(item, block)}
             </Button>
           )
         })}
         {lveGroups.map((item) => (
           <Button
-            key={`${item.test_type_key}-${item.orientation}`}
+            key={groupKey(item)}
             size="sm"
             variant="outline"
             onClick={() => setLveFor(item)}
@@ -435,6 +502,7 @@ export function FittingPanel({ materialId }: Props) {
           >
             <FileDown className="size-3.5" />
             선형탄성구간(LVE) 카드 · {item.orientation}
+            {hasTemperatureSiblings(item, lveGroups) && ` · ${temperatureText(item.temperature_k)}`}
           </Button>
         ))}
         {groupWays.map((way) => (
@@ -462,6 +530,9 @@ export function FittingPanel({ materialId }: Props) {
           <Info className="size-4" />
           정보
         </Button>
+        {/* 「이 재료로 어느 솔버 형식이 나오나」 — 전에는 탭 아래에 표가 늘 펼쳐져 있었다.
+            형식이 50개가 넘자 누를 것 없는 긴 표가 됐다 — 점검용이라 모달로 연다(2026-09-29). */}
+        <DeckReadinessCheck materialId={materialId} className="ml-auto" />
       </div>
       <Dialog open={showingKinds} onOpenChange={(next) => !next && setShowingKinds(false)}>
         <DialogContent className="sm:max-w-3xl">
@@ -496,9 +567,9 @@ export function FittingPanel({ materialId }: Props) {
             </table>
           </div>
           <p className="text-muted-foreground text-xs">
-            탄소성 카드의 「경화식 맞춰 보기」 후보에는 고무용 초탄성 식도 섞여 있습니다 — 그것을
-            고르면 카드는 「초탄성」 으로 분류됩니다. 점탄성·속도 의존은 먼저 글로벌 피팅으로
-            시편들을 하나로 묶고, 그 묶음을 카드로 만듭니다.
+            「경화식 맞춰 보기」 는 탄소성 식만, 「초탄성 카드」 · 「유변 카드」 는 각자의 식만
+            견줍니다. 점탄성 · 속도 의존 · 크리프 식 · S-N · 이방성 · 온도별 소성은 먼저 글로벌
+            피팅으로 시편들을 하나로 묶고, 그 묶음을 카드로 만듭니다.
           </p>
         </DialogContent>
       </Dialog>
@@ -512,16 +583,18 @@ export function FittingPanel({ materialId }: Props) {
               <DialogDescription>
                 시편 여럿의 결과를 하나로 묶는 <b>글로벌 피팅</b>과 그 결과입니다. 결과마다
                 「카드」 단추가 그 묶음을 카드로 만듭니다. 묶음 결과는 물성 탭의 표에도
-                [묶음] 으로 섭니다.
+                [피팅] 으로 섭니다.
               </DialogDescription>
             </DialogHeader>
             <GroupsPanel
               materialId={materialId}
               appliesTo={groupsFor.appliesTo ?? undefined}
+              only={groupsFor.spec.id}
               onCardMade={() => {
                 setGroupsFor(null)
                 void cards.reload()
               }}
+              onGroupsChanged={onGroupsChanged}
             />
           </DialogContent>
         </Dialog>
@@ -552,7 +625,7 @@ export function FittingPanel({ materialId }: Props) {
             <DialogHeader>
               <DialogTitle>{fitKind} 카드 생성</DialogTitle>
               <DialogDescription>
-                채택된 곡선을 평균 낸 대표 곡선에 {fitFamilyWord} 여럿을 맞춰 나란히 놓고, 하나를
+                채택된 곡선으로 만든 대표 곡선(평균·중앙값·하한·상한)에 {fitFamilyWord} 여럿을 맞춰 나란히 놓고, 하나를
                 골라 식 계수{fitBlock === 'hardening' && '와 소성 표'}를 카드로 만듭니다. 「생성」
                 전까지는 아무것도 저장되지 않습니다.
               </DialogDescription>
@@ -568,10 +641,8 @@ export function FittingPanel({ materialId }: Props) {
                 {fittableGroups
                   .filter((item) => !fitBlock || item.fit_blocks.includes(fitBlock))
                   .map((item) => {
-                  const key = `${item.test_type_key}-${item.orientation}`
-                  const active =
-                    group?.test_type_key === item.test_type_key &&
-                    group?.orientation === item.orientation
+                  const key = groupKey(item)
+                  const active = sameGroup(group, item)
                   return (
                     <Button
                       key={key}
@@ -584,6 +655,8 @@ export function FittingPanel({ materialId }: Props) {
                       }}
                     >
                       {item.test_type_label} · {item.orientation}
+                      {hasTemperatureSiblings(item, fittableGroups) &&
+                        ` · ${temperatureText(item.temperature_k)}`}
                       <span className="opacity-70">n={item.sample_count}</span>
                     </Button>
                   )
@@ -602,15 +675,28 @@ export function FittingPanel({ materialId }: Props) {
               </div>
             )}
 
+            {/* **대표 곡선을 무엇으로**(2026-09-29). 평균만 있던 자리에 중앙값·하한·상한을 둔다 —
+                강도 평가는 하한, 충돌 에너지·성형 하중은 상한 곡선으로 한 번 더 돌린다. */}
+            {fittableGroups.length > 0 && (
+              <div className="mt-3">
+                <Step n={3} label="대표 곡선" className="mb-1" />
+                <CurveBasisPicker
+                  value={basis}
+                  onChange={setBasis}
+                  samples={usedRuns?.length ?? group?.sample_count ?? 0}
+                />
+              </div>
+            )}
+
             {fittableGroups.length > 0 && (
               <div className="mt-3 mb-4">
                 <div className="mb-1 flex flex-wrap items-center gap-2">
-                  <Step n={3} label="어느 식에 맞출까" />
+                  <Step n={4} label="어느 식에 맞출까" />
                   <Button
                     size="sm"
                     variant="secondary"
                     className="ml-auto"
-                    disabled={!group || busy}
+                    disabled={!group || busy || !basisReady(basis)}
                     onClick={() => group && run(group)}
                   >
                     {/* '적합해 보기' 는 "적합해 보인다"(suitable) 로 읽힌다. '견주기'
@@ -674,9 +760,6 @@ export function FittingPanel({ materialId }: Props) {
           }}
         />
       )}
-      {/* 카드 목록 아래 — 「이 재료로 어느 솔버 형식이 나오나」. 카드를 하나씩 열어 내보내기
-          메뉴를 보지 않아도 형식마다 한 줄로 답한다(2026-09-16). */}
-      <DeckReadinessTable materialId={materialId} />
 
       <DeclaredCardDialog
         materialId={materialId}
@@ -698,6 +781,8 @@ export function FittingPanel({ materialId }: Props) {
           family={chosen}
           block={fitBlock ?? 'hardening'}
           testRunIds={usedRuns}
+          basis={basisRequest(basis)}
+          basisLabel={preview?.basis_label ?? '평균'}
           elastic={preview?.elastic ?? []}
           onClose={() => setSaving(false)}
           onSaved={() => {
@@ -776,6 +861,28 @@ function FitComparison({
     label: member.record_name,
     points: shown(member.points as [number, number][]),
   }))
+  // **평균이 아니면 평균을 곁에 깐다** — 얼마나 물러섰는지(또는 올라섰는지) 견줘 보라고.
+  const basisLabel = preview.basis_label ?? '평균'
+  const reference = (preview.reference_points ?? []) as [number, number][]
+  // 원곡선들과 섞여 보이지 않게 **회색 점선**으로 — 같은 파랑이면 어느 것이 평균인지 모른다.
+  const background =
+    reference.length > 0
+      ? [
+          ...raw,
+          {
+            label: '평균(참고)',
+            points: shown(reference),
+            tone: 'stroke-zinc-500 dark:stroke-zinc-300',
+            dashed: true,
+          },
+        ]
+      : raw
+  const sourceLabel =
+    preview.sample_count === 1
+      ? '시편 1개의 곡선'
+      : basisLabel === '평균'
+        ? '대표 곡선'
+        : `대표 곡선 · ${basisLabel}`
 
   return (
     <div className="mb-6 rounded-md border">
@@ -792,7 +899,7 @@ function FitComparison({
           {/* 1개짜리를 '대표 곡선' 이라 쓰면 여러 시편의 평균으로 읽힌다. */}
           {preview.sample_count === 1
             ? `시편 1개의 곡선 ${preview.source_points.length}점`
-            : `시편 ${preview.sample_count}개의 대표 곡선 ${preview.source_points.length}점`}
+            : `시편 ${preview.sample_count}개의 대표 곡선(${basisLabel}) ${preview.source_points.length}점`}
         </span>
         <Button size="sm" className="ml-auto" onClick={onSave}>
           <Plus className="size-3.5" />
@@ -846,6 +953,20 @@ function FitComparison({
           </div>
 
         </div>
+
+        {reference.length > 0 && (
+          <p className="text-muted-foreground text-xs">
+            아래 그림의 <b>회색 점선이 평균</b>입니다 — 고른 대표 곡선({basisLabel})이 평균에서
+            얼마나 물러섰는지 견줘 보세요.
+          </p>
+        )}
+
+        {/* 근거 시험들의 경고 — 저장하면 카드 근거에 그대로 남는다(2026-11-14). */}
+        <WarningList
+          title="근거 시험의 경고 — 카드에 남음"
+          className="text-xs"
+          items={preview.warnings ?? []}
+        />
 
         {preview.notes.length > 0 && (
           <ul className="text-muted-foreground space-y-1 text-xs">
@@ -913,8 +1034,8 @@ function FitComparison({
           <>
             <CurveChart
               points={shown(preview.source_points as [number, number][])}
-              background={raw}
-              pointsLabel={preview.sample_count === 1 ? '시편 1개의 곡선' : '대표 곡선'}
+              background={background}
+              pointsLabel={sourceLabel}
               xLabel={xLabel}
               yLabel={yLabel}
               height={300}
@@ -931,14 +1052,14 @@ function FitComparison({
           <>
             <CurveChart
               points={shown(preview.source_points as [number, number][])}
-              background={raw}
+              background={background}
               // **저장될 곡선을 그린다.** 상대를 골랐으면 카드에 실리는 것은 혼합이다 —
               // 주식만 그려 두면 사람은 본 것과 다른 카드를 받는다.
               overlay={{
                 points: shown((blended ?? fit).curve as [number, number][]),
                 label: `${(blended ?? fit).label} 적합`,
               }}
-              pointsLabel={preview.sample_count === 1 ? '시편 1개의 곡선' : '대표 곡선'}
+              pointsLabel={sourceLabel}
               xLabel={xLabel}
               yLabel={yLabel}
               height={300}
@@ -1168,6 +1289,10 @@ function CardList({
   onChanged: () => void
   onError: (error: Error) => void
 }) {
+  // **확정은 자료 관리자가 한다**(ADR 0035). 등록자가 스스로 확정하면 검토의 뜻이
+  // 없다 — 확정된 카드는 다른 시스템으로 넘어가는 공식 물성이다. 단추를 미리 가린다.
+  const { user } = useAuth()
+  const steward = isDataSteward(user)
   // 카드마다 부르지 않는다 — 목록에 20장이 있으면 같은 요청이 20번 나간다.
   const formats = useResource(() => fittingApi.formats(), [])
   // **화면이 물성의 이름을 모른다.** 무엇을 그릴지는 이 선언이 정한다.
@@ -1177,6 +1302,11 @@ function CardList({
   // **사용 중지는 한 번 묻는다.** 확정된 값을 쓰지 못하게 만드는 일이고, 되살려도
   // 초안으로만 돌아온다 — 확정을 다시 받아야 한다.
   const [stopping, setStopping] = useState<PropertyCard | null>(null)
+  // **확정을 부탁할 길**(2026-10-15) — 확정은 자료 관리자만 하는데, 만든 사람은 누구에게
+  // 말해야 할지 몰랐다. 창은 목록 밖에 하나만 둔다.
+  const [asking, setAsking] = useState<PropertyCard | null>(null)
+  // **사유를 남길 자리**(2026-10-16) — 카드에 「반려」 가 없어, 확정하지 않는 까닭을 말로 붙인다.
+  const [commenting, setCommenting] = useState<PropertyCard | null>(null)
   // **기본은 접힌다.** 카드마다 블록 값을 전부 펼치면 한 장이 화면 절반을 먹는다.
   const [opened, setOpened] = useState<Set<string>>(new Set())
   // **종류로 가른다.** 경화식·선형탄성구간·점탄성·재료 기본 정보가 한 목록에 섞이면
@@ -1259,6 +1389,8 @@ function CardList({
                 <ChevronRight className="size-4" />
               )}
             </Button>
+            {/* 번호 — 같은 재료에 「인장 MD」 가 여러 장이라 한 장을 가리키는 손잡이(2026-10-16). */}
+            <CodeChip code={card.code} />
             <span className="font-medium">{card.label}</span>
             {/* **이 카드가 언제 것인가.** 같은 재료에 카드가 쌓이면 그 물음이
                 먼저 온다 — 어느 것이 최신인지 이름만으로는 안 보인다. */}
@@ -1274,6 +1406,7 @@ function CardList({
             >
               {STATUS_LABELS[card.status] ?? card.status}
             </Badge>
+            <AskedBadge card={card} />
             {/* **시험에서 나온 카드와 같은 모양으로 그리면 안 된다.**
                 시험종류가 비어 있으면 `· · 시편 0개` 로 보이는데, 그것은
                 "시험이 지워졌다" 로 읽힌다. 무엇인지 말로 적는다. */}
@@ -1284,42 +1417,74 @@ function CardList({
                 </span>
               ) : (
                 <>
-                  {card.test_type_key} · {card.orientation} · 시편{' '}
-                  {String(card.source.sample_count ?? '?')}개 · {card.point_count}점
+                  {card.test_type_key} · {card.orientation}
+                  {/* 어느 시험 온도의 카드인가(2026-11-15) — 근거에 적힌 것만. */}
+                  {typeof card.source.temperature_k === 'number' &&
+                    ` · ${temperatureText(card.source.temperature_k)}`}{' '}
+                  · 시편 {String(card.source.sample_count ?? '?')}개 · {card.point_count}점
                 </>
               )}
             </span>
 
             <div className="ml-auto flex gap-1">
-              <ExportMenu card={card} formats={formats.data ?? []} onError={onError} />
+              <ExportMenu
+                card={card}
+                formats={formats.data ?? []}
+                onError={onError}
+                siblings={cards}
+              />
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`${card.label} 코멘트 남기기`}
+                title="코멘트 남기기 — 확정하지 않는 사유 · 검토 의견 (값은 안 바뀝니다)"
+                onClick={() => setCommenting(card)}
+              >
+                <MessageSquarePlus className="size-3.5" />
+              </Button>
               {card.status === 'draft' && (
                 <>
                   {/* **오타를 고치려고 적합을 다시 돌리게 하지 않는다.** */}
                   <Button
                     size="sm"
                     variant="ghost"
-                    title="이름·메모 편집 (값은 안 바뀝니다)"
+                    title={lockedTitle(card.access) ?? '이름·메모 편집 (값은 안 바뀝니다)'}
+                    disabled={!canEdit(card.access)}
                     onClick={() => setRenaming(card.id)}
                   >
                     <Pencil className="size-3.5" />
                   </Button>
-                  <Button
-                    size="sm"
-                    onClick={() => act(() => fittingApi.publish(card.id))}
-                    title="확정 — 부서 관리자만. 올린 뒤에는 값을 바꿀 수 없습니다."
-                  >
-                    확정
-                  </Button>
+                  {steward && (
+                    <Button
+                      size="sm"
+                      onClick={() => act(() => fittingApi.publish(card.id))}
+                      title="확정 — 자료 관리자만. 올린 뒤에는 값을 바꿀 수 없습니다."
+                    >
+                      확정
+                    </Button>
+                  )}
+                  {!steward && canEdit(card.access) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setAsking(card)}
+                      title="확정 요청 — 자료 관리자에게 알립니다. 확정은 자료 관리자가 합니다."
+                    >
+                      확정 요청
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="ghost"
+                    title={lockedTitle(card.access) ?? '초안 지우기'}
+                    disabled={!canEdit(card.access)}
                     onClick={() => act(() => fittingApi.remove(card.id))}
                   >
                     <Trash2 className="size-3.5" />
                   </Button>
                 </>
               )}
-              {card.status === 'published' && (
+              {card.status === 'published' && steward && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -1331,7 +1496,7 @@ function CardList({
               )}
               {/* **되살릴 길을 둔다.** 없으면 남는 방법이 같은 값으로 카드를 새로
                   만드는 것뿐인데, 그러면 만든 사람·만든 때가 실제와 달라진다. */}
-              {card.status === 'deprecated' && (
+              {card.status === 'deprecated' && steward && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -1348,11 +1513,22 @@ function CardList({
               새 물성이 붙어도 이 파일은 안 고친다. */}
           {opened.has(card.id) ? (
             <div className="mt-2">
-              <CardBlocks specs={specs} card={card} />
+              <CardBlocks
+                specs={specs}
+                card={card}
+                // 내가 남긴 코멘트 · 자료 관리자 — 서버와 같은 판정을 미리 본다.
+                canRemoveRemark={(remark) =>
+                  remark.kind === COMMENT && (steward || remark.created_by_id === user?.id)
+                }
+                onRemoveRemark={(remark) =>
+                  void act(() => fittingApi.removeRemark(card.id, remark.id))
+                }
+              />
             </div>
           ) : (
-            <div className="mt-1 pl-8">
+            <div className="mt-1 flex flex-wrap items-center gap-1 pl-8">
               <BlockChips specs={specs} card={card} />
+              <RemarkBadge card={card} />
             </div>
           )}
         </div>
@@ -1361,6 +1537,31 @@ function CardList({
       {/* **한 번 묻는다.** 확정된 값을 앞으로 쓰지 않겠다는 결정이고, 되살려도
           초안으로만 돌아온다 — 확정을 다시 받아야 한다. 창은 목록 밖에 하나만
           둔다: 카드마다 그리면 같은 창이 수십 개 뜬다. */}
+      <RemarkDialog
+        card={commenting}
+        onClose={() => setCommenting(null)}
+        onSaved={() => {
+          setCommenting(null)
+          onChanged()
+        }}
+      />
+      <AskDialog
+        open={asking !== null}
+        title={`「${asking?.label ?? ''}」 확정 요청`}
+        body={
+          <>
+            이 초안을 확정해 달라고 자료 관리자에게 부탁합니다. 카드에 「확정 요청」 이 남고, 같은
+            카드는 하루에 한 번만 보낼 수 있습니다.
+          </>
+        }
+        onSend={async (note) => {
+          if (!asking) return ''
+          const result = await fittingApi.requestPublish(asking.id, note)
+          onChanged()
+          return askedMessage(result.notified)
+        }}
+        onClose={() => setAsking(null)}
+      />
       <ConfirmDialog
         open={stopping !== null}
         title={`「${stopping?.label ?? ''}」 를 사용 중지합니다`}
@@ -1394,6 +1595,8 @@ function SaveDialog({
   group,
   family,
   testRunIds,
+  basis,
+  basisLabel,
   block,
   elastic,
   onClose,
@@ -1413,6 +1616,10 @@ function SaveDialog({
   materialId: string
   /** 이 카드에 쓸 시험. **`null` 이면 채택된 전부.** */
   testRunIds: string[] | null
+  /** 대표 곡선의 기준. `null` 이면 평균 — 요청에 안 싣는다. */
+  basis: CurveBasis | null
+  /** 미리보기가 준 기준의 이름 — 「하한 — 평균 - 2σ」. */
+  basisLabel: string
   group: GroupKey
   family: string | null
   /** 어느 블록의 카드인가 — 소성 표를 다시 고르는 것은 탄소성(hardening)에만 뜻이 있다. */
@@ -1445,8 +1652,23 @@ function SaveDialog({
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    if (open) setLabel(`${group.test_type_label} ${group.orientation}`)
-  }, [open, group])
+    // **이름에 기준을 붙여 둔다** — 「인장 MD」 두 장이 평균과 하한이면 목록에서 못 가른다.
+    if (open)
+      // **시험 온도도 이름에**(2026-11-15) — 「인장시험 MD · 80 °C」. 미기재면 안 붙인다.
+      setLabel(
+        `${group.test_type_label} ${group.orientation}${temperatureSuffix(group.temperature_k)}${basisSuffix(basis ?? { kind: 'mean' })}`
+      )
+  }, [open, group, basis])
+  // **열 때 앞 카드의 값을 비운다**(2026-11-15 전반 점검). 이 창은 묶음이 있는 동안 계속 살아
+  // 있어, 앞 카드에 적은 푸아송비 · 밀도 · 메모가 다음 카드(다른 방향 · 다른 블록)에 채워져
+  // 있었다 — 빈칸이 「재료에서 물려받음」 이라 못 보고 누르면 앞 카드의 값이 덮어 실렸다.
+  useEffect(() => {
+    if (!open) return
+    setPoisson('')
+    setDensity('')
+    setNote('')
+    setError(null)
+  }, [open, group.test_type_key, group.orientation, group.temperature_k, block])
 
   async function submit() {
     setBusy(true)
@@ -1456,10 +1678,13 @@ function SaveDialog({
         material_id: materialId,
         test_type_key: group.test_type_key,
         orientation: group.orientation,
+        temperature_k: group.temperature_k,
         label,
         family,
         // 비우면 채택된 전부. 뺀 것이 있으면 그 사실이 카드 근거에 남는다.
         test_run_ids: testRunIds,
+        // 평균이면 안 싣는다 — 전과 같은 카드는 전과 같은 근거를 든다.
+        basis,
         // **빈칸은 보내지 않는다.** 0.3 으로 채우면 그것이 측정값인지 기본값인지
         // 나중에 알 수 없다.
         poisson_ratio: poisson === '' ? null : Number(poisson),
@@ -1486,7 +1711,7 @@ function SaveDialog({
         <DialogHeader>
           <DialogTitle>물성 카드 생성</DialogTitle>
           <DialogDescription>
-            초안으로 저장됩니다. 확정은 부서 관리자가 하고, 확정한 뒤에는 값을 바꿀 수
+            초안으로 저장됩니다. 확정은 자료 관리자가 하고, 확정한 뒤에는 값을 바꿀 수
             없습니다.
           </DialogDescription>
         </DialogHeader>
@@ -1499,6 +1724,12 @@ function SaveDialog({
               value={label}
               onChange={(event) => setLabel(event.target.value)}
             />
+            {/* **무엇으로 만든 곡선인지 저장 전에 한 번 더.** 비교 화면에서 고른 것이지만,
+                이름만 보고 누르면 하한 카드를 평균인 줄 알고 만든다. */}
+            <p className="text-muted-foreground text-xs">
+              대표 곡선: <b className="text-foreground">{basisLabel}</b>
+              {basis && basis.kind !== 'median' && ' — 곡선에만 적용, 탄성계수·밀도는 그대로'}
+            </p>
           </div>
 
           {/* **빈칸이 곧 '물려받는다' 는 뜻이다.** 값은 적합 응답이 준다 — 재료 API

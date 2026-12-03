@@ -6,11 +6,12 @@
  * 어긋나면 그 「예」 는 다른 것에 대한 대답이 된다.
  */
 
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { LENGTH_UNIT } from '@/modules/materials/api'
 import MaterialsPage from '@/modules/materials/MaterialsPage'
 
 const list = vi.fn()
@@ -20,10 +21,54 @@ const removeMany = vi.fn()
 const workspaces = vi.fn()
 
 const download = vi.fn()
+const testTypes = vi.fn()
+const resolveProperty = vi.fn()
+
+// 상세 조건의 「물성 값 범위」 — 이름을 치면 서버가 물성 후보를 준다.
+vi.mock('@/modules/catalog/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/modules/catalog/api')>()
+  return {
+    ...original,
+    catalogApi: {
+      ...original.catalogApi,
+      resolveProperty: (...args: unknown[]) => resolveProperty(...args),
+    },
+  }
+})
+
+// 상세 조건의 「이 시험이 있는 재료」 선택지. 상세 조건을 열 때만 부른다.
+vi.mock('@/modules/tests/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/modules/tests/api')>()),
+  testsApi: { types: () => testTypes() },
+}))
 
 vi.mock('@/shared/api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/shared/api/client')>()),
   downloadFile: (...args: unknown[]) => download(...args),
+}))
+
+// 계 목록은 서버가 준다(ADR 0036). **기본이 첫째가 아니다** — 순서로 고르면 통과해 버린다.
+vi.mock('@/shared/api/unitSystems', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/api/unitSystems')>()),
+  unitSystemsApi: {
+    list: () =>
+      Promise.resolve([
+        { key: 'si', label: 'SI (kg · m · s · Pa)', is_default: false },
+        { key: 'mm_n_tonne', label: 'mm · N · tonne (MPa)', is_default: true },
+      ]),
+  },
+}))
+
+// 계 목록은 서버가 준다(ADR 0036). **기본이 첫째가 아니다** — 순서로 고르면 통과해 버린다.
+vi.mock('@/shared/api/unitSystems', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/api/unitSystems')>()),
+  unitSystemsApi: {
+    list: () =>
+      Promise.resolve([
+        { key: 'si', label: 'SI (kg · m · s · Pa)', is_default: false },
+        { key: 'mm_n_tonne', label: 'mm · N · tonne (MPa)', is_default: true },
+      ]),
+  },
 }))
 
 vi.mock('@/modules/materials/api', async (importOriginal) => ({
@@ -55,8 +100,9 @@ function material(id: string, name: string) {
     category: 'Steel',
     grade: name,
     details: null,
-    spec_thickness: 1,
-    spec_thickness_unit: 'mm',
+    // API 는 SI 다(2026-09-24) — 화면이 mm 로 바꿔 보인다.
+    spec_thickness: 0.001,
+    spec_thickness_unit: 'm',
     owner_workspace_id: null,
     owner_workspace_name: null,
     created_at: '2026-01-01T00:00:00Z',
@@ -69,6 +115,8 @@ function plan(samples: number, specimens: number, test_runs: number, blocked = [
 
 beforeEach(() => {
   list.mockReset()
+  download.mockReset()
+  testTypes.mockResolvedValue([{ key: 'tensile', label: '인장시험' }])
   classifications.mockReset()
   bulkDeletePlan.mockReset()
   workspaces.mockResolvedValue([{ id: 'w1', slug: 'metal', name: '금속재료팀' }])
@@ -207,17 +255,195 @@ describe('일괄 삭제', () => {
       await screen.findByText(/재료 2건과 함께 시료 2건 · 시편 6건을 지웠습니다/)
     ).toBeInTheDocument()
   })
-  it('지금 거른 조건 그대로 내보낸다', async () => {
+  it('지금 거른 조건 그대로, 고른 단위계로 내보낸다', async () => {
     // **「화면에서 본 것」 과 「받아 간 파일」 이 달라지면 안 된다** — 받아 간
-    // 쪽이 틀렸다는 것을 알아챌 방법이 없다.
+    // 쪽이 틀렸다는 것을 알아챌 방법이 없다. 계는 고르지 않으면 서버 기본이고, 파일
+    // 이름이 그 계를 말한다(ADR 0036).
     const user = userEvent.setup()
     show()
     await screen.findByRole('link', { name: 'SPCC_-_1.2' })
 
     await user.click(screen.getByRole('button', { name: /JSON 내보내기/ }))
-    expect(download).toHaveBeenCalledWith(
-      expect.stringContaining('/materials/export'),
-      expect.stringContaining('.json')
+    await user.click(
+      await screen.findByRole('menuitem', { name: /matnexus_materials_mm_n_tonne\.json/ })
     )
+    await waitFor(() => expect(download).toHaveBeenCalled())
+    const [url, filename] = download.mock.calls[0] as [string, string]
+    const sent = new URL(url, 'http://localhost')
+    expect(sent.pathname).toBe('/materials/export')
+    expect(sent.searchParams.get('units')).toBe('mm_n_tonne')
+    expect(filename).toBe('matnexus_materials_mm_n_tonne.json')
+  })
+
+  it('내보내기가 실패하면 그렇다고 말한다', async () => {
+    // **안 잡으면 422 · 500 이 나도 화면에 아무것도 안 뜬다**(2026-10-04).
+    download.mockRejectedValueOnce(new Error('너무 많아 한 번에 못 담습니다'))
+    const user = userEvent.setup()
+    show()
+    await screen.findByRole('link', { name: 'SPCC_-_1.2' })
+
+    await user.click(screen.getByRole('button', { name: /JSON 내보내기/ }))
+    await user.click(
+      await screen.findByRole('menuitem', { name: /matnexus_materials_mm_n_tonne\.json/ })
+    )
+    expect(await screen.findByText('너무 많아 한 번에 못 담습니다')).toBeInTheDocument()
+  })
+})
+
+describe('찾기 — 방식과 상세 조건 (2026-09-29)', () => {
+  /** 마지막으로 서버에 보낸 질의. */
+  function lastQuery(): Record<string, unknown> {
+    return (list.mock.calls.at(-1)?.[0] ?? {}) as Record<string, unknown>
+  }
+
+  it('「비슷」 은 곧바로 그 방식으로 묻고, 줄마다 왜 걸렸는지 선다', async () => {
+    list.mockResolvedValue({
+      items: [
+        { ...material('m1', 'SPCC_-_1.2'), matched: 'meaning' },
+        { ...material('m2', 'SGCC_-_0.8'), matched: 'similar' },
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    })
+    const user = userEvent.setup()
+    show()
+    await screen.findByRole('link', { name: 'SPCC_-_1.2' })
+
+    await user.type(screen.getByRole('textbox', { name: '재료 찾기' }), '아연도금 강판')
+    await user.click(screen.getByRole('button', { name: '찾기' }))
+    await waitFor(() => expect(lastQuery().q).toBe('아연도금 강판'))
+    // 「포함」 은 서버 기본값이라 안 보낸다.
+    expect(lastQuery().mode).toBeUndefined()
+
+    const modes = screen.getByRole('group', { name: '찾는 방식' })
+    await user.click(within(modes).getByRole('button', { name: '비슷' }))
+    await waitFor(() => expect(lastQuery().mode).toBe('similar'))
+    expect(lastQuery().q).toBe('아연도금 강판')
+
+    // **왜 걸렸는지** — 뜻으로만 걸린 줄에 이유가 없으면 엉뚱한 결과로 읽힌다.
+    expect(await screen.findByText('뜻이 가까움')).toBeInTheDocument()
+    expect(screen.getByText('비슷함')).toBeInTheDocument()
+  })
+
+  it('상세 조건은 찾기를 누를 때 걸리고, 두께는 화면 단위를 함께 싣는다', async () => {
+    const user = userEvent.setup()
+    show()
+    await screen.findByRole('link', { name: 'SPCC_-_1.2' })
+
+    await user.click(screen.getByRole('button', { name: /상세 조건/ }))
+    await user.type(
+      screen.getByRole('textbox', { name: '용도(적용 제품·파트·부품코드)' }),
+      '범퍼'
+    )
+    await user.type(screen.getByRole('spinbutton', { name: '두께 하한' }), '1')
+    await user.type(screen.getByRole('spinbutton', { name: '두께 상한' }), '1.2')
+    // 선택지는 서버가 준다 — 그려진 뒤에 고른다.
+    await screen.findByRole('option', { name: '인장시험' })
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '이 시험이 있는 재료' }),
+      'tensile'
+    )
+
+    // 적기만 해서는 안 걸린다 — 한 글자마다 목록을 다시 부르지 않는다.
+    expect(list.mock.calls.some(([query]) => (query as Record<string, unknown>).use)).toBe(
+      false
+    )
+
+    await user.click(screen.getByRole('button', { name: '이 조건으로 찾기' }))
+    await waitFor(() => expect(lastQuery().use).toBe('범퍼'))
+    // **단위 없이 1.2 를 보내면 서버는 1.2 m 로 읽는다.**
+    expect(lastQuery()).toMatchObject({
+      thickness_min: 1,
+      thickness_max: 1.2,
+      thickness_unit: LENGTH_UNIT,
+      test_type: 'tensile',
+    })
+    expect(screen.getByRole('button', { name: /상세 조건 · 3/ })).toBeInTheDocument()
+
+    // 초기화는 곧바로 푼다.
+    await user.click(screen.getByRole('button', { name: '초기화' }))
+    await waitFor(() => expect(lastQuery().use).toBeUndefined())
+    expect(lastQuery().thickness_unit).toBeUndefined()
+  })
+
+  it('물성 값 범위는 잰 값 · 선언 항목이 있는 물성만 고르게 하고 SI 로 싣는다 (2026-10-04)', async () => {
+    const candidate = {
+      domain: 'mechanical',
+      si_unit: 'Pa',
+      symbol: null,
+      deprecated: false,
+      parameterized: false,
+      matched_by: 'name',
+      matched_text: null,
+      notes: [],
+    }
+    resolveProperty.mockResolvedValue({
+      query: '항복',
+      ambiguous: false,
+      candidates: [
+        {
+          ...candidate,
+          key: 'mechanical.yield_strength',
+          name: '항복강도',
+          value_count: 0,
+          internal_items: ['항복강도'],
+          measured_keys: ['proof_stress'],
+        },
+        // 문헌 값만 있는 물성 — 사내 재료 목록에서는 늘 0건이라 후보에서 뺀다.
+        {
+          ...candidate,
+          key: 'mechanical.yield_point_elongation',
+          name: '항복점 연신',
+          value_count: 30,
+          internal_items: [],
+          measured_keys: [],
+        },
+      ],
+    })
+    const user = userEvent.setup()
+    show()
+    await screen.findByRole('link', { name: 'SPCC_-_1.2' })
+
+    await user.click(screen.getByRole('button', { name: /상세 조건/ }))
+    await user.type(screen.getByLabelText('값으로 거를 물성'), '항복')
+    await user.click(await screen.findByRole('button', { name: /항복강도/ }))
+    expect(screen.queryByRole('button', { name: /항복점 연신/ })).not.toBeInTheDocument()
+    await user.type(screen.getByLabelText('최솟값'), '250')
+    await user.click(screen.getByRole('button', { name: '걸기' }))
+
+    await waitFor(() => expect(lastQuery().value_key).toBe('mechanical.yield_strength'))
+    // **SI 단위와 SI 값으로** — 「250」 을 그대로 보내면 서버는 250 Pa 로 읽는다.
+    expect(lastQuery().value_unit).toBe('Pa')
+    expect(lastQuery().value_min as number).toBeCloseTo(2.5e8, -1)
+    expect(lastQuery().value_max).toBeUndefined()
+    expect(screen.getByRole('button', { name: /상세 조건 · 1/ })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('채택된 시험 결과 · 선언 물성')
+  })
+
+  it('내보내기에 방식과 상세 조건이 그대로 실린다 — 정렬은 빼고', async () => {
+    const user = userEvent.setup()
+    show()
+    await screen.findByRole('link', { name: 'SPCC_-_1.2' })
+
+    await user.type(screen.getByRole('textbox', { name: '재료 찾기' }), 'SECC')
+    const modes = screen.getByRole('group', { name: '찾는 방식' })
+    await user.click(within(modes).getByRole('button', { name: '비슷' }))
+    await user.click(screen.getByRole('button', { name: /상세 조건/ }))
+    await user.type(screen.getByRole('textbox', { name: '제조사·거래처' }), '포스코')
+    await user.click(screen.getByRole('button', { name: '찾기' }))
+    await waitFor(() => expect(lastQuery().maker).toBe('포스코'))
+
+    await user.click(screen.getByRole('button', { name: /JSON 내보내기/ }))
+    await user.click(
+      await screen.findByRole('menuitem', { name: /matnexus_materials_mm_n_tonne\.json/ })
+    )
+    await waitFor(() => expect(download).toHaveBeenCalled())
+    const [url] = download.mock.calls.at(-1) as [string, string]
+    const sent = new URL(url, 'http://localhost')
+    expect(sent.searchParams.get('q')).toBe('SECC')
+    expect(sent.searchParams.get('mode')).toBe('similar')
+    expect(sent.searchParams.get('maker')).toBe('포스코')
+    expect(sent.searchParams.get('sort')).toBeNull()
   })
 })

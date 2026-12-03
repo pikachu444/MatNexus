@@ -18,6 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/shared/components/ui/dialog'
+import { copyText } from '@/shared/lib/clipboard'
 
 interface SecretOnceDialogProps {
   open: boolean
@@ -26,7 +27,16 @@ interface SecretOnceDialogProps {
   description: string
   secret: string
   subject?: string
+  /**
+   * 창 아래 한 줄. 기본은 임시 비밀번호의 말이다 — 액세스 토큰 창에도 「첫 로그인 시
+   * 비밀번호를 바꿔야 합니다」 가 뜨던 자리(2026-09-30).
+   */
+  footnote?: string
+  confirmLabel?: string
 }
+
+const PASSWORD_FOOTNOTE =
+  '이 값은 다시 표시되지 않습니다. 창을 닫기 전에 전달하세요. 받는 사람은 첫 로그인 시 비밀번호를 바꿔야 합니다.'
 
 export function SecretOnceDialog({
   open,
@@ -35,17 +45,18 @@ export function SecretOnceDialog({
   description,
   secret,
   subject,
+  footnote = PASSWORD_FOOTNOTE,
+  confirmLabel = '전달했습니다',
 }: SecretOnceDialogProps) {
-  const [copied, setCopied] = useState(false)
+  /** 복사 결과. **막혔으면 그렇다고 말한다** — 값은 화면에 보이므로 손으로 옮기면 된다. */
+  const [copied, setCopied] = useState<'yes' | 'no' | null>(null)
 
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(secret)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    } catch {
-      // 클립보드 권한이 없을 수 있다. 값은 화면에 보이므로 손으로 옮기면 된다.
-    }
+    // **`navigator.clipboard` 를 바로 부르지 않는다**(2026-10-04). 사내 http 주소에서는 그 객체가
+    // 없어 TypeError 로 끝났다 — 되돌아 갈 길을 가진 `copyText` 를 쓴다.
+    const ok = await copyText(secret)
+    setCopied(ok ? 'yes' : 'no')
+    if (ok) setTimeout(() => setCopied(null), 2000)
   }
 
   return (
@@ -70,17 +81,19 @@ export function SecretOnceDialog({
             {secret}
           </code>
           <Button variant="outline" size="icon" onClick={copy} aria-label="복사">
-            {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+            {copied === 'yes' ? <Check className="size-4" /> : <Copy className="size-4" />}
           </Button>
         </div>
+        {copied === 'no' && (
+          <p role="status" className="text-destructive text-xs">
+            브라우저가 복사를 막았습니다 — 위 값을 직접 골라 옮기세요.
+          </p>
+        )}
 
-        <p className="text-muted-foreground text-xs">
-          이 값은 다시 표시되지 않습니다. 창을 닫기 전에 전달하세요. 받는 사람은 첫 로그인 시
-          비밀번호를 바꿔야 합니다.
-        </p>
+        <p className="text-muted-foreground text-xs">{footnote}</p>
 
         <DialogFooter>
-          <Button onClick={onClose}>전달했습니다</Button>
+          <Button onClick={onClose}>{confirmLabel}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

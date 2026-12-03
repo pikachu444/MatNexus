@@ -108,11 +108,13 @@ class Test카드:
 
 
 class Test적어야하는것:
-    def test_순간_탄성률임을_덱에_적는다(self) -> None:
-        """Abaqus 는 `*VISCOELASTIC` 이 있으면 `*ELASTIC` 을 순간 탄성률로 읽는다.
-        평형 탄성률을 넣으면 재료가 통째로 무르게 계산되는데 덱은 멀쩡히 돈다."""
+    def test_순간_탄성률이라고_MODULI_로_말한다(self) -> None:
+        """카드의 탄성률은 순간값인데 Abaqus 는 `*VISCOELASTIC` 이 붙은 `*ELASTIC` 을
+        **기본으로 장기(LONG TERM) 값**으로 읽는다. `MODULI=INSTANTANEOUS` 가 없으면
+        순간 강성이 E₀/(1-Σg) 가 된다 — Σg = 0.99 면 100 배 딱딱한데 덱은 멀쩡히 돈다.
+        주석에 「instantaneous」 라고만 적혀 있던 동안 실제로 그렇게 나갔다(2026-09-30)."""
         text = render("abaqus_viscoelastic", card()).text
-        assert "instantaneous" in text
+        assert "*ELASTIC, TYPE=ISOTROPIC, MODULI=INSTANTANEOUS\n" in text
 
     def test_체적을_안_쟀다고_적는다(self) -> None:
         """`k` 를 0 으로 두는 것은 **가정**이다. 가정은 덱에 남아야 한다."""
@@ -183,11 +185,24 @@ class Test형식목록:
     def test_점탄성이_목록에_있다(self) -> None:
         assert "abaqus_viscoelastic" in {item.key for item in list_renderers()}
 
-    def test_OpenRadioss_점탄성은_없다(self) -> None:
-        """**LAW62 는 고무 초탄성 경로다.** 검증 못 하는 솔버 문법을 지어내지
-        않는다 — 65 도 같은 이유로 Abaqus 만 낸다."""
+    def test_Radioss_점탄성은_LAW62_가_아니라_LAW42_다(self) -> None:
+        """처음에는 Radioss 점탄성을 안 냈다 — **검증 못 하는 솔버 문법을 지어내지 않는다.**
+        LAW62 는 고무 초탄성(Ogden) 경로였고 그 칸을 대조할 길이 없었다.
+
+        2026-09-27 에 OpenRadioss 의 파서 형식(`matl42_Ogden.cfg`)과 계산 루틴(`sigeps42`)
+        으로 LAW42+Prony 를 대조했다 — μ 가 장기 전단탄성률이고 Gᵢ 가 더해진다. 그래서
+        생겼고, **LAW62 는 여전히 안 쓴다.**"""
+        import matcore.export.radioss  # noqa: F401  (렌더러 등록)
+
         keys = {item.key for item in list_renderers()}
-        assert not any("radioss" in key and "visco" in key for key in keys)
+        assert "openradioss_viscoelastic" in keys
+        assert (
+            "/MAT/LAW42"
+            in render(
+                "openradioss_viscoelastic",
+                card(),
+            ).text
+        )
 
     def test_탄소성_카드는_그대로다(self) -> None:
         """점탄성을 붙이면서 기존 경로가 안 깨져야 한다."""

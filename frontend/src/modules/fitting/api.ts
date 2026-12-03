@@ -16,6 +16,8 @@ export type FitPreviewRequest = components['schemas']['FitPreviewRequest']
 export type InheritedValue = components['schemas']['InheritedValueOut']
 export type FittedParameter = components['schemas']['FittedParameterOut']
 export type PropertyCard = components['schemas']['PropertyCardOut']
+export type PublishAsk = components['schemas']['PublishAskOut']
+export type CardRemark = components['schemas']['CardRemarkOut']
 /** 덱을 쓸 단위계. **목록은 서버가 준다** — 화면이 적어 두면 계가 늘 때 뒤처진다. */
 export type UnitSystem = components['schemas']['UnitSystemOut']
 export type UnitSystemCreate = components['schemas']['UnitSystemCreate']
@@ -23,10 +25,20 @@ export type UnitSystemBaseUnits = components['schemas']['UnitSystemBaseUnitsOut'
 export type PropertyCardSaveRequest = components['schemas']['PropertyCardSaveRequest']
 type PropertyCardUpdate = components['schemas']['PropertyCardUpdateRequest']
 export type ExportFormat = components['schemas']['ExportFormatOut']
+export type DeckLayout = components['schemas']['DeckLayoutOut']
+export type DeckLayoutValue = components['schemas']['DeckLayoutValueOut']
+export type PairedFormats = components['schemas']['PairedFormatsOut']
+export type BuiltinFormat = components['schemas']['BuiltinFormatOut']
 export type DeckReadiness = components['schemas']['DeckReadinessOut']
 export type ReadinessMissing = components['schemas']['ReadinessMissingOut']
 export type ResampleMethod = components['schemas']['ResampleMethodOut']
 export type BlockSpec = components['schemas']['BlockSpecOut']
+/** 표에서 만든 항목란 한 줄 — 고칠 수 있는 것(ADR 0033). */
+export type CardBlockDef = components['schemas']['CardBlockOut']
+export type CardBlockCreate = components['schemas']['CardBlockCreate']
+export type CardBlockUpdate = components['schemas']['CardBlockUpdate']
+/** 담는 값 하나, 또는 표의 열 하나. */
+export type CardSlot = components['schemas']['CardSlotIn']
 export type Produced = components['schemas']['CardValueOut']
 export type ViscoelasticCardSaveRequest =
   components['schemas']['ViscoelasticCardSaveRequest']
@@ -58,17 +70,23 @@ export interface CardQuery {
   status?: string
   /** 시험종류 key. **`none` 은 시험 없이 만든 카드**다(ADR 0016). */
   test_type_key?: string
-  /** 부서 id. `global` 은 전역 재료의 카드. */
+  /** 부서 id. `none` 은 소속 부서가 없는 재료의 카드. */
   owner?: string
   q?: string
+  /** 확정 요청이 와 있는 초안만(2026-10-16) — 큐가 아니라 거르기다. */
+  asked?: boolean
   limit?: number
   offset?: number
 }
 
 /** 시험 없이 만든 카드를 가리키는 값. 서버의 `NO_TEST` 와 같다. */
 export const NO_TEST = 'none'
-/** 전역 재료를 가리키는 값. 서버의 `GLOBAL_OWNER` 와 같다. */
-export const GLOBAL_OWNER = 'global'
+/**
+ * 소속 부서가 없는 재료를 가리키는 값. 서버의 `NO_OWNER` 와 같다.
+ *
+ * 전에는 `global`(「전역」)이었다 — 그 말을 다른 시스템이 「공식」 으로 읽어서 걷었다(ADR 0035).
+ */
+export const NO_OWNER = 'none'
 
 function search(query: CardQuery): string {
   const params = new URLSearchParams()
@@ -82,7 +100,7 @@ function search(query: CardQuery): string {
 export const fittingApi = {
   families: () => api.get<Family[]>('/fitting/families'),
 
-  /** 저장된 덱 정의. 내 부서 것 + 전역. */
+  /** 저장된 덱 정의 — 모든 부서의 것(ADR 0035). 줄마다 고칠 수 있는지(`access`)가 온다. */
   exportProfiles: () => api.get<ExportProfile[]>('/fitting/export-profiles'),
   createExportProfile: (payload: ExportProfileCreate) =>
     api.post<ExportProfile>('/fitting/export-profiles', payload),
@@ -90,6 +108,12 @@ export const fittingApi = {
     api.put<ExportProfile>(`/fitting/export-profiles/${key}`, payload),
   removeExportProfile: (key: string) =>
     api.delete<void>(`/fitting/export-profiles/${key}`),
+  /**
+   * 켜기 · 끄기만 — 정의는 안 건드린다. 꺼진 정의는 카드의 내보내기 메뉴에 안 선다.
+   * 정의판(기본 형식의 비상용 사본)은 코드판을 사용 중단하고 켠다(ADR 0038 · 0047).
+   */
+  setExportProfileActive: (key: string, isActive: boolean) =>
+    api.post<ExportProfile>(`/fitting/export-profiles/${key}/active`, { is_active: isActive }),
 
   /**
    * 예제 덱을 읽어 **정의 초안**을 만든다.
@@ -113,7 +137,8 @@ export const fittingApi = {
   /** 이 카드로 덱을 그릴 때 집히는 값·표 — 미리보기와 같은 덱, 같은 조회 규칙. */
   deckKeys: (cardId: string) => api.get<DeckKeys>(`/fitting/cards/${cardId}/deck-keys`),
 
-  previewDeck: (definition: unknown, cardId: string, units = 'si') =>
+  /** `units` 는 늘 받는다 — 화면이 기본을 적어 두면 서버 기본(ADR 0036)과 갈린다. */
+  previewDeck: (definition: unknown, cardId: string, units: string) =>
     api.post<DeckPreview>('/fitting/export-profiles/preview', {
       definition,
       card_id: cardId,
@@ -127,6 +152,19 @@ export const fittingApi = {
    * 더하는 값을 마이그레이션 0·화면 0 으로 만드는 자리다(D7).
    */
   blocks: () => api.get<BlockSpec[]>('/fitting/blocks'),
+
+  /**
+   * **화면에서 만든** 항목란만(ADR 0033). 위 `blocks` 는 내장까지 합친 목록이고,
+   * 이것은 고칠 수 있는 것만 — 관리 화면이 그 둘을 섞어 보이면 못 고치는 줄에
+   * 편집 단추가 뜬다.
+   */
+  blockDefinitions: () => api.get<CardBlockDef[]>('/fitting/block-definitions'),
+  createBlockDefinition: (payload: CardBlockCreate) =>
+    api.post<CardBlockDef>('/fitting/block-definitions', payload),
+  updateBlockDefinition: (id: string, payload: CardBlockUpdate) =>
+    api.patch<CardBlockDef>(`/fitting/block-definitions/${id}`, payload),
+  removeBlockDefinition: (id: string) =>
+    api.delete<void>(`/fitting/block-definitions/${id}`),
 
   /** 저장하지 않고 견줘 본다. `families` 를 비우면 등록된 식 전부. */
   preview: (body: FitPreviewRequest) => api.post<FitPreview>('/fitting/preview', body),
@@ -162,6 +200,17 @@ export const fittingApi = {
    */
   createViscoelastic: (body: ViscoelasticCardSaveRequest) =>
     api.post<PropertyCard>('/fitting/cards/viscoelastic', body),
+
+  /** 온도별 저장 탄성률 카드 — 점탄성 탭의 온도별 표 하나에서(2026-10-22). */
+  createDmaTemperature: (body: components['schemas']['DmaTemperatureCardSaveRequest']) =>
+    api.post<PropertyCard>('/fitting/cards/dma-temperature', body),
+
+  /** 같은 계산을 **만들지 않고** 본다 — 평균한 줄 · 근거 메모 · 시편마다의 곡선(2026-11-15). */
+  previewDmaTemperature: (body: components['schemas']['DmaTemperatureCardPreviewRequest']) =>
+    api.post<components['schemas']['DmaTemperaturePreviewOut']>(
+      '/fitting/cards/dma-temperature/preview',
+      body
+    ),
 
   /**
    * 속도별 묶음(`tensile.rate_family`)에서 속도 의존 소성 카드를 만든다.
@@ -230,6 +279,24 @@ export const fittingApi = {
   publish: (id: string) => api.post<PropertyCard>(`/fitting/cards/${id}/publish`, {}),
 
   /**
+   * 초안의 확정을 자료 관리자에게 **부탁한다**(2026-10-15). 상태는 그대로 초안이고, 카드에
+   * 「확정 요청」 코멘트가 붙는다. 같은 카드는 하루에 한 번.
+   */
+  requestPublish: (id: string, note?: string) =>
+    api.post<PublishAsk>(`/fitting/cards/${id}/request-publish`, { note: note ?? null }),
+
+  /**
+   * 카드에 **코멘트를 남긴다**(2026-10-16) — 확정하지 않는 사유 · 검토 의견. 볼 수 있는 사람
+   * 누구나, 확정 카드에도. 카드를 만든 사람과 확정을 부탁한 사람에게 알림이 간다.
+   */
+  addRemark: (id: string, comment: string) =>
+    api.post<CardRemark>(`/fitting/cards/${id}/remarks`, { comment }),
+
+  /** 사람이 남긴 코멘트만, 남긴 사람이나 자료 관리자가 지운다. */
+  removeRemark: (id: string, remarkId: string) =>
+    api.delete<void>(`/fitting/cards/${id}/remarks/${remarkId}`),
+
+  /**
    * 사용 중지한 카드를 **초안으로** 되살린다. 부서 관리자만.
    *
    * 확정으로 바로 안 돌아가는 이유: 틀려서 중지한 카드가 확정 상태로 되살아나면
@@ -245,6 +312,13 @@ export const fittingApi = {
 
   /** 솔버 목록. **화면이 손으로 적지 않는다** — 새 솔버가 붙으면 따라온다. */
   formats: () => api.get<ExportFormat[]>('/fitting/formats'),
+
+  /** 기본 제공 형식 전부 — **멈춘 것도** 사연과 함께(ADR 0037). `formats` 는 멈춘 것을 뺀다. */
+  builtinFormats: () => api.get<BuiltinFormat[]>('/fitting/builtin-formats'),
+  /** 기본 형식을 내린다 — 시스템 관리자. 고쳐 배포할 때까지 메뉴·카드·내려받기에서 빠진다. */
+  holdFormat: (key: string, reason: string) =>
+    api.put<BuiltinFormat>(`/fitting/builtin-formats/${key}/hold`, { reason }),
+  releaseFormat: (key: string) => api.delete<void>(`/fitting/builtin-formats/${key}/hold`),
 
   /** 이 재료로 어느 형식이 나오나 · 왜 안 나오나 · 어디서 채우나 — 판정은 내보내기와 같다. */
   deckReadiness: (materialId: string) =>
@@ -279,11 +353,58 @@ export const fittingApi = {
    * 답을 낸다. 서버도 같은 이름을 붙이지만 이 함수가 이름을 정하므로 여기서도
    * 적어야 한다.
    */
-  download: (id: string, format: ExportFormat, label: string, system: UnitSystem) =>
+  download: (
+    id: string,
+    format: ExportFormat,
+    label: string,
+    system: UnitSystem,
+    withCard?: string,
+    /** 추정 파단 변형률을 파단 칸에 넣는다(ADR 0059 후속) — 미리보기와 같은 값을 넘긴다. */
+    failFromElongation = false
+  ) =>
     downloadFile(
-      `/fitting/cards/${id}/export?format=${format.key}&units=${system.key}`,
-      `${filename(label)}_${system.key}.${format.extension}`
+      `/fitting/cards/${id}/export?format=${format.key}&units=${system.key}` +
+        (withCard ? `&with_card=${withCard}` : '') +
+        (failFromElongation ? '&fail_from_elongation=true' : ''),
+      // **형식이 단위를 정해 두었으면 그 계다**(AEDT · CST · Zemax — SI). 서버가 그 계로 내는데
+      // 이름이 고른 계를 말하면, 받은 사람은 이름을 믿는다.
+      `${filename(label)}_${format.fixed_units ?? system.key}.${format.extension}`
     ),
+
+  /**
+   * 1요소 검증 모델(ZIP) — 이 카드의 재료 덱을 1요소 인장 모델에 끼우고 기대 응답을 함께
+   * 낸다(2026-10-12). **늘 mm·N·tonne · 재료 번호 1** 이라 고른 계를 넘기지 않는다.
+   */
+  downloadVerify: (id: string, format: ExportFormat, label: string, withCard?: string) =>
+    downloadFile(
+      `/fitting/cards/${id}/export/verify?format=${format.key}` +
+        (withCard ? `&with_card=${withCard}` : ''),
+      `${filename(label)}_verify_mm_n_tonne.zip`
+    ),
+
+  /**
+   * 덱을 **내려받기 전에** 본다 — 어느 줄 몇째 칸에 카드의 어느 값이 가나와 덱 그대로의
+   * 미리보기(2026-10-04). 못 내는 형식도 200 이다(`ok=false` · `error`).
+   */
+  layout: (
+    id: string,
+    format: ExportFormat,
+    system: UnitSystem,
+    withCard?: string,
+    failFromElongation = false
+  ) =>
+    api.get<DeckLayout>(
+      `/fitting/cards/${id}/export/layout?format=${format.key}&units=${system.key}` +
+        (withCard ? `&with_card=${withCard}` : '') +
+        (failFromElongation ? '&fail_from_elongation=true' : '')
+    ),
+
+  /**
+   * 짝 카드와 합치면 **새로** 낼 수 있게 되는 형식(ADR 0037). 이방성(r값) 카드는 혼자서는 Hill
+   * 형식을 못 낸다 — 경화 곡선·탄성이 MD 카드에 있다. 판정은 서버가 렌더와 같은 규칙으로 한다.
+   */
+  pairedFormats: (id: string, withCard: string) =>
+    api.get<PairedFormats>(`/fitting/cards/${id}/paired-formats?with_card=${withCard}`),
 
   /**
    * 고른 카드를 **한 묶음으로** 내려받는다 — 덱 + manifest + 체크섬(ADR 0024 ②).
@@ -297,7 +418,7 @@ export const fittingApi = {
       '/fitting/cards/bundle',
       { card_ids: ids, format: format.key, units: system.key },
       // 서버도 같은 이름을 붙인다. 낱장 내보내기와 같은 규약이라 여기서도 적는다.
-      `matnexus_cards_${format.key}_${system.key}.zip`
+      `matnexus_cards_${format.key}_${format.fixed_units ?? system.key}.zip`
     ),
 }
 

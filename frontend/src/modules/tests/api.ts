@@ -64,6 +64,12 @@ export interface ProfileDefinition {
      * 규칙이 없으면 자동 등록을 안 한다 — 점탄성 화면에서 손으로 가져온다.
      */
     master_curve?: { pattern?: string; unit?: string }
+    /**
+     * 온도 **램프** 곡선을 준등온 구간으로 나눈다(2026-10-20) — HITACHI DMA 7100 처럼 온도를
+     * 올리며 주파수를 번갈아 재는 파일. `step_k` 폭(°C 의 배수 가운데)으로 묶고 구간마다
+     * 주파수별 평균을 낸다. 없으면 나누지 않는다.
+     */
+    split?: { by?: string; step_k?: number }
   }
   /** 열 규칙. **셋이 한 벌이다.**
    *
@@ -131,7 +137,11 @@ export interface RunQuery extends Record<string, unknown> {
   workspace?: string
   specimen_id?: string
   material_id?: string
+  /** 측정 의뢰 id — 그 의뢰의 항목에 붙은 시험만(의뢰 상세의 「이 의뢰의 시험」). */
+  commission?: string
   status?: 'uploaded' | 'parsing' | 'parsed' | 'failed' | 'imported'
+  /** 읽힌 시험만 — 완료(parsed)와 표로 입력(imported). 서버가 함께 거른다. */
+  readable?: boolean
   /**
    * 채택된 처리 결과가 있는가. **"올렸는데 아직 아무것도 안 한 것"** 을 세려면
    * `false`. 목록을 받아 화면이 세면 상한에 걸린 순간 숫자가 조용히 틀린다.
@@ -165,6 +175,10 @@ export interface UploadInput {
   /** 어느 사업부가 낸 시험인가. 부서(권한)와 다른 축이다. */
   division?: string
   note?: string
+  /** 읽을 형식(프로파일) key. 비우면 서버가 지문으로 자동으로 고른다(2026-10-20). */
+  profileKey?: string
+  /** 곡선 출처(ADR 0096) — 비우면 실측. */
+  curveOrigin?: string
 }
 
 export const testsApi = {
@@ -244,7 +258,7 @@ export const testsApi = {
     return api.postForm<ProfileTry>('/formats/try', form)
   },
 
-  createFormat: (payload: FormatSave & { key: string; owner_workspace_slug: string | null }) =>
+  createFormat: (payload: FormatSave & { key?: string; owner_workspace_slug: string | null }) =>
     api.post<FormatProfile>('/formats', payload),
   updateFormat: (key: string, payload: FormatSave) =>
     api.put<FormatProfile>(`/formats/${key}`, payload),
@@ -261,6 +275,12 @@ export const testsApi = {
 
   runs: (query: RunQuery = {}) => api.get<TestRunPage>(`/test-runs${search(query)}`),
   run: (id: string) => api.get<TestRunDetail>(`/test-runs/${id}`),
+  /**
+   * **물성 사용 보류**를 건다 · 푼다(2026-11-14, VOC 60) — 자료 관리자만. 걸리면 채택 · 카드에 못
+   * 쓰고 통계에서 빠진다. 사유가 곧 상태다.
+   */
+  hold: (id: string, reason: string) => api.post<TestRun>(`/test-runs/${id}/hold`, { reason }),
+  release: (id: string) => api.delete<TestRun>(`/test-runs/${id}/hold`),
   remove: (id: string) => api.delete<void>(`/test-runs/${id}`),
 
   /**
@@ -363,6 +383,8 @@ export const testsApi = {
     instrument,
     division,
     note,
+    profileKey,
+    curveOrigin,
   }: UploadInput) => {
     const form = new FormData()
     form.set('specimen_id', specimenId)
@@ -373,6 +395,8 @@ export const testsApi = {
     if (instrument) form.set('instrument', instrument)
     if (division) form.set('division', division)
     if (note) form.set('note', note)
+    if (profileKey) form.set('profile_key', profileKey)
+    if (curveOrigin && curveOrigin !== 'measured') form.set('curve_origin', curveOrigin)
     form.set('file', file)
     return api.postForm<TestRun>('/test-runs', form)
   },

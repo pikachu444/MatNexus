@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from sqlalchemy import select
@@ -40,9 +41,18 @@ def curves_of(db: Session, run_id: object) -> list[Curve]:
     이름의 slug 이고 `raw` 는 아예 없다 — `raw` 만 찾던 화면들이 저장된 곡선을
     하나도 못 봤다. `raw` 를 맨 앞에 두어 표가 하나뿐인 파일에서 예전과 같은
     것이 기본이 되게 한다.
+
+    **측정 곡선이 장비가 계산한 곡선(`derived`)보다 앞이다**(2026-10-22) — 시험 모듈의
+    `curves_of` 와 같은 차례. 키 글자순만 보면 `TTS - master curve` 같은 계산 곡선이 처리의
+    기본 곡선이 될 수 있었다.
     """
     rows = list(db.scalars(select(Curve).where(Curve.test_run_id == run_id)))
-    return sorted(rows, key=lambda c: (c.key != RAW_CURVE, c.key))
+    return sorted(rows, key=curve_order)
+
+
+def curve_order(curve: Curve) -> tuple[bool, bool, str]:
+    """처리의 곡선 차례 — 측정 곡선 먼저, `raw` 먼저, 그다음 키 차례."""
+    return (curve.kind != "measured", curve.key != RAW_CURVE, curve.key)
 
 
 def channel_units(db: Session, test_type_id: object) -> dict[str, str]:
@@ -198,12 +208,12 @@ def declared_scalars(db: Session, run: TestRun) -> list[processing.Scalar]:
 
     given: list[processing.Scalar] = []
     keys = declared_keys(db)
+    temperature_k = run_temperature_k(run)
     for row in material.declared_properties or []:
         found = keys.get(str(row.get("item")))
         if found is None:
             continue
         key, si_unit = found.key, found.si_unit
-        # **대푯값은 첫 점이다.** 온도를 타는 값이면 가장 낮은 온도(대개 상온)다.
         points = [
             point
             for point in (row.get("points") or [])
@@ -211,15 +221,65 @@ def declared_scalars(db: Session, run: TestRun) -> list[processing.Scalar]:
         ]
         if not points:
             continue
+        # **시험 온도에 가장 가까운 점**(2026-11-28 전반 점검). 전에는 첫 점(가장 낮은
+        # 온도)이라 23 · 80 ℃ 로 적은 재료의 80 ℃ 시험에 23 ℃ 의 E 가 들어가 0.2 % 항복 ·
+        # 진소성변형률 · 덱까지 경고 없이 틀렸다. 온도가 여럿이면 어느 온도 값인지 라벨에
+        # 적는다.
+        point = nearest_point(points, temperature_k)
+        label = f"재료에 적은 {row.get('item')}"
+        if len(points) > 1:
+            celsius = float(point.get("temperature_k") or ROOM_K) - 273.15
+            label += f" ({celsius:g} ℃ 값)"
         given.append(
-            processing.Scalar(
-                f"declared_{key}",
-                f"재료에 적은 {row.get('item')}",
-                float(points[0]["value_si"]),
-                si_unit,
-            )
+            processing.Scalar(f"declared_{key}", label, float(point["value_si"]), si_unit)
         )
     return given
+
+
+#: 시험 온도를 안 적은 시험은 상온으로 본다 — 선언 점의 온도를 안 적은 것도 같다.
+ROOM_K = 293.15
+
+
+def run_temperature_k(run: TestRun) -> float:
+    """시험 조건의 온도(K). 안 적었으면 상온."""
+    temperature = (run.conditions or {}).get("temperature")
+    return float(temperature) if isinstance(temperature, int | float) else ROOM_K
+
+
+def nearest_point(
+    points: Sequence[Mapping[str, Any]], temperature_k: float
+) -> Mapping[str, Any]:
+    """선언 점 가운데 **시험 온도에 가장 가까운** 것 — 같으면 앞의 것(낮은 온도). 빈 목록은
+    부르는 쪽이 거른다."""
+    return min(
+        points,
+        key=lambda one: abs(float(one.get("temperature_k") or ROOM_K) - temperature_k),
+    )
+
+
+def measures_shear_channels(db: Session, run: TestRun) -> bool:
+    """이 시험이 **전단 탄성률 채널**(G′)로 쟀는가 — 측정 곡선에 G′ 가 있고 E′ 는 없다.
+
+    변형 모드 조건(`deformation_mode`)은 DMA 에만 있다. 레오미터 진동처럼 채널 이름부터 G 인
+    시험은 조건을 안 적어도 G 다(2026-10-20).
+
+    **판정은 곡선에 실제로 든 채널로 한다.** 점탄성 화면(`viscoelastic.services.sweeps_of`)이
+    곡선마다 열을 보고 E/G 를 고르므로 같은 근거여야 한다. 처음에는 시험 종류의 채널 정의를
+    봤다 — 종류가 두 계열을 다 선언하고 파일이 G′ 로 매핑되면 화면은 「G′ 로 잰 곡선」 이라
+    말하고 카드는 E 로 담아, 덱이 2(1+ν) 로 한 번 더 나눴다(2026-10-20 검토). 채널 목록이 비어
+    있는 옛 곡선만 종류 정의로 본다.
+    """
+    present: set[str] = set()
+    for curve in curves_of(db, run.id):
+        if curve.kind == "measured":
+            present.update(curve.channels or [])
+    if not present:
+        present = set(
+            db.scalars(
+                select(TestChannel.key).where(TestChannel.test_type_id == run.test_type_id)
+            )
+        )
+    return "shear_storage_modulus" in present and "storage_modulus" not in present
 
 
 def specimen_scalars(db: Session, run: TestRun) -> list[processing.Scalar]:
@@ -267,6 +327,44 @@ def specimen_scalars(db: Session, run: TestRun) -> list[processing.Scalar]:
     if area:
         given.append(processing.Scalar("specimen_area", "시편 초기 단면적", area, "m2"))
     return given
+
+
+#: 치수 출처 → 사람이 읽는 말. `specimen_size.Size.source` 와 같은 이름이다.
+SIZE_SOURCES = {
+    "run": "이 시험 파일",
+    "measured": "시편 실측",
+    "nominal": "규격 공칭",
+    "material": "재료 스펙",
+}
+
+
+def specimen_provenance(db: Session, run: TestRun) -> str | None:
+    """처리가 쓴 시편 치수와 **그 출처** 한 줄 — 없으면 `None`.
+
+    2026-11-14(VOC 56): 파일 헤더에 실측 폭 · 두께가 있는데 옛 시험이라 시험에 안 담겨,
+    처리가 규격 공칭(폭 12.5 · 두께 1.0 mm)으로 응력을 냈다. 결과에는 단면적 숫자만 남아 어느
+    값으로 냈는지 나중에 답할 수 없었다. 결과는 불변이라, 그때 쓴 치수를 그 자리에 적는다.
+    """
+    specimen = db.get(Specimen, run.specimen_id)
+    if specimen is None:
+        return None
+    sizes = specimen_size.sizes_of(db, specimen, run.dimensions or {})
+    if not sizes.items:
+        return None
+    parts = []
+    for item in sizes.items:
+        # 규격이 없는 시편은 칸 이름이 키 그대로다(`thickness`) — 옛 셋은 우리말 이름을 안다.
+        label = (
+            specimen_size.LEGACY_LABELS.get(item.key, item.label)
+            if (item.label == item.key)
+            else item.label
+        )
+        where = SIZE_SOURCES.get(item.source, item.source)
+        if item.si_unit == "m":
+            parts.append(f"{label} {item.value * 1000:.4g} mm({where})")
+        else:
+            parts.append(f"{label} {item.value:.4g} {item.si_unit}({where})")
+    return "쓴 시편 치수: " + " · ".join(parts)
 
 
 def condition_scalars(db: Session, run: TestRun) -> list[processing.Scalar]:
@@ -466,3 +564,40 @@ def instrument_dimensions(
                 found[field.key] = metres
                 break
     return found
+
+
+def unread_dimensions(
+    metadata: Mapping[str, object], fields: Sequence[Field] = ()
+) -> list[str]:
+    """파일에 치수가 **있는데 못 읽은** 칸 — `"두께 '0.986'(단위 없음)"` 처럼.
+
+    `instrument_dimensions` 는 단위를 모르면 포기한다(1000배 틀린 시편보다 낫다). 그런데 말없이
+    포기하면 처리는 규격 공칭으로 응력을 내고, 사람은 파일 값으로 낸 줄 안다(VOC 56). 그래서
+    못 읽은 것은 읽기 경고로 남긴다.
+    """
+    found = instrument_dimensions(metadata, fields)
+    known = list(fields) or [
+        Field(
+            key=key,
+            label=specimen_size.LEGACY_LABELS.get(key, key),
+            dimension="length",
+            si_unit="m",
+            is_required=False,
+            help=None,
+            inherited=False,
+        )
+        for key in DIMENSION_ALIASES
+    ]
+    missed: list[str] = []
+    for field in known:
+        if field.kind != "number" or field.key in found:
+            continue
+        for alias in _candidates(field):
+            raw = metadata.get(alias)
+            if raw is None or not str(raw).strip():
+                continue
+            unit = str(metadata.get(f"{alias}_unit") or "").strip()
+            why = f"단위 {unit}" if unit else "단위 없음"
+            missed.append(f"{field.label} '{str(raw).strip()}'({why})")
+            break
+    return missed

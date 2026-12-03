@@ -39,6 +39,8 @@ SECC = {
     "grade": "SECC",
     "details": "MDOI",
     "spec_thickness": 1.0,
+    # 화면처럼 **단위를 적어 보낸다** — API 는 단위 없는 값을 SI(m)로 읽는다(2026-09-24).
+    "spec_thickness_unit": "mm",
 }
 
 
@@ -68,7 +70,12 @@ class TestNaming:
         """
         preview = client.post(
             "/api/materials/preview-name",
-            json={"grade": "SECC", "details": "MDOI", "spec_thickness": 1.0},
+            json={
+                "grade": "SECC",
+                "details": "MDOI",
+                "spec_thickness": 1.0,
+                "spec_thickness_unit": "mm",
+            },
             headers=admin_headers,
         )
         assert preview.status_code == 200, preview.text
@@ -79,7 +86,12 @@ class TestNaming:
 
         again = client.post(
             "/api/materials/preview-name",
-            json={"grade": "SECC", "details": "MDOI", "spec_thickness": 1.0},
+            json={
+                "grade": "SECC",
+                "details": "MDOI",
+                "spec_thickness": 1.0,
+                "spec_thickness_unit": "mm",
+            },
             headers=admin_headers,
         )
         assert again.json()["taken"] is True  # 등록 버튼을 누르기 전에 알려 준다
@@ -103,46 +115,53 @@ class TestNaming:
 
 
 class TestUnits:
-    def test_mm_로_넣고_mm_로_받는다(
+    def test_mm_로_넣으면_SI_로_받는다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str]
     ) -> None:
+        """**REST 는 SI 다**(2026-09-24). 화면은 mm 로 받아 mm 를 적어 보내고, 받은 SI 를 mm
+        로 바꿔 보인다 — 표시는 화면의 일이다."""
         material = _create_material(client, admin_headers, spec_thickness=0.45)
-        assert material["spec_thickness"] == 0.45
-        assert material["spec_thickness_unit"] == "mm"
+        assert material["spec_thickness"] == pytest.approx(0.00045)
+        assert material["spec_thickness_unit"] == "m"
 
         stored = db.scalar(select(Material).where(Material.id == material["id"]))
         assert stored is not None
         assert stored.spec_thickness_m == 0.00045  # 저장은 SI
-        # 밀도도 입력 단위를 함께 적는다 — 값만 저장하면 나중에 kg/m³ 인지
-        # tonne/mm³ 인지 알 수 없다(기존 앱이 후자로 저장해 겪은 일이다).
-        assert stored.input_units == {"spec_thickness": "mm", "density": "tonne/mm3"}
+        # 넣은 단위를 함께 적는다 — 값만 저장하면 나중에 어느 단위로 적었는지 알 수 없다
+        # (기존 앱이 밀도를 tonne/mm³ 로 저장해 겪은 일이다). 밀도는 안 적었으니 기본(SI)이다.
+        assert stored.input_units == {"spec_thickness": "mm", "density": "kg/m3"}
 
-    def test_밀도는_CAE_단위로_주고받고_SI_로_저장한다(
+    def test_밀도는_화면_단위로_넣어도_SI_로_주고_SI_로_저장한다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str]
     ) -> None:
-        """화면이 `7.85e-9` 을 받고 DB 는 `7850` 을 갖는다(v1.88.0).
+        """화면이 `7.85e-9`(tonne/mm³)를 적어 보내고, API 는 `7850`(kg/m³)을 준다.
 
-        **바뀐 것은 사람이 보는 단위뿐이다.** 저장까지 솔버 단위로 옮기면 다른
-        솔버를 붙일 때 어디서 변환이 일어났는지 추적할 수 없다 — `matcore/units`
-        첫 문단이 기존 앱에서 겪은 일로 적어 둔 것이다.
+        **바뀐 것은 사람이 보는 단위뿐이다**(v1.88.0) — 저장까지 솔버 단위로 옮기면 다른
+        솔버를 붙일 때 어디서 변환이 일어났는지 추적할 수 없다(`matcore/units` 첫 문단).
+        응답도 SI 다(2026-09-24) — 표시 단위로 내던 때는 한 응답 안에서 밀도만 tonne/mm3
+        였다(ADR 0036).
         """
-        material = _create_material(client, admin_headers, density=7.85e-9)
-        assert material["density_unit"] == "tonne/mm3"
-        assert material["density"] == pytest.approx(7.85e-9)
+        material = _create_material(
+            client, admin_headers, density=7.85e-9, density_unit="tonne/mm3"
+        )
+        assert material["density_unit"] == "kg/m3"
+        assert material["density"] == pytest.approx(7850.0)
 
         stored = db.scalar(select(Material).where(Material.id == material["id"]))
         assert stored is not None
         assert stored.density_si == pytest.approx(7850.0)
 
-    def test_어느_단위로_넣었든_늘_표시_단위로_준다(
+    def test_어느_단위로_넣었든_늘_SI_로_준다(
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
-        """API 로 kg/m3 로 넣은 재료가 「7850 kg/m3」 로, 화면에서 넣은 재료가
-        「7.85e-9 tonne/mm3」 로 한 목록에 섞여 보였다(2026-09-05). 넣은 단위는
-        `input_units` 에 남고, 응답은 늘 표시 단위다."""
-        material = _create_material(client, admin_headers, density=7850, density_unit="kg/m3")
-        assert material["density_unit"] == "tonne/mm3"
-        assert material["density"] == pytest.approx(7.85e-9)
+        """넣은 단위를 되돌려 주던 때는 한 목록에 「7850 kg/m3」 과 「7.85e-9 tonne/mm3」 이
+        섞였다(2026-09-05). 넣은 단위는 `input_units` 에 남고, 응답은 늘 SI 다 — 재료도
+        시료도."""
+        material = _create_material(
+            client, admin_headers, density=7.85e-9, density_unit="tonne/mm3"
+        )
+        assert material["density_unit"] == "kg/m3"
+        assert material["density"] == pytest.approx(7850.0)
 
         sample = client.post(
             f"/api/materials/{material['id']}/samples",
@@ -150,22 +169,88 @@ class TestUnits:
             headers=admin_headers,
         )
         assert sample.status_code == 201, sample.text
-        assert sample.json()["density_unit"] == "tonne/mm3"
-        assert sample.json()["density"] == pytest.approx(7.9e-9)
+        assert sample.json()["density_unit"] == "kg/m3"
+        assert sample.json()["density"] == pytest.approx(7900.0)
 
-    def test_단위_없이_고친_값은_표시_단위로_읽는다(
+    def test_밀도_칸은_하나다(self, client: TestClient, admin_headers: dict[str, str]) -> None:
+        """`density` 가 표시값이던 때는 SI 칸(`density_si`)을 곁에 뒀다(같은 날 오전). 응답이
+        SI 가 되며 **같은 값이 두 칸**이 되어 걷었다 — 칸이 둘이면 받는 쪽이 어느 것을 읽을지
+        다시 고른다. 내보내기 파일에는 남는다(거기서 `density` 는 고른 계다)."""
+        material = _create_material(client, admin_headers, density=2680)
+        assert material["density"] == pytest.approx(2680.0)
+        assert "density_si" not in material
+        listed = client.get("/api/materials", headers=admin_headers).json()
+        row = next(one for one in listed["items"] if one["id"] == material["id"])
+        assert row["density"] == pytest.approx(2680.0) and "density_si" not in row
+
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples",
+            json={"lot_no": "L1", "density": 2.7, "density_unit": "g/cm3"},
+            headers=admin_headers,
+        )
+        assert sample.status_code == 201, sample.text
+        assert sample.json()["density"] == pytest.approx(2700.0)
+        assert "density_si" not in sample.json()
+
+        # 밀도를 안 적었으면 비어 있다 — 0 이 아니다.
+        bare = _create_material(client, admin_headers, grade="SPCC")
+        assert bare["density"] is None
+
+    def test_읽은_값을_단위_없이_되보내면_제_숫자가_돌아온다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str]
     ) -> None:
-        """응답이 표시 단위이므로, 그 값을 보고 단위 없이 되보낸 것도 표시 단위다 —
-        넣었던 단위(kg/m3)로 읽으면 화면에서 본 7.85e-9 가 kg/m3 로 저장된다."""
-        material = _create_material(client, admin_headers, density=7850, density_unit="kg/m3")
-        changed = client.patch(
-            f"/api/materials/{material['id']}", json={"density": 7.8e-9}, headers=admin_headers
+        """**단위 없는 값은 응답과 같은 SI 로 읽는다.** 응답이 표시 단위이던 때는 표시 단위로
+        읽었다 — 같은 규칙이다. 읽은 값을 고치지 않고 되보냈는데 값이 바뀌면, 그 쪽은 틀린 것을
+        알 길이 없다."""
+        material = _create_material(
+            client, admin_headers, density=7.85e-9, density_unit="tonne/mm3"
         )
-        assert changed.status_code == 200, changed.text
+        back = client.patch(
+            f"/api/materials/{material['id']}",
+            json={
+                "density": material["density"],
+                "spec_thickness": material["spec_thickness"],
+            },
+            headers=admin_headers,
+        )
+        assert back.status_code == 200, back.text
+        assert back.json()["density"] == pytest.approx(material["density"])
+        assert back.json()["spec_thickness"] == pytest.approx(material["spec_thickness"])
         stored = db.scalar(select(Material).where(Material.id == material["id"]))
         assert stored is not None
-        assert stored.density_si == pytest.approx(7800.0)
+        assert stored.density_si == pytest.approx(7850.0)
+        assert stored.spec_thickness_m == pytest.approx(0.001)
+
+    def test_말이_안_되는_밀도는_단위를_짚어_거절한다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """화면 값(7.85e-9)을 단위 없이 보내면 7.85e-9 kg/m³ 가 되고, 7850 을 tonne/mm3 로 적어
+        보내면 7.85e15 가 된다 — 둘 다 오류 없이 저장되던 자리다. 카드와 같은 울타리
+        (0.5~50,000 kg/m³)가 막고, 무엇을 적으면 되는지 말한다. 시료도 같다."""
+        naked = client.post(
+            "/api/materials", json={**SECC, "density": 7.85e-9}, headers=admin_headers
+        )
+        assert naked.status_code == 422
+        error = naked.json()["error"]
+        assert error["code"] == "MNX-MATERIALS-0037"
+        assert "tonne/mm3" in error["message"]
+
+        swapped = client.post(
+            "/api/materials",
+            json={**SECC, "density": 7850, "density_unit": "tonne/mm3"},
+            headers=admin_headers,
+        )
+        assert swapped.status_code == 422
+        assert swapped.json()["error"]["code"] == "MNX-MATERIALS-0037"
+
+        material = _create_material(client, admin_headers)
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples",
+            json={"lot_no": "L9", "density": 7.85e-9},
+            headers=admin_headers,
+        )
+        assert sample.status_code == 422
+        assert sample.json()["error"]["code"] == "MNX-MATERIALS-0037"
 
     def test_모르는_단위는_거절한다(
         self, client: TestClient, admin_headers: dict[str, str]
@@ -244,6 +329,156 @@ class TestUnits:
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "MNX-MATERIALS-0028"
 
+    def _specimen(
+        self, client: TestClient, headers: dict[str, str], **body: object
+    ) -> dict[str, Any]:
+        # 부를 때마다 재료를 새로 만든다 — 이름이 겹치지 않게 등급을 달리한다.
+        material = _create_material(client, headers, grade=f"S{uuid.uuid4().hex[:6]}")
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=headers
+        ).json()
+        made = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD", **body},
+            headers=headers,
+        )
+        assert made.status_code == 201, made.text
+        created: dict[str, Any] = made.json()
+        return created
+
+    def test_시편_치수도_SI_로_준다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """재료의 두께와 같다(2026-09-24). 넣은 단위를 되돌려 주던 때는 한 목록에 mm 로 넣은
+        시편과 m 로 넣은 시편이 섞여 나왔다 — 넣은 단위는 `input_units` 에만 남는다."""
+        specimen = self._specimen(
+            client,
+            admin_headers,
+            thickness=1.2,
+            width=12.5,
+            gauge_length=50,
+            length_unit="mm",
+        )
+        assert specimen["length_unit"] == "m"
+        assert specimen["thickness"] == pytest.approx(0.0012)
+        assert specimen["width"] == pytest.approx(0.0125)
+        assert specimen["gauge_length"] == pytest.approx(0.05)
+
+        # 평면 목록도 같은 계다 — 한 모양(`_specimen_out`)을 거친다.
+        listed = client.get(
+            "/api/specimens", params={"q": specimen["record_name"]}, headers=admin_headers
+        ).json()
+        row = next(one for one in listed["items"] if one["id"] == specimen["id"])
+        assert row["thickness"] == pytest.approx(0.0012) and row["length_unit"] == "m"
+
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        assert stored.thickness_m == pytest.approx(0.0012)
+        assert stored.input_units == {"length": "mm"}
+
+    def test_시편도_읽은_값을_단위_없이_되보내면_제_숫자가_돌아온다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """재료와 같은 규칙 — 단위 없는 치수는 응답과 같은 SI(m) 로 읽는다. 전에는 넣었던
+        단위로 읽었고, 그때는 응답도 그 단위였다."""
+        specimen = self._specimen(
+            client, admin_headers, thickness=1.2, width=12.5, length_unit="mm"
+        )
+        back = client.patch(
+            f"/api/specimens/{specimen['id']}",
+            json={"thickness": specimen["thickness"], "width": specimen["width"]},
+            headers=admin_headers,
+        )
+        assert back.status_code == 200, back.text
+        assert back.json()["specimen"]["thickness"] == pytest.approx(specimen["thickness"])
+        assert back.json()["specimen"]["width"] == pytest.approx(specimen["width"])
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        db.refresh(stored)
+        assert stored.thickness_m == pytest.approx(0.0012)
+        assert stored.width_m == pytest.approx(0.0125)
+
+    def test_치수를_안_건드리면_넣은_단위_기록도_그대로다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """메모만 고쳤는데 「m 로 넣었다」 가 적히면 역추적할 기록이 거짓이 된다."""
+        specimen = self._specimen(client, admin_headers, thickness=1.2, length_unit="mm")
+        noted = client.patch(
+            f"/api/specimens/{specimen['id']}",
+            json={"note": "모서리 버 제거"},
+            headers=admin_headers,
+        )
+        assert noted.status_code == 200, noted.text
+        stored = db.get(Specimen, uuid.UUID(specimen["id"]))
+        assert stored is not None
+        db.refresh(stored)
+        assert stored.input_units == {"length": "mm"}
+
+    def test_1_m_를_넘는_시편_치수는_단위를_짚어_거절한다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """mm 로 적은 값을 단위 없이 보내면 1000배다 — 폭 12.5 가 12.5 m. 오류 없이 저장되던
+        자리라 거절하면서 무엇을 적으면 되는지 말한다. 고칠 때도, 여럿을 한꺼번에 만들 때도
+        같은 함수를 거친다."""
+        material = _create_material(client, admin_headers)
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=admin_headers
+        ).json()
+        naked = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD", "thickness": 0.8, "width": 12.5, "gauge_length": 50},
+            headers=admin_headers,
+        )
+        assert naked.status_code == 422
+        error = naked.json()["error"]
+        assert error["code"] == "MNX-MATERIALS-0038"
+        assert "length_unit" in error["message"] and "'mm'" in error["message"]
+
+        specimen = self._specimen(client, admin_headers, width=12.5, length_unit="mm")
+        patched = client.patch(
+            f"/api/specimens/{specimen['id']}", json={"width": 12.5}, headers=admin_headers
+        )
+        assert patched.status_code == 422
+        assert patched.json()["error"]["code"] == "MNX-MATERIALS-0038"
+
+        # 필름 두께(µm)는 작은 값이 정상이다 — 아래쪽은 막지 않는다.
+        film = self._specimen(client, admin_headers, thickness=25, length_unit="um")
+        assert film["thickness"] == pytest.approx(25e-6)
+
+    def test_값_출처도_SI_로_준다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """「값 출처」 패널(`property-sources`)도 재료·시편 응답과 같은 계다. 전에는 서버가
+        표시 단위(mm · tonne/mm3)로 바꿔 `display_unit` 과 함께 줬다 — 한 화면에 SI 응답과
+        표시 단위 응답이 섞여 있었다."""
+        material = _create_material(
+            client, admin_headers, density=7.85e-9, density_unit="tonne/mm3"
+        )
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=admin_headers
+        ).json()
+        for thickness in (1.0, 1.2):
+            made = client.post(
+                f"/api/samples/{sample['id']}/specimens",
+                json={"orientation": "MD", "thickness": thickness, "length_unit": "mm"},
+                headers=admin_headers,
+            )
+            assert made.status_code == 201, made.text
+
+        found = client.get(
+            f"/api/materials/{material['id']}/property-sources", headers=admin_headers
+        )
+        assert found.status_code == 200, found.text
+        rows = {row["key"]: row for row in found.json()["rows"]}
+        assert rows["spec_thickness"]["value"] == pytest.approx(0.001)
+        assert rows["spec_thickness"]["si_unit"] == "m"
+        assert rows["specimen_thickness"]["value"] == pytest.approx(0.0011)
+        assert rows["specimen_thickness"]["si_unit"] == "m"
+        assert rows["density"]["value"] == pytest.approx(7850.0)
+        assert rows["density"]["si_unit"] == "kg/m3"
+        assert rows["poisson_ratio"]["si_unit"] == ""
+        assert "display_unit" not in rows["density"]
+
 
 class TestHierarchy:
     def test_계층_이름이_이어진다(
@@ -267,12 +502,13 @@ class TestHierarchy:
 
         specimen = client.post(
             f"/api/samples/{first.json()['id']}/specimens",
-            json={"orientation": "MD", "thickness": 1.02, "width": 20.0},
+            json={"orientation": "MD", "thickness": 1.02, "width": 20.0, "length_unit": "mm"},
             headers=admin_headers,
         )
         assert specimen.status_code == 201, specimen.text
         assert specimen.json()["record_name"] == "SECC_MDOI_1.0__01__MD_01"
-        assert specimen.json()["thickness"] == 1.02
+        # 응답은 SI 다 — mm 로 넣어도 m 로 돌아온다.
+        assert specimen.json()["thickness"] == pytest.approx(1.02e-3)
 
     def test_방향별로_따로_채번한다(
         self, client: TestClient, admin_headers: dict[str, str]
@@ -389,6 +625,29 @@ class TestHierarchy:
             samples[0]["adopted_count"],
             samples[0]["failed_count"],
         ) == (2, 1, 1)
+
+        # **한 건 조회 · 고치기 응답도 같은 수다**(v1.285.0 보고). 기본값 0 이 그대로 나가
+        # 시험이 붙은 시편이 「시험 0」 으로 보였다 — 빈 시편으로 알고 지울 위험이 있다(MCP 도
+        # 이 응답을 읽는다).
+        def tally(body: dict[str, Any]) -> tuple[int, int, int]:
+            return (body["test_run_count"], body["adopted_count"], body["failed_count"])
+
+        one = client.get(f"/api/specimens/{specimens[0]['id']}", headers=admin_headers)
+        assert tally(one.json()) == (2, 1, 1)
+        edited = client.patch(
+            f"/api/specimens/{specimens[0]['id']}",
+            json={"note": "메모"},
+            headers=admin_headers,
+        )
+        assert edited.status_code == 200, edited.text
+        assert tally(edited.json()["specimen"]) == (2, 1, 1)
+        got = client.get(f"/api/samples/{sample['id']}", headers=admin_headers)
+        assert tally(got.json()) == (2, 1, 1)
+        patched = client.patch(
+            f"/api/samples/{sample['id']}", json={"note": "메모"}, headers=admin_headers
+        )
+        assert patched.status_code == 200, patched.text
+        assert tally(patched.json()) == (2, 1, 1)
 
 
 class TestRename:
@@ -669,6 +928,305 @@ class Test사슬_삭제:
         )
 
 
+class Test시료_사슬_삭제:
+    """*"시험 데이터가 있는 시료는 삭제 창에서 지운다고 해도 지워지지 않는다"* — 사용자 보고
+    (2026-10-20). 삭제 창이 「시편이 남아 있어 지울 수 없습니다」 를 적어 놓고도 확인을 받았고,
+    누르면 `DELETE /samples/{id}` 가 거절해 아무 일도 없었다.
+
+    재료와 같은 「다른 문」 이다 — 무엇이 사라지는지 먼저 보고, **시험은 따로 허락을 받는다.**
+    """
+
+    def tree(
+        self, client: TestClient, db: Session, headers: dict[str, str], with_run: bool = False
+    ) -> dict[str, Any]:
+        material = _create_material(client, headers)
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=headers
+        ).json()
+        specimens = [
+            client.post(
+                f"/api/samples/{sample['id']}/specimens",
+                json={"orientation": "MD"},
+                headers=headers,
+            ).json()
+            for _ in range(2)
+        ]
+        run = None
+        if with_run:
+            ensure_builtin_test_types(db)
+            db.commit()
+            tra = Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra"
+            made = client.post(
+                "/api/test-runs",
+                data={
+                    "specimen_id": specimens[0]["id"],
+                    "test_type": "tensile",
+                    "conditions": "{}",
+                },
+                files={"file": ("Example.tra", tra.read_bytes())},
+                headers=headers,
+            )
+            assert made.status_code == 202, made.text
+            run = made.json()
+        return {"material": material, "sample": sample, "specimens": specimens, "run": run}
+
+    def test_무엇이_사라지는지_먼저_말한다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        tree = self.tree(client, db, admin_headers, with_run=True)
+        plan = client.get(
+            f"/api/samples/{tree['sample']['id']}/delete-plan", headers=admin_headers
+        )
+        assert plan.status_code == 200, plan.text
+        assert plan.json() == {
+            "sample_name": tree["sample"]["record_name"],
+            "specimens": 2,
+            "test_runs": 1,
+        }
+
+    def test_시험은_따로_허락을_받고_허락하면_함께_지운다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        from app.modules.audit.models import AuditEntry
+        from app.modules.tests.models import TestRun
+
+        tree = self.tree(client, db, admin_headers, with_run=True)
+        sample_id = tree["sample"]["id"]
+
+        blocked = client.post(
+            f"/api/samples/{sample_id}/delete-cascade",
+            json={"include_test_runs": False},
+            headers=admin_headers,
+        )
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()["error"]["code"] == "MNX-MATERIALS-0029"
+        assert "1건" in blocked.json()["error"]["message"]
+        # 막혔으면 **아무것도 안 지워져 있어야 한다.**
+        assert (
+            client.get(f"/api/samples/{sample_id}", headers=admin_headers).status_code == 200
+        )
+
+        gone = client.post(
+            f"/api/samples/{sample_id}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        assert gone.status_code == 200, gone.text
+        assert gone.json() == {
+            "sample_name": tree["sample"]["record_name"],
+            "specimens": 2,
+            "test_runs": 1,
+        }
+        assert (
+            client.get(f"/api/samples/{sample_id}", headers=admin_headers).status_code == 404
+        )
+        assert (
+            client.get(
+                f"/api/test-runs/{tree['run']['id']}", headers=admin_headers
+            ).status_code
+            == 404
+        )
+        # **DB 로 본다** — 부모가 지워지면 자식도 화면에서 404 라, 행이 살아 있어도 구별이
+        # 안 된다.
+        db.expire_all()
+        for one in tree["specimens"]:
+            stored = db.get(Specimen, uuid.UUID(one["id"]))
+            assert stored is not None and stored.deleted_at is not None, (
+                "시편 행이 안 지워졌다"
+            )
+        stored_run = db.get(TestRun, uuid.UUID(tree["run"]["id"]))
+        assert stored_run is not None and stored_run.deleted_at is not None, (
+            "시험 행이 안 지워졌다"
+        )
+        # 재료는 남는다 — 지운 것은 시료 하나다.
+        assert (
+            client.get(
+                f"/api/materials/{tree['material']['id']}", headers=admin_headers
+            ).status_code
+            == 200
+        )
+        # **누가 무엇을 얼마나 지웠는지 남는다** — 시험은 건마다, 시료는 딸려 간 수와 함께.
+        entries = {
+            row.action: row
+            for row in db.scalars(
+                select(AuditEntry).where(
+                    AuditEntry.target_id.in_(
+                        [uuid.UUID(sample_id), uuid.UUID(tree["run"]["id"])]
+                    )
+                )
+            )
+        }
+        assert "test_run.deleted" in entries
+        assert entries["sample.deleted"].changes["cascade"]["after"] == {
+            "specimens": 2,
+            "test_runs": 1,
+        }
+
+    def test_휴지통에서_되살리면_시편_시험이_함께_돌아온다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """시험까지 지우는 문이라 **되돌릴 길**이 있어야 한다."""
+        tree = self.tree(client, db, admin_headers, with_run=True)
+        sample_id = tree["sample"]["id"]
+        client.post(
+            f"/api/samples/{sample_id}/delete-cascade",
+            json={"include_test_runs": True},
+            headers=admin_headers,
+        )
+        back = client.post(f"/api/trash/sample/{sample_id}/restore", headers=admin_headers)
+        assert back.status_code == 200, back.text
+        assert (
+            client.get(f"/api/samples/{sample_id}", headers=admin_headers).status_code == 200
+        )
+        assert (
+            client.get(
+                f"/api/test-runs/{tree['run']['id']}", headers=admin_headers
+            ).status_code
+            == 200
+        )
+        listed = client.get(
+            f"/api/samples/{sample_id}/specimens", headers=admin_headers
+        ).json()
+        assert len(listed) == 2
+
+    def test_시편만_있으면_허락_없이_지워진다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """**막는 것이 목적이 아니다.** 시험이 없으면 시편과 함께 그냥 지워진다."""
+        tree = self.tree(client, db, admin_headers)
+        gone = client.post(
+            f"/api/samples/{tree['sample']['id']}/delete-cascade",
+            json={"include_test_runs": False},
+            headers=admin_headers,
+        )
+        assert gone.status_code == 200, gone.text
+        assert gone.json()["specimens"] == 2 and gone.json()["test_runs"] == 0
+
+    def test_옛_문은_그대로_막는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """`DELETE /samples/{id}` 는 시편이 남으면 여전히 막는다 — 그 버튼이 시험까지 지우면
+        안 된다. 통째로는 다른 문(`delete-cascade`)이다."""
+        tree = self.tree(client, db, admin_headers)
+        refused = client.delete(f"/api/samples/{tree['sample']['id']}", headers=admin_headers)
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "MNX-MATERIALS-0006"
+
+
+class Test시편_한꺼번에_지우기:
+    """*"잘못된 옵션으로 올린 시험을 치우려면 시험을 하나씩 지운 뒤에야 시편을 지울 수 있다"* —
+    사용자 보고(2026-10-20). 고른 시편을 **매달린 시험까지** 한꺼번에, 시험은 따로 허락받고.
+    """
+
+    def test_미리_세고_시험은_따로_허락을_받는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        from app.modules.audit.models import AuditEntry
+        from app.modules.tests.models import TestRun
+
+        tree = Test시료_사슬_삭제().tree(client, db, admin_headers, with_run=True)
+        with_run, bare = (one["id"] for one in tree["specimens"])
+
+        plan = client.post(
+            "/api/specimens/delete-plan",
+            json={"specimen_ids": [with_run, bare]},
+            headers=admin_headers,
+        )
+        assert plan.status_code == 200, plan.text
+        assert plan.json() == {"specimens": 2, "test_runs": 1, "blocked": []}
+
+        # **허락 없이** — 시험이 없는 것만 지우고, 시험이 매달린 것은 이유와 함께 남는다.
+        first = client.post(
+            "/api/specimens/delete",
+            json={"specimen_ids": [with_run, bare], "include_test_runs": False},
+            headers=admin_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["specimens"] == 1 and first.json()["test_runs"] == 0
+        assert [(one["id"], one["reason"]) for one in first.json()["blocked"]] == [
+            (with_run, "시험 1건이 매달려 있습니다")
+        ]
+        db.expire_all()
+        assert db.get(Specimen, uuid.UUID(bare)).deleted_at is not None  # type: ignore[union-attr]
+        assert db.get(Specimen, uuid.UUID(with_run)).deleted_at is None  # type: ignore[union-attr]
+
+        # **허락하면** 시험까지.
+        second = client.post(
+            "/api/specimens/delete",
+            json={"specimen_ids": [with_run], "include_test_runs": True},
+            headers=admin_headers,
+        )
+        assert second.status_code == 200, second.text
+        assert second.json() == {"specimens": 1, "test_runs": 1, "blocked": []}
+        db.expire_all()
+        assert db.get(Specimen, uuid.UUID(with_run)).deleted_at is not None  # type: ignore[union-attr]
+        stored_run = db.get(TestRun, uuid.UUID(tree["run"]["id"]))
+        assert stored_run is not None and stored_run.deleted_at is not None, "시험이 남았다"
+        # 시료는 남는다 — 지운 것은 시편이다.
+        assert (
+            client.get(
+                f"/api/samples/{tree['sample']['id']}", headers=admin_headers
+            ).status_code
+            == 200
+        )
+        # **누가 무엇을 얼마나 지웠는지 남는다** — 시험은 건마다, 시편은 딸려 간 수와 함께.
+        entries = {
+            (row.action, str(row.target_id)): row
+            for row in db.scalars(
+                select(AuditEntry).where(
+                    AuditEntry.action.in_(["specimen.deleted", "test_run.deleted"])
+                )
+            )
+        }
+        assert ("test_run.deleted", tree["run"]["id"]) in entries
+        assert entries[("specimen.deleted", with_run)].changes["cascade"]["after"] == {
+            "test_runs": 1
+        }
+        assert entries[("specimen.deleted", bare)].changes["cascade"]["after"] == {
+            "test_runs": 0
+        }
+
+    def test_휴지통에서_시편을_되살리면_시험도_돌아온다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """시험까지 지우는 문이라 **되돌릴 길**이 있어야 한다."""
+        tree = Test시료_사슬_삭제().tree(client, db, admin_headers, with_run=True)
+        specimen_id = tree["specimens"][0]["id"]
+        client.post(
+            "/api/specimens/delete",
+            json={"specimen_ids": [specimen_id], "include_test_runs": True},
+            headers=admin_headers,
+        )
+        assert (
+            client.get(
+                f"/api/test-runs/{tree['run']['id']}", headers=admin_headers
+            ).status_code
+            == 404
+        )
+        back = client.post(f"/api/trash/specimen/{specimen_id}/restore", headers=admin_headers)
+        assert back.status_code == 200, back.text
+        assert (
+            client.get(
+                f"/api/test-runs/{tree['run']['id']}", headers=admin_headers
+            ).status_code
+            == 200
+        )
+
+    def test_못_찾는_것은_id_로_말하고_같은_것은_한_번만_센다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        tree = Test시료_사슬_삭제().tree(client, db, admin_headers)
+        one = tree["specimens"][0]["id"]
+        ghost = str(uuid.uuid4())
+        plan = client.post(
+            "/api/specimens/delete-plan",
+            json={"specimen_ids": [one, one, ghost]},
+            headers=admin_headers,
+        ).json()
+        assert plan["specimens"] == 1
+        assert [(row["id"], row["name"]) for row in plan["blocked"]] == [(ghost, None)]
+
+
 class Test여럿을_한꺼번에_사슬로:
     """목록 화면에서 고른 것들을 아래까지 통째로.
 
@@ -946,6 +1504,22 @@ class Test방향_바꾸기:
 
 
 class TestListing:
+    def test_시료_수가_부품_수로_덮이지_않는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """2026-11-14 검토 — 목록 · 내보내기가 시료 수와 부품 수를 같은 이름에 받아, 시료 2 ·
+        부품 0 인 재료가 「시료 0」 으로 나왔다(MCP search_materials 도 그대로 옮겼다)."""
+        made = _create_material(client, admin_headers)
+        for _ in range(2):
+            client.post(f"/api/materials/{made['id']}/samples", json={}, headers=admin_headers)
+        listed = client.get("/api/materials", headers=admin_headers).json()["items"]
+        row = next(one for one in listed if one["id"] == made["id"])
+        assert row["sample_count"] == 2 and row["part_count"] == 0
+        exported = client.get("/api/materials/export", headers=admin_headers)
+        assert exported.status_code == 200, exported.text
+        one = next(item for item in exported.json()["materials"] if item["id"] == made["id"])
+        assert one["sample_count"] == 2
+
     def test_상한을_서버가_강제한다(
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:

@@ -16,6 +16,8 @@ import { SpecimenPicker } from '@/modules/materials/SpecimenPicker'
 import { LENGTH_UNIT, materialsApi } from '@/modules/materials/api'
 import type { Specimen } from '@/modules/materials/api'
 import { testsApi } from '@/modules/tests/api'
+import { CurveOriginSelect } from '@/modules/tests/CurveOriginSelect'
+import { FormatSelect, formatChoices } from '@/modules/tests/FormatSelect'
 import { VocabularyField } from '@/modules/vocabulary/VocabularyField'
 import type { TestRun, TestType } from '@/modules/tests/api'
 import { conditionUnits, display } from '@/shared/units'
@@ -71,6 +73,10 @@ export function UploadDialog({
 }: Props) {
   const types = useResource(() => (open ? testsApi.types() : Promise.resolve([])), [open])
   const [typeKey, setTypeKey] = useState('')
+  /** 읽을 형식 — `null` 이면 자동(2026-10-20). */
+  const [profileKey, setProfileKey] = useState<string | null>(null)
+  /** 곡선 출처 — 덱 카드에서 복원한 곡선을 실측과 가른다(ADR 0096). */
+  const [curveOrigin, setCurveOrigin] = useState('measured')
   const [file, setFile] = useState<File | null>(null)
   const [conditions, setConditions] = useState<Record<string, string>>({})
   const [operator, setOperator] = useState('')
@@ -78,6 +84,11 @@ export function UploadDialog({
   const [division, setDivision] = useState('')
   const [error, setError] = useState<Error | null>(null)
   const [saving, setSaving] = useState(false)
+  /**
+   * **같은 파일이 이미 있으면 닫기 전에 말한다**(2026-11-14, VOC 54). 서버는 막지 않고 메모에 적는데,
+   * 창이 바로 닫혀 그 말을 아무도 못 봤다. 등록은 이미 됐다 — 알리고 「닫기」 를 기다린다.
+   */
+  const [duplicate, setDuplicate] = useState<string | null>(null)
   const [picked, setPicked] = useState<Specimen | null>(null)
   // 시료가 정해진 채로 열렸을 때 — 그 시료의 시편 목록과 「새 시편」.
   const sampleSpecimens = useResource(
@@ -93,6 +104,12 @@ export function UploadDialog({
   const available = types.data ?? []
   const selected: TestType | undefined =
     available.find((t) => t.key === typeKey) ?? available[0]
+  // **열렸을 때만 묻는다** — 닫힌 창이 목록마다 서버를 부르지 않게.
+  const formats = useResource(
+    () => (open && selected ? testsApi.formats(selected.key) : Promise.resolve([])),
+    [open, selected?.key]
+  )
+  const choices = formatChoices(formats.data ?? [], selected?.key ?? null)
 
   useEffect(() => {
     if (open) {
@@ -101,9 +118,14 @@ export function UploadDialog({
       setOperator('')
       setError(null)
       setPicked(null)
+      setProfileKey(null)
+      setCurveOrigin('measured')
       if (presetTestType) setTypeKey(presetTestType)
     }
   }, [open, presetTestType, presetConditions])
+
+  // 종류를 바꾸면 고른 형식은 그 종류의 것이 아니다.
+  useEffect(() => setProfileKey(null), [selected?.key])
 
   useEffect(() => {
     if (selected && !typeKey) setTypeKey(selected.key)
@@ -152,9 +174,13 @@ export function UploadDialog({
         operator: operator || undefined,
         instrument: instrument || undefined,
         division: division || undefined,
+        profileKey: profileKey ?? undefined,
+        curveOrigin,
       })
       onUploaded?.(run)
-      onDone()
+      const said = run.note?.match(/※ 내용이 같은 파일이 이미 \d+건 등록돼 있습니다\./)?.[0]
+      if (said) setDuplicate(said.replace('※ ', ''))
+      else onDone()
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('업로드에 실패했습니다.'))
     } finally {
@@ -251,6 +277,22 @@ export function UploadDialog({
           </div>
         )}
 
+        {/* **맞는 형식이 둘 이상인 종류에서만** — 자동이 다른 형식을 골라 곡선 하나로 읽히던
+            것을 올릴 때 바로잡는다(2026-10-20 사용자 보고). */}
+        {choices.length > 1 && (
+          <div className="space-y-1.5">
+            <Label htmlFor="upload-format">읽을 형식</Label>
+            <FormatSelect
+              id="upload-format"
+              choices={choices}
+              value={profileKey}
+              onChange={setProfileKey}
+            />
+          </div>
+        )}
+
+        <CurveOriginSelect id="upload-origin" value={curveOrigin} onChange={setCurveOrigin} />
+
         <div className="space-y-1.5">
           <Label htmlFor="file">
             원본 파일 {selected?.parser_key && `(${selected.parser_key})`}
@@ -329,13 +371,32 @@ export function UploadDialog({
 
         <ErrorNotice error={error} />
 
+        {duplicate && (
+          <p
+            role="status"
+            className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm"
+          >
+            <b>등록했습니다.</b> {duplicate} 같은 측정을 두 번 올렸으면 통계에 두 번 들어갑니다 —
+            시험 상세의 읽기 경고와 채택 확인에도 같은 말이 남고, 통계에서는 「같은 지문은 하나로」
+            로 한 번만 셀 수 있습니다.
+          </p>
+        )}
+
         <DialogFooter>
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
-            취소
-          </Button>
+          {duplicate ? (
+            <Button onClick={onDone}>닫기</Button>
+          ) : (
+            <Button variant="ghost" onClick={onClose} disabled={saving}>
+              취소
+            </Button>
+          )}
           {/* **도는 동안 도는 것이 보여야 한다.** 파일을 올리고 읽는 데 몇 초가
               걸리는데 단추 글자만 바뀌면 「눌렸나」 를 확신 못 해 다시 누른다. */}
-          <Button onClick={submit} disabled={saving || !file || !selected || !targetId}>
+          <Button
+            onClick={submit}
+            disabled={saving || !file || !selected || !targetId || duplicate !== null}
+            className={duplicate ? 'hidden' : undefined}
+          >
             {saving ? (
               <Loader2 className="size-4 animate-spin" />
             ) : (

@@ -35,9 +35,6 @@ TABLE_LABELS: dict[str, str] = {
     "samples": "시료",
     "specimens": "시편",
     "test_runs": "시험",
-    "equipment_units": "보유 장비",
-    "equipment_parts": "장비 부속",
-    "equipment_calibrations": "교정 기록",
     "workbench_items": "워크벤치 작업에 담긴 것",
     "curves": "곡선",
     "test_summaries": "시험 요약값",
@@ -47,7 +44,15 @@ TABLE_LABELS: dict[str, str] = {
     "guide_sections": "가이드 절",
     "guide_revisions": "가이드 리비전",
     "guide_assets": "가이드 그림",
+    "commissions": "측정 의뢰",
 }
+
+#: **함께 지우지 않는 기록** — DB 규칙이 CASCADE 여도 지우려면 먼저 정리해야 하는 표(2026-11-28
+#: 전반 점검). 의뢰는 두 부서(낸 곳 · 받는 곳) 사이의 절차 기록이라 한쪽 부서를 지운다고
+#: 사라지면 안 된다 (휴지통 · `CommissionEvent` 도 같은 생각). 의뢰만 내던 부서(해석 팀)를
+#: 시스템 관리자가 지우면 그 부서가 낸 의뢰 · 받은 의뢰와 상대 부서의 절차 기록까지 CASCADE 로
+#: 사라졌다.
+KEPT_RECORDS = frozenset({"commissions"})
 
 #: FK 로 표현되지 않는 참조를 보탤 자리.
 #: 시그니처: (db, table, pk) -> list[Reference]
@@ -80,6 +85,8 @@ class Reference:
         한다" 쪽으로 세면 화면은 '삭제 가능' 이라고 해 놓고 누르는 순간 500 이
         난다 — 부서에 `parent_id` 를 RESTRICT 로 넣으면서 실제로 그럴 뻔했다.
         """
+        if self.table in KEPT_RECORDS:
+            return True
         rule = (self.on_delete or "").upper().replace(" ", "")
         return rule in ("", "RESTRICT", "NOACTION")
 
@@ -133,6 +140,18 @@ def blocking(references: list[Reference]) -> list[Reference]:
 #: "누가 승인했는가"는 사실이라 소유권처럼 이전할 수 있는 것이 아니다.
 OWNER_COLUMNS = frozenset({"owner_id", "created_by_id", "registered_by_id"})
 
+#: **「누가 썼나」 인 칸** — 이름은 소유 칸과 같지만 넘기지 않는다(2026-11-28 전반 점검).
+#: 넘기면 지운 사람의 카드 코멘트 · VOC · 승인 요청이 승계자의 말로 보이고, 승계자가 그것을
+#: 지울 수 있었다. 셋 다 외래키가 SET NULL 이라(마이그레이션 `e7b2c4a9d150`) 계정을 지우면 「알
+#: 수 없음」 이 된다.
+AUTHORED = frozenset(
+    {
+        ("property_card_remarks", "created_by_id"),
+        ("voc_items", "created_by_id"),
+        ("material_approval_requests", "created_by_id"),
+    }
+)
+
 
 def transfer_ownership(
     db: Session, *, table: str, from_pk: Any, to_pk: Any
@@ -148,7 +167,7 @@ def transfer_ownership(
 
     for source in Base.metadata.sorted_tables:
         for column in source.columns:
-            if column.name not in OWNER_COLUMNS:
+            if column.name not in OWNER_COLUMNS or (source.name, column.name) in AUTHORED:
                 continue
             if not any(fk.column.table.name == table for fk in column.foreign_keys):
                 continue

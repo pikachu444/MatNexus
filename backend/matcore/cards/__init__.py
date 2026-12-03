@@ -29,6 +29,11 @@
 **값의 출처는 `<키>_source` 에 둔다.** 7850 이 실측인지 관례값인지 덱만 봐서는
 모르고, 화면에서도 모른다. 규칙으로 정해 두면 새 블록이 저절로 따라온다.
 
+묶음이 낸 칸은 묶음이 출처를 적고, 안 적으면 중심이 `group:<묶음 id>` 로 적는다. **다른
+시험에서 옮겨 온 등가값은 `equivalent:<무엇>`**(예: `equivalent:3점 굽힘`) — 굽힘 등가 E 를
+탄성 E 칸에 둘 때처럼, 그 칸이 원래 뜻하는 시험이 아니라는 표지다. 표본이 많아도 등급은
+3 보다 좋아지지 않는다(2026-11-14, VOC 49).
+
 **행이 `si_unit` 을 들고 있으면 그것이 이긴다.** 경화식 파라미터는 식마다 단위가
 다르다 — Voce 의 `b` 는 무차원이고 `q` 는 Pa 다. 열 선언 하나로는 못 적는다.
 
@@ -55,6 +60,36 @@ class CardError(Exception):
 
     메시지는 **사용자가 읽는다.** 무엇이 없고 어디서 채우면 되는지 적는다.
     """
+
+
+@dataclass(frozen=True)
+class PowerLine:
+    """계수로 그리는 선 `y = values[coefficient] · x ^ values[exponent]` — 키는 `produces` 의
+    것."""
+
+    coefficient: str
+    exponent: str
+    knee: str | None = None
+    """꺾이는 x 의 키(2026-11-14) — 있으면 그 x 부터 `exponent2` 의 기울기로 **이어서**
+    그린다(`y = c·k^e·(x/k)^e2`). 2구간 S-N(꺾임 수명 Nc1 · 둘째 기울기 b2)이 그렇다.
+    비면 한 직선이다."""
+    exponent2: str | None = None
+
+
+@dataclass(frozen=True)
+class BlockPlot:
+    """이 블록을 **그래프로 보이는 법**(2026-10-22) — 화면은 이 선언대로 그린다.
+
+    v1.285.0 보고: S-N 카드를 만들었는데 피팅 계수로 수명선도를 볼 수 없었다. 점은 `rows` 의
+    `x` · `y` 열, `hollow` 열이 참이면 빈 점(런아웃), `line` 은 `values` 의 계수로 그린 선이다.
+    """
+
+    x: str
+    y: str
+    log_x: bool = False
+    log_y: bool = False
+    hollow: str | None = None
+    line: PowerLine | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +137,22 @@ class BlockSpec:
     없다 → 이 시험을 하면 생긴다」 를 답하는 근거다(2026-09-16). 비어 있으면 시험이
     아니라 사람이 적거나(선언) 문헌에서 채택하는 블록이다 — 열물성이 그렇다."""
 
+    from_values: bool = True
+    """**적어 둔 값(스칼라)만으로 이 블록이 서는가.** 곡선 · 점이 본체인 블록(소성 표 · S-N ·
+    온도별 소성)은 `False` — 적어 둔 값은 곁칸(파단 연신율 · 인장강도 · 녹는점)만 채우고 블록을
+    만들지 못한다. 덱 준비도가 「적어 두면 / 문헌에 있으면 채워진다」 를 말할지 이것으로 정한다
+    (2026-10-08 — 곁칸에 물성 키를 달자 소성 표를 「적어 넣을 수 있다」 고 안내했다)."""
+
+    attach_when_stated: bool = False
+    """재료에 적어 둔 값이 있으면 **카드에 없던 이 블록을 붙인다**(ADR 0060).
+
+    다른 블록은 카드에 있을 때만 빈 칸이 채워진다(`declared_slots` 규칙 ②) — 이방성 카드에
+    열물성이 따라 붙으면 그 카드가 무엇의 카드인지 흐려진다. 덱이 안 읽고 카드의 종류도 안
+    되는 블록(참고 물성)만 이것을 켠다."""
+
+    plot: BlockPlot | None = None
+    """화면에 그래프로 보이는 법. 없으면 표만 보인다."""
+
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -117,6 +168,21 @@ def register_block(spec: BlockSpec) -> BlockSpec:
     for item in (*spec.produces, *spec.rows):
         if not item.label.strip():
             raise ValueError(f"{spec.key}.{item.key} 에 이름이 없습니다.")
+    if spec.plot is not None:
+        # **그래프가 가리키는 열 · 계수가 선언에 있어야 한다** — 없으면 화면이 빈 그림을 그리고
+        # 그것은 「값이 없다」 로 읽힌다.
+        columns = {item.key for item in spec.rows}
+        values = {item.key for item in spec.produces}
+        wanted = [spec.plot.x, spec.plot.y, *([spec.plot.hollow] if spec.plot.hollow else [])]
+        missing = [one for one in wanted if one not in columns]
+        if spec.plot.line is not None:
+            missing += [
+                one
+                for one in (spec.plot.line.coefficient, spec.plot.line.exponent)
+                if one not in values
+            ]
+        if missing:
+            raise ValueError(f"{spec.key} 의 그래프가 선언에 없는 키를 가리킵니다: {missing}")
     _BLOCKS[spec.key] = spec
     return spec
 
@@ -137,6 +203,51 @@ def list_blocks() -> list[BlockSpec]:
 def clear() -> None:
     """테스트 전용."""
     _BLOCKS.clear()
+    _INSTALLED.clear()
+
+
+# ── 표에서 온 블록 (ADR 0033) ─────────────────────────────────────────────────
+#
+# 화면에서 만든 항목란은 코드가 아니라 행이다. 기동할 때와 저장할 때 여기로 얹는다 —
+# 계산식(ADR 0030)이 쓰는 방식 그대로다.
+
+#: 표에서 얹은 키들. **내장과 가른다** — 내장은 못 덮고 못 뺀다.
+_INSTALLED: set[str] = set()
+
+
+def install(spec: BlockSpec) -> str:
+    """표에서 온 블록을 얹는다. 같은 키가 있으면 **새 판으로 바꾼다.**
+
+    **내장 블록은 못 덮는다.** 덮게 두면 그 물성을 내는 계산이 조용히 다른 칸을
+    보게 되고, 그 사실은 덱을 열어 보기 전까지 안 드러난다(ADR 0033 D2).
+    """
+    if spec.key in _BLOCKS and spec.key not in _INSTALLED:
+        raise CardError(f"내장 물성 블록과 같은 키는 쓸 수 없습니다: {spec.key}")
+    for item in (*spec.produces, *spec.rows):
+        if not item.label.strip():
+            raise CardError(f"{spec.key}.{item.key} 에 이름이 없습니다.")
+    _BLOCKS[spec.key] = spec
+    _INSTALLED.add(spec.key)
+    return spec.key
+
+
+def uninstall(key: str) -> None:
+    """표에서 얹은 블록을 뺀다. 내장은 못 뺀다."""
+    if key not in _INSTALLED:
+        raise CardError(f"표에서 얹은 블록이 아닙니다: {key}")
+    _BLOCKS.pop(key, None)
+    _INSTALLED.discard(key)
+
+
+def installed() -> list[str]:
+    """지금 얹혀 있는, 표에서 온 블록 키들."""
+    return sorted(_INSTALLED)
+
+
+def is_builtin(key: str) -> bool:
+    """코드가 등록한 블록인가. 표가 만든 것과 가르는 데 쓴다."""
+    load_builtin()
+    return key in _BLOCKS and key not in _INSTALLED
 
 
 def values_of(payload: Any) -> dict[str, Any]:
@@ -177,9 +288,13 @@ def load_builtin() -> None:
     블록이 없다" 는 어긋남이 생기지 않는다.
     """
     from matcore.cards import (  # noqa: F401
+        electrical,
         hyperelastic,
         mechanical,
         model_params,
+        moisture,
+        optical,
+        reference,
         thermal,
         viscoelastic,
     )
@@ -190,11 +305,15 @@ __all__ = [
     "CardError",
     "block",
     "clear",
+    "install",
+    "installed",
+    "is_builtin",
     "is_empty",
     "list_blocks",
     "load_builtin",
     "register_block",
     "rows_of",
+    "uninstall",
     "unknown",
     "values_of",
 ]

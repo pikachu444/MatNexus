@@ -17,12 +17,20 @@ class SweepOut(BaseModel):
     point_count: int
     minimum_frequency_hz: float
     maximum_frequency_hz: float
+    temperature_spread_k: float = 0.0
+    """곡선 안 온도의 폭(최대 - 최소, K)."""
+    is_ramp: bool = False
+    """온도가 크게 변하는 **램프** — 등온 스윕이 아니라 기본 후보에서 빠진다(2026-11-14,
+    VOC 53). 화면은 표시를 달고 기본으로 고르지 않는다. 사람이 고르면 겹친다."""
 
 
 class SweepListOut(BaseModel):
     items: list[SweepOut]
     warnings: list[str] = []
     """뺀 곡선과 그 이유. **말없이 빼면 "왜 6벌인데 4벌만 겹쳤지" 가 된다.**"""
+    modulus_basis: str = "E"
+    """잰 탄성률 — `E`(인장 · 굽힘의 E′ · E″) 또는 `G`(전단 채널의 G′ · G″, 2026-10-20). 화면이
+    축 이름을 이것으로 고른다."""
 
 
 class ShiftOut(BaseModel):
@@ -93,6 +101,10 @@ class MasterCurveOut(BaseModel):
     minimum_frequency_hz: float
     maximum_frequency_hz: float
     is_primary: bool = False
+    modulus_basis: str = "E"
+    """`G` 면 전단 채널(G′)로 잰 시험의 곡선 — 카드가 E = 2(1+ν)G 로 옮긴다(ADR 0057). 스윕을
+    다시 못 읽는 시험(장비 마스터커브만 가져온 것)에서도 화면이 축 이름을 바로 적게 곡선에
+    싣는다(2026-10-20)."""
     """**이 시험의 대표인가.** 재료의 글로벌 피팅이 이 곡선을 읽는다."""
     created_at: datetime
 
@@ -103,6 +115,9 @@ class PronyTermOut(BaseModel):
 
 
 class PronyCandidateOut(BaseModel):
+    method: str = "free"
+    """`decades` 완화시간을 자릿수마다 못 박고 탄성률만 맞춘 것(기본으로 고른다) · `free`
+    완화시간도 맞춘 것. 옛 적합에는 없다(전부 `free`)."""
     term_count: int
     equilibrium_pa: float
     instantaneous_pa: float
@@ -115,7 +130,8 @@ class PronyCandidateOut(BaseModel):
 
 class PronyRequest(BaseModel):
     terms: int | None = Field(default=None, ge=1, le=12)
-    """정하면 그 항 수로 한 벌만. 안 주면 후보를 재고 BIC 로 고른다."""
+    """정하면 그 항 수로(완화시간도 맞춰) 한 벌만. 안 주면 완화시간을 자릿수마다 못 박은
+    적합을 고르고, 완화시간도 맞춘 후보를 견주게 함께 남긴다."""
 
 
 class PronyFitOut(BaseModel):
@@ -130,4 +146,46 @@ class PronyFitOut(BaseModel):
     """경계에 붙은 완화시간. 있으면 **관측 밖을 외삽하고 있다.**"""
     candidates: list[PronyCandidateOut]
     """재 본 것 전부. 고른 것만 주면 사람이 다시 고를 수 없다."""
+    created_at: datetime
+
+
+class ModulusTableRequest(BaseModel):
+    frequency_hz: float = Field(gt=0, le=1e6)
+    """어느 주파수에서 볼까(Hz). 등온 스윕은 그 주파수로 보간하고, 램프는 그 주파수의 점을
+    고른다."""
+
+
+class ModulusTableRowOut(BaseModel):
+    temperature_k: float
+    storage_pa: float
+    loss_pa: float | None = None
+    tan_delta: float | None = None
+
+
+class ModulusTableOut(BaseModel):
+    """주파수 하나에서 본 온도별 탄성률 표(2026-10-22). 불변 — 주파수를 바꾸려면 새로
+    만든다."""
+
+    id: uuid.UUID
+    test_run_id: uuid.UUID
+    frequency_hz: float
+    modulus_basis: str
+    """`E`(인장 · 굽힘 E′) · `G`(전단 G′). 카드에는 E 로 옮겨 담는다."""
+    rows: list[ModulusTableRowOut]
+    source_curve_keys: list[str]
+    notes: list[str]
+    created_at: datetime
+
+
+class ModulusCompanionOut(BaseModel):
+    """시편 평균 카드에 같이 넣을 수 있는 **다른 시험**의 표(2026-10-22). 같은 재료 · 시험
+    종류 · 방향 · 잰 것 · 주파수, 시험마다 가장 최근 표 하나."""
+
+    id: uuid.UUID
+    test_run_id: uuid.UUID
+    record_name: str
+    specimen_name: str
+    row_count: int
+    temperature_min_k: float | None = None
+    temperature_max_k: float | None = None
     created_at: datetime

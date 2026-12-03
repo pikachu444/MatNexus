@@ -27,8 +27,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.modules.fitting.routes import NO_TEST
+from app.modules.materials.models import Sample, Specimen
+from app.modules.processing.models import ProcessingResult
 from app.modules.tests import services
 from app.modules.tests.definitions import ensure_builtin_test_types
+from app.modules.tests.models import TestRun
 
 TRA = Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra"
 
@@ -263,6 +266,58 @@ class Test미리보기:
         assert body["sample_count"] == 1
         assert body["fits"], "1건이어도 적합은 된다"
         assert any("시편 1개" in note for note in body["notes"])
+
+
+class Test카드_근거의_경고:
+    """**처리 경고가 카드까지 따라온다**(2026-11-14, VOC 53~58) — 막지 않고 근거에 남긴다."""
+
+    def test_채택_결과의_경고와_시편마다_다른_속도를_싣는다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        ready: dict[str, Any],
+        db: Session,
+    ) -> None:
+        runs = list(
+            db.scalars(
+                select(TestRun)
+                .join(Specimen, Specimen.id == TestRun.specimen_id)
+                .join(Sample, Sample.id == Specimen.sample_id)
+                .where(Sample.material_id == uuid.UUID(ready["id"]))
+            )
+        )
+        assert len(runs) == 3
+        first = db.get(ProcessingResult, runs[0].adopted_result_id)
+        assert first is not None
+        first.warnings = [
+            {"source": "step", "label": "인장강도·연신율", "message": "상 · 하항복 차이 6 %"}
+        ]
+        for run, speed in zip(runs, (1e-4, 1e-4, 2e-4), strict=True):
+            run.conditions = {**(run.conditions or {}), "speed_plastic": speed}
+        db.commit()
+
+        body = {"material_id": ready["id"], "test_type_key": "tensile", "orientation": "MD"}
+        preview = client.post("/api/fitting/preview", json=body, headers=admin_headers).json()
+        messages = [one["message"] for one in preview["warnings"]]
+        assert "상 · 하항복 차이 6 %" in messages
+        assert any("시편마다 다릅니다" in one for one in messages), messages
+        named = next(one for one in preview["warnings"] if one["message"].startswith("상"))
+        assert named["record_name"] == runs[0].record_name
+
+        card = client.post(
+            "/api/fitting/cards",
+            json={**body, "label": "경고 실은 카드"},
+            headers=admin_headers,
+        )
+        assert card.status_code == 201, card.text
+        assert [one["message"] for one in card.json()["source"]["warnings"]] == messages
+
+    def test_경고가_없으면_비어_있다(
+        self, client: TestClient, admin_headers: dict[str, str], ready: dict[str, Any]
+    ) -> None:
+        body = {"material_id": ready["id"], "test_type_key": "tensile", "orientation": "MD"}
+        preview = client.post("/api/fitting/preview", json=body, headers=admin_headers).json()
+        assert preview["warnings"] == []
 
 
 class Test물성카드:
@@ -690,19 +745,28 @@ class Test내보내기:
         assert "_si." in si.headers["content-disposition"]
         assert "_mm_n_tonne." in mm.headers["content-disposition"]
 
-    def test_안_고르면_SI_다(
+    def test_안_고르면_mm_N_tonne_이다(
         self, client: TestClient, admin_headers: dict[str, str], card: dict[str, Any]
     ) -> None:
-        """**전과 같은 것이 나가야 한다.** 기본이 바뀌면 어제 받은 덱과 오늘
-        받은 덱이 다른 계인데 이름도 같다."""
+        """**해석이 쓰는 계가 기본이다**(ADR 0036). 전에는 인자 없는 옛 호출을 SI 로 두었는데
+        (2026-09-05), 해석 연동이 인자 없이 받아 SI 를 mm 모델에 그대로 넣을 뻔했다
+        (2026-09-24). 대신 **계가 덱 머리와 파일 이름에 적혀** 어제 받은 것과 구별된다."""
         plain = client.get(
             f"/api/fitting/cards/{card['id']}/export?format=abaqus", headers=admin_headers
         )
         told = client.get(
-            f"/api/fitting/cards/{card['id']}/export?format=abaqus&units=si",
+            f"/api/fitting/cards/{card['id']}/export?format=abaqus&units=mm_n_tonne",
             headers=admin_headers,
         )
         assert plain.text == told.text
+        assert "_mm_n_tonne." in plain.headers["content-disposition"]
+        # SI 는 **골라야** 나온다 — 그리고 고르면 그 계가 적힌다.
+        si = client.get(
+            f"/api/fitting/cards/{card['id']}/export?format=abaqus&units=si",
+            headers=admin_headers,
+        )
+        assert si.text != plain.text
+        assert "_si." in si.headers["content-disposition"]
 
     def test_모르는_단위계는_거절한다(
         self, client: TestClient, admin_headers: dict[str, str], card: dict[str, Any]
@@ -772,10 +836,14 @@ class Test내보내기:
         # 손으로 적어서 물성이 늘면 이 함수도 커졌다. 지금은 카드에 실린 블록을
         # 그대로 내고, 값의 이름·단위 선언을 같이 싣는다.
         assert body["schema"] == "matnexus.property-card/2"
-        assert body["units"]["stress"] == "Pa"
+        # 기본은 mm·N·tonne(ADR 0036) — 파일이 제 계를 말한다.
+        assert body["units"]["stress"] == "MPa"
+        assert body["units"]["symbols"]["kg/m3"] == "tonne/mm3"
         elastic = body["blocks"]["elastic"]
         assert elastic["values"]["youngs_modulus"] > 0
-        # **스스로 설명한다** — 값 옆에 이름과 단위가 함께 실린다.
+        # **스스로 설명한다** — 값 옆에 이름과 단위가 함께 실린다. `unit` 이 이 파일의
+        # 숫자의 단위다 — `si_unit` 만 두면 MPa 숫자를 Pa 로 읽는다(2026-09-24).
+        assert elastic["declared"]["youngs_modulus"]["unit"] == "MPa"
         assert elastic["declared"]["youngs_modulus"]["si_unit"] == "Pa"
         assert len(body["blocks"]["table"]["rows"]) >= 2
 
@@ -1350,7 +1418,8 @@ class Test초탄성:
         assert "*HYPERELASTIC, OGDEN, N=1" in deck.text
         # **단축 하나로 맞췄다는 사실이 덱까지 따라가야 한다.**
         assert "단축 인장 하나로 맞춘 계수" in deck.text
-        # **D=0 은 요소 종류를 강제한다.** 모르면 "덱이 안 돌아간다" 로만 보인다.
+        # **D=0 은 요소 종류를 강제한다.** 모르면 "덱이 안 돌아간다" 로만 보인다. 이 고무
+        # 재료에는 푸아송비가 없어 D 를 만들 수 없다(있으면 D1 = 2/K — `hyperelastic_bulk`).
         assert "hybrid elements" in deck.text
 
     def test_금속_식을_고무에_대면_그_사실을_말한다(
@@ -1765,7 +1834,9 @@ class Test선언물성이_덱까지:
             headers=admin_headers,
         ).json()
         elastic = values(card, "elastic")
-        assert elastic["youngs_modulus_source"] == "measured"
+        # 결과의 E 가 이긴다. 그 E 는 18점 고정물이라 **직접 넣은 값**이고, 출처도 그렇게
+        # 적힌다(2026-11-28 — 전에는 `measured` 로 적혀 넣은 값을 잰 값이라고 했다).
+        assert elastic["youngs_modulus_source"] == "manual"
         assert elastic["youngs_modulus"] > 1e10
 
     def test_열물성_블록이_생긴다(
@@ -2191,11 +2262,14 @@ class Test카드_목록:
     def test_소유_부서를_함께_낸다(
         self, client: TestClient, admin_headers: dict[str, str], several: list[dict[str, Any]]
     ) -> None:
-        """**부서로 나누려면 소유가 보여야 한다.** 카드에 따로 안 두고 재료를
-        따라간다 — 두 곳에 두면 재료를 옮겼을 때 둘이 갈린다."""
+        """**부서로 나누려면 소속이 보여야 한다.** 카드에 따로 안 두고 재료를
+        따라간다 — 두 곳에 두면 재료를 옮겼을 때 둘이 갈린다.
+
+        `is_global` 은 걷었다(ADR 0035) — 받는 쪽이 「공식 카드인가」 로 읽었다."""
         assert several
         item = client.get("/api/fitting/cards", headers=admin_headers).json()["items"][0]
-        assert "is_global" in item and "owner_workspace_name" in item
+        assert "owner_workspace_name" in item
+        assert "is_global" not in item
 
     def test_거를_수_있는_것과_그_수를_준다(
         self, client: TestClient, admin_headers: dict[str, str], several: list[dict[str, Any]]
@@ -2327,7 +2401,8 @@ class Test온도표:
         )
         card = self._card(client, admin_headers, material["id"])
         text = client.get(
-            f"/api/fitting/cards/{card['id']}/export?format=json", headers=admin_headers
+            f"/api/fitting/cards/{card['id']}/export?format=json&units=si",
+            headers=admin_headers,
         ).text
         assert "206000000000" in text and "170000000000" in text
 
@@ -2419,7 +2494,8 @@ class Test온도표:
             headers=admin_headers,
         )
         assert refused.status_code == 422, refused.text
-        assert "같은 온도가 두 번" in refused.json()["error"]["message"]
+        # 축 이름이 들어간다(2026-10-01 — 주파수 · 파장 항목과 같은 문장).
+        assert "같은 온도 값이 두 번" in refused.json()["error"]["message"]
 
     def test_온도순으로_고쳐_담는다(
         self, client: TestClient, admin_headers: dict[str, str], material: dict[str, Any]
@@ -2467,6 +2543,97 @@ class Test온도표:
             headers=admin_headers,
         )
         assert refused.status_code == 422, refused.text
+
+    def _modulus_card(
+        self,
+        client: TestClient,
+        headers: dict[str, str],
+        material_id: str,
+        points: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        declare(
+            client,
+            headers,
+            material_id,
+            [
+                {
+                    "item": "탄성계수",
+                    "points": points,
+                    "input_unit": "GPa",
+                    "source": "literature",
+                    "reference": "ASM Handbook Vol.1",
+                }
+            ],
+        )
+        made = client.post(
+            "/api/fitting/cards/declared",
+            json={"material_id": material_id, "label": "한 점", "poisson_ratio": 0.3},
+            headers=headers,
+        )
+        assert made.status_code == 201, made.text
+        card: dict[str, Any] = made.json()
+        return card
+
+    def _notes(
+        self, client: TestClient, headers: dict[str, str], card: dict[str, Any]
+    ) -> list[str]:
+        checked = client.post(
+            f"/api/fitting/cards/{card['id']}/export/check",
+            json={"format": "abaqus_elastic", "units": "si"},
+            headers=headers,
+        )
+        assert checked.status_code == 200, checked.text
+        notes: list[str] = checked.json()["notes"]
+        return notes
+
+    def test_상온_밖의_한_점이면_그_온도를_싣고_덱이_말한다(
+        self, client: TestClient, admin_headers: dict[str, str], material: dict[str, Any]
+    ) -> None:
+        """538 °C 의 E 하나 — 덱은 그 값을 모든 온도에 쓴다(2026-11-15). 전에는 상온 값과 같은
+        모양으로 나갔고, 문헌 덱만 그 온도를 근거에 적었다."""
+        card = self._modulus_card(
+            client,
+            admin_headers,
+            material["id"],
+            [{"value": 150, "temperature_k": 811.15}],
+        )
+        elastic = values(card, "elastic")
+        assert elastic["youngs_modulus"] == pytest.approx(150e9)
+        # 절대온도(K) — 열물성 블록의 기준 온도와 같은 꼴이다.
+        assert elastic["youngs_modulus_temperature"] == pytest.approx(811.15)
+        assert "rows" not in card["blocks"]["elastic"]
+        said = [one for one in self._notes(client, admin_headers, card) if "탄성계수는" in one]
+        assert len(said) == 1 and "538 °C 의 값" in said[0], said
+        # **덱 파일 머리말에도** — 각주는 점검 · 미리보기에만 나가서, 덱만 받은 사람은 그 E 를
+        # 상온 값으로 읽었다(2026-11-15).
+        deck = client.get(
+            f"/api/fitting/cards/{card['id']}/export?format=abaqus_elastic",
+            headers=admin_headers,
+        )
+        assert deck.status_code == 200, deck.text
+        assert "538 °C 의 값(상온 아님)" in deck.text
+
+    @pytest.mark.parametrize(
+        "points",
+        [
+            # 상온(23 ± 5 °C) — 문헌 덱과 같은 잣대다.
+            [{"value": 206, "temperature_k": 298.15}],
+            [{"value": 206}],
+            # 온도별 표 — 표가 온도를 든다.
+            [{"value": 206, "temperature_k": 293.15}, {"value": 170, "temperature_k": 673.15}],
+        ],
+        ids=["상온", "온도없음", "온도표"],
+    )
+    def test_상온_온도없음_온도표면_지금대로다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        material: dict[str, Any],
+        points: list[dict[str, Any]],
+    ) -> None:
+        card = self._modulus_card(client, admin_headers, material["id"], points)
+        assert "youngs_modulus_temperature" not in values(card, "elastic")
+        assert not any("탄성계수는" in one for one in self._notes(client, admin_headers, card))
 
 
 class Test되짚어_찾은_것:
@@ -2668,8 +2835,126 @@ class Test되짚어_찾은_것:
             assert got.status_code == 200, got.text
             names[form] = got.headers["content-disposition"]
         assert names["openradioss"] != names["openradioss_thermal"], names
-        # 이름에 형식과 **단위계**가 함께 들어간다(v1.110.0).
-        assert "_thermal_si.rad" in names["openradioss_thermal"]
+        # 이름에 형식과 **단위계**가 함께 들어간다(v1.110.0) — 기본은 mm·N·tonne(ADR 0036).
+        assert "_thermal_mm_n_tonne.rad" in names["openradioss_thermal"]
+
+
+class Test칸_배치를_내려받기_전에_보인다:
+    """내보내기 창 — 형식을 고르면 **어느 줄 몇째 칸에 카드의 어느 값이 가나**와 덱 미리보기가
+    서고, 그 뒤에 받는다(2026-10-04). 덱 · 그리기는 내려받기와 한 벌이어야 한다."""
+
+    def _card(
+        self, client: TestClient, headers: dict[str, str], material_id: str, **extra: Any
+    ) -> Any:
+        made = client.post(
+            "/api/fitting/cards",
+            json={
+                "material_id": material_id,
+                "test_type_key": "tensile",
+                "orientation": "MD",
+                "label": "칸 배치",
+                **extra,
+            },
+            headers=headers,
+        )
+        assert made.status_code == 201, made.text
+        return made.json()
+
+    def test_값마다_덱의_자리와_덱의_계로_옮긴_값을_준다(
+        self, client: TestClient, admin_headers: dict[str, str], ready: dict[str, Any]
+    ) -> None:
+        card = self._card(
+            client, admin_headers, ready["id"], poisson_ratio=0.3, density=7850.0
+        )
+
+        got = client.get(
+            f"/api/fitting/cards/{card['id']}/export/layout",
+            params={"format": "dyna", "units": "mm_n_tonne"},
+            headers=admin_headers,
+        )
+
+        assert got.status_code == 200, got.text
+        body = got.json()
+        assert body["ok"] is True
+        # **미리보기가 곧 내려받을 덱이다.**
+        exported = client.get(
+            f"/api/fitting/cards/{card['id']}/export",
+            params={"format": "dyna", "units": "mm_n_tonne"},
+            headers=admin_headers,
+        )
+        assert body["text"].splitlines() == exported.text.splitlines()
+        assert body["filename"].endswith("_mm_n_tonne.k")
+        lines = body["text"].splitlines()
+        values = {one["name"]: one for one in body["values"]}
+        density = values["elastic.density"]
+        assert density["unit"] == "tonne/mm3"
+        assert density["value"] == pytest.approx(7.85e-9)
+        span = density["spans"][0]
+        # 짚은 자리의 글자를 숫자로 읽으면 그 값이다.
+        text = lines[span["line"]][span["start"] : span["end"]]
+        assert float(text) == pytest.approx(7.85e-9)
+        stress = values["table.true_stress"]
+        assert stress["column"] is True and stress["rows"] > 1
+        assert len(stress["spans"]) >= stress["rows"] - 1
+
+    def test_파단_칸을_고르면_미리보기와_내려받기가_같이_켠다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        ready: dict[str, Any],
+    ) -> None:
+        """ADR 0059 후속(2026-10-08) — 내보낼 때 고르면 ln(1+A) 가 FAIL 칸에 선다.
+
+        고른 것은 카드가 아니라 그 덱 한 벌의 결정이라 카드는 안 바뀐다. 미리보기도 같은
+        덱이어야 한다."""
+        from app.modules.fitting.models import PropertyCard
+
+        card = self._card(
+            client, admin_headers, ready["id"], poisson_ratio=0.3, density=7850.0
+        )
+        row = db.get(PropertyCard, uuid.UUID(card["id"]))
+        assert row is not None
+        blocks = json.loads(json.dumps(row.blocks))
+        blocks["table"].setdefault("values", {})["elongation_at_break"] = 0.25
+        row.blocks = blocks
+        db.commit()
+        url = f"/api/fitting/cards/{card['id']}/export"
+        chosen = {"format": "dyna", "units": "si", "fail_from_elongation": "true"}
+
+        layout = client.get(f"{url}/layout", params=chosen, headers=admin_headers)
+        exported = client.get(url, params=chosen, headers=admin_headers)
+
+        assert layout.status_code == 200 and exported.status_code == 200, exported.text
+        assert layout.json()["text"].splitlines() == exported.text.splitlines()
+        # 고를 수 있다는 것을 서버가 그려 보고 알린다 — 화면이 형식 이름을 외우지 않는다.
+        assert layout.json()["fail_option"] is True
+        assert layout.json()["fail_from_elongation"] is True
+        abaqus = client.get(
+            f"{url}/layout", params={**chosen, "format": "abaqus"}, headers=admin_headers
+        ).json()
+        assert abaqus["ok"] is True and abaqus["fail_option"] is False
+        assert "$ FAIL = ln(1+A) = 0.2231 from elongation at break A=25.0%" in exported.text
+        plain = client.get(
+            url, params={"format": "dyna", "units": "si"}, headers=admin_headers
+        )
+        assert "$ FAIL not set - estimate from elongation at break A=25.0%:" in plain.text
+        assert "$ FAIL = ln(1+A)" not in plain.text
+
+    def test_못_내는_형식은_200_으로_까닭을_든다(
+        self, client: TestClient, admin_headers: dict[str, str], ready: dict[str, Any]
+    ) -> None:
+        card = self._card(client, admin_headers, ready["id"])
+
+        got = client.get(
+            f"/api/fitting/cards/{card['id']}/export/layout",
+            params={"format": "dyna", "units": "si"},
+            headers=admin_headers,
+        )
+
+        assert got.status_code == 200, got.text
+        assert got.json()["ok"] is False
+        assert "푸아송비" in got.json()["error"]
 
 
 class Test뽑은_덱을_되읽어_대조한다:
@@ -2718,6 +3003,50 @@ class Test뽑은_덱을_되읽어_대조한다:
         # SI 숫자가 덱에 있으면 그것이야말로 환산 누락이다.
         assert body["found"]["elastic.density"] == pytest.approx(7.85e-9)
         assert body["found"]["elastic.youngs_modulus"] == pytest.approx(200e9 / 1e6)
+
+    def test_실린_값은_흔들어_판정하고_총변형률_표도_끝까지_본다(
+        self, client: TestClient, admin_headers: dict[str, str], ready: dict[str, Any]
+    ) -> None:
+        """VOC 46 · 47(2026-11-14) — 숫자 덩어리의 부분 문자열을 읽어 우연히 맞으면
+        「찾음」 이었다(실리지 않은 값 76건). 표에 총변형률을 쓰는 Nastran 은 소성변형률을
+        못 찾아 「잘렸다」 고 했다. 이제 값을 흔들어 덱이 바뀌는지로 본다 — 칸 배치가 짚은 값과
+        같아야 한다."""
+        card = client.post(
+            "/api/fitting/cards",
+            json={
+                "material_id": ready["id"],
+                "test_type_key": "tensile",
+                "orientation": "MD",
+                "label": "흔들기",
+                "poisson_ratio": 0.3,
+                "density": 7850.0,
+            },
+            headers=admin_headers,
+        ).json()
+        for fmt in ("nastran_plastic", "optistruct_plastic", "dyna"):
+            checked = client.post(
+                f"/api/fitting/cards/{card['id']}/export/check",
+                json={"format": fmt, "units": "si"},
+                headers=admin_headers,
+            ).json()
+            checks = {one["name"]: one for one in checked["checks"]}
+            assert checks["표"]["ok"] is True, (fmt, checks["표"])
+            layout = client.get(
+                f"/api/fitting/cards/{card['id']}/export/layout",
+                params={"format": fmt, "units": "si"},
+                headers=admin_headers,
+            ).json()
+            unused = {one["name"] for one in layout["unused"]}
+            # 이 형식이 안 쓰는 값은 「찾음」 에 없다.
+            assert not unused & set(checked["found"]), (fmt, unused & set(checked["found"]))
+
+        elastic = client.post(
+            f"/api/fitting/cards/{card['id']}/export/check",
+            json={"format": "dyna_elastic", "units": "si"},
+            headers=admin_headers,
+        ).json()
+        # 표를 안 싣는 형식에는 「잘렸나」 를 묻지 않는다.
+        assert "표" not in {one["name"] for one in elastic["checks"]}
 
     def test_기대값이_다르면_짚는다(
         self, client: TestClient, admin_headers: dict[str, str], ready: dict[str, Any]
@@ -3383,8 +3712,10 @@ class Test예제_덱_읽기:
     ) -> None:
         """**여기가 「막연하다」 를 없애는 자리다.** 화면은 숫자만 보지만, 덱을
         올린 사람은 그것이 자기 재료의 덱임을 안다."""
+        # 카드 값(SI)과 대어 이름을 붙이는 시험이라 SI 덱을 고른다.
         deck = client.get(
-            f"/api/fitting/cards/{card['id']}/export?format=abaqus", headers=admin_headers
+            f"/api/fitting/cards/{card['id']}/export?format=abaqus&units=si",
+            headers=admin_headers,
         )
         body = client.post(
             "/api/fitting/export-profiles/scan",

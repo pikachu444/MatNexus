@@ -39,6 +39,7 @@ vi.mock('@/modules/materials/api.groups', () => ({
 const createRateCard = vi.fn()
 const createViscoelastic = vi.fn()
 const createCardFromGroup = vi.fn()
+const blocks = vi.fn()
 vi.mock('@/modules/fitting/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/fitting/api')>()),
   fittingApi: {
@@ -47,11 +48,19 @@ vi.mock('@/modules/fitting/api', async (importOriginal) => ({
     createCardFromGroup: (...args: unknown[]) => createCardFromGroup(...args),
     // 카드 대화상자가 물려받을 밀도·푸아송비를 묻는다.
     inherited: () => Promise.resolve([]),
+    // 그래프 선언은 카드 블록이 갖는다 — 묶음 결과도 그 선언으로 그린다.
+    blocks: () => blocks(),
   },
 }))
 
 vi.mock('@/modules/tests/api', () => ({
   testsApi: { runs: (...args: unknown[]) => runs(...args) },
+}))
+
+const processingResults = vi.fn()
+vi.mock('@/modules/processing/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/modules/processing/api')>()),
+  processingApi: { results: (...args: unknown[]) => processingResults(...args) },
 }))
 
 const SPEC = {
@@ -147,6 +156,8 @@ beforeEach(() => {
   ofMaterial.mockResolvedValue([ROW])
   runs.mockResolvedValue(RUNS)
   create.mockResolvedValue(ROW)
+  blocks.mockReset()
+  blocks.mockResolvedValue([])
 })
 
 describe('묶음 목록', () => {
@@ -523,6 +534,102 @@ describe('후보의 조건은 서버가 말한다', () => {
     expect(screen.queryByText(/마스터커브가 있는 시험만/)).not.toBeInTheDocument()
   })
 
+  it('종류마다 조건이 다른 묶음은 시험마다 그 종류의 조건으로 거른다', async () => {
+    // 2026-11-15(VOC 52) — 응력완화 + DMA 를 잇는 묶음: 응력완화는 채택된 결과, DMA 는 마스터커브.
+    kinds.mockResolvedValue([
+      {
+        ...RATE_SPEC,
+        id: 'relaxation.dma_coupled',
+        label: '응력완화 + DMA 마스터커브',
+        applies_to: ['stress_relaxation', 'dma_sweep'],
+        needs: 'adopted_result',
+        needs_by_type: { stress_relaxation: 'adopted_result', dma_sweep: 'master_curve' },
+        params: [],
+      },
+    ])
+    runs.mockResolvedValue({
+      items: [
+        { id: 's1', record_name: 'A_SRX_01', test_type_key: 'stress_relaxation', adopted_result_id: 'p1' },
+        { id: 's2', record_name: 'B_SRX_01', test_type_key: 'stress_relaxation', adopted_result_id: null },
+        { id: 'd1', record_name: 'C_DMA_01', test_type_key: 'dma_sweep', adopted_result_id: null, master_curve_count: 1 },
+        { id: 'd2', record_name: 'D_DMA_01', test_type_key: 'dma_sweep', adopted_result_id: 'p9', master_curve_count: 0 },
+      ],
+      total: 4,
+      limit: 200,
+      offset: 0,
+    })
+    show(<GroupsPanel materialId="m1" />)
+    await userEvent.click(await screen.findByRole('button', { name: '글로벌 피팅' }))
+
+    expect(await screen.findByLabelText('A_SRX_01 선택')).toBeInTheDocument()
+    expect(screen.getByLabelText('C_DMA_01 선택')).toBeInTheDocument()
+    expect(screen.queryByLabelText('B_SRX_01 선택')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('D_DMA_01 선택')).not.toBeInTheDocument()
+    expect(screen.getByText(/dma_sweep: 대표 마스터커브/)).toBeInTheDocument()
+    expect(screen.getByText(/2건은 조건이 없어 제외/)).toBeInTheDocument()
+  })
+
+  it('채택하지 않은 결과도 쓰기를 켜면 미채택 시험이 뜨고, 고른 결과를 보낸다', async () => {
+    // VOC 49(2026-11-14) — 등가 E 처럼 공식 물성으로 채택하지 않는 값도 카드로 가야 한다.
+    kinds.mockResolvedValue([{ ...RATE_SPEC, min_members: 1 }])
+    runs.mockResolvedValue({
+      items: [
+        { id: 'r2', record_name: 'B_TEN_01', test_type_key: 'tensile', adopted_result_id: null },
+      ],
+      total: 1,
+      limit: 200,
+      offset: 0,
+    })
+    processingResults.mockResolvedValue([
+      { id: 'p9', is_adopted: false, recipe_label: '등가 E', created_at: '2026-11-14T01:00:00Z' },
+    ])
+    create.mockResolvedValue({})
+    show(<GroupsPanel materialId="m1" />)
+    await userEvent.click(await screen.findByRole('button', { name: '글로벌 피팅' }))
+    expect(screen.queryByLabelText('B_TEN_01 선택')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByLabelText(/채택하지 않은 결과도 쓰기/))
+    await userEvent.click(await screen.findByLabelText('B_TEN_01 선택'))
+    const choose = await screen.findByLabelText('B_TEN_01 쓸 결과')
+    choose.focus()
+    expect(await screen.findByRole('option', { name: /미채택 · 등가 E/ })).toBeInTheDocument()
+    await userEvent.selectOptions(choose, 'p9')
+    await userEvent.click(screen.getByRole('button', { name: /시편 1건 적합/ }))
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ run_ids: ['r2'], results: { r2: 'p9' } })
+    )
+  })
+
+  it('표로 넣은 시험(imported)도 요약값 묶음의 후보다', async () => {
+    // v1.285.0 보고: 「완료」 만 불러와 표 입력 피로 시험 26건이 S-N 후보에서 0건이었다.
+    kinds.mockResolvedValue([
+      {
+        ...SPEC,
+        id: 'fatigue.sn_curve',
+        label: 'S-N 곡선',
+        applies_to: ['fatigue'],
+        needs: 'summary',
+        params: [],
+        makes_values: [],
+      },
+    ])
+    runs.mockResolvedValue({
+      items: [
+        { id: 'f1', record_name: 'F_01', test_type_key: 'fatigue', status: 'imported' },
+        { id: 'f2', record_name: 'F_02', test_type_key: 'fatigue', status: 'imported' },
+      ],
+      total: 2,
+      limit: 200,
+      offset: 0,
+    })
+    show(<GroupsPanel materialId="m1" />)
+    await userEvent.click(await screen.findByRole('button', { name: '글로벌 피팅' }))
+    expect(await screen.findByLabelText('F_01 선택')).toBeInTheDocument()
+    expect(screen.getByLabelText('F_02 선택')).toBeInTheDocument()
+    expect(runs).toHaveBeenCalledWith(expect.objectContaining({ readable: true }))
+    expect(runs).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'parsed' }))
+  })
+
   it('실수 칸은 숫자로 보낸다', async () => {
     kinds.mockResolvedValue([RATE_SPEC])
     runs.mockResolvedValue({
@@ -622,6 +729,8 @@ describe('후보의 조건은 서버가 말한다', () => {
     await userEvent.click(await screen.findByRole('button', { name: /^생성$/ }))
     const dialog = await screen.findByRole('dialog')
     expect(dialog).toHaveTextContent('점탄성 카드 생성')
+    // **기준 온도 하나라고 적지 않는다** — v1.280 부터 묶음 카드는 온도 이동을 싣는다.
+    expect(dialog).toHaveTextContent('온도 이동: 없음 — 기준 온도에서만 유효')
     await userEvent.click(within(dialog).getByRole('button', { name: '생성' }))
     await waitFor(() =>
       expect(createViscoelastic).toHaveBeenCalledWith(
@@ -629,6 +738,52 @@ describe('후보의 조건은 서버가 말한다', () => {
       )
     )
     expect(onCardMade).toHaveBeenCalled()
+  })
+
+  it('항이 있어도 카드를 선언한 묶음(응력완화)은 공용 길이다 — DMA 창으로 가지 않는다', async () => {
+    // 전에는 항이 있으면 「마스터커브를 한 번에 맞춘」 DMA 창이 열렸다(2026-10-13).
+    ofMaterial.mockResolvedValue([
+      {
+        ...ROW,
+        id: 'g5',
+        plugin_id: 'relaxation.prony',
+        options: {},
+        used: ['A', 'B'],
+        values: { equilibrium_pa: 2.0e6, instantaneous_pa: 5.0e6, term_count: 3 },
+        detail: { terms: [{}, {}, {}] },
+        warnings: [],
+      },
+    ])
+    kinds.mockResolvedValue([
+      {
+        id: 'relaxation.prony',
+        label: '완화 Prony (시간 영역)',
+        applies_to: ['stress_relaxation'],
+        needs: 'adopted_result',
+        params: [],
+        makes_values: [
+          { key: 'equilibrium_pa', label: '장기 탄성률 E∞', si_unit: 'Pa' },
+          { key: 'instantaneous_pa', label: '순간 탄성률 E₀', si_unit: 'Pa' },
+        ],
+        makes_card: true,
+      },
+    ])
+    createCardFromGroup.mockResolvedValue({ id: 'c12', material_id: 'm1' })
+    show(<GroupsPanel materialId="m1" />)
+
+    await screen.findByText('완화 Prony (시간 영역)')
+    expect(screen.getAllByRole('button', { name: /^생성$/ })).toHaveLength(1)
+    await userEvent.click(screen.getByRole('button', { name: /^생성$/ }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('완화 Prony (시간 영역) 카드 생성')
+    expect(dialog).not.toHaveTextContent('마스터커브')
+    await userEvent.click(within(dialog).getByRole('button', { name: '생성' }))
+    await waitFor(() =>
+      expect(createCardFromGroup).toHaveBeenCalledWith(
+        expect.objectContaining({ group_result_id: 'g5' })
+      )
+    )
+    expect(createViscoelastic).not.toHaveBeenCalled()
   })
 
   it('카드를 만들 수 있다고 서버가 말한 묶음은 공용 길로 카드가 된다', async () => {
@@ -709,5 +864,111 @@ describe('후보의 조건은 서버가 말한다', () => {
         expect.objectContaining({ group_result_id: 'g2', poisson_ratio: null, density: null })
       )
     )
+  })
+})
+
+describe('묶음 결과의 그래프', () => {
+  // v1.296.0 다음 할 일: S-N 카드에는 「그래프 보기」 가 섰는데, 재료 화면의 묶음 결과에서는
+  // 점과 Basquin 계수를 숫자로만 봤다. 블록 이름도 플러그인 id 도 지어낸 것이다 — 화면이 S-N 을
+  // 외우면 이 시험이 못 그린다.
+  const PLOTTED = {
+    key: 'imaginary_curve',
+    label: '지어낸 곡선',
+    help: '점과 멱법칙 계수.',
+    in_deck: false,
+    produces: [
+      { key: 'coef', label: '계수', si_unit: 'Pa', help: null },
+      { key: 'power', label: '지수', si_unit: '1', help: null },
+    ],
+    rows: [
+      { key: 'life', label: '수명', si_unit: '1', help: null },
+      { key: 'level', label: '진폭', si_unit: 'Pa', help: null },
+      { key: 'stopped', label: '멈춤', si_unit: '1', help: null },
+    ],
+    plot: {
+      x: 'life',
+      y: 'level',
+      log_x: true,
+      log_y: true,
+      hollow: 'stopped',
+      line: { coefficient: 'coef', exponent: 'power' },
+    },
+  }
+  const POINTS = [
+    { member: 'A', life: 1e4, level: 4e8, stopped: false },
+    { member: 'B', life: 1e5, level: 3.2e8, stopped: false },
+    { member: 'C', life: 1e7, level: 2.4e8, stopped: true },
+  ]
+
+  it('점이 블록 그래프 선언의 키를 들면 그 선언대로 점 · 빈 점 · 계수 선을 그린다', async () => {
+    ofMaterial.mockResolvedValue([
+      {
+        ...ROW,
+        id: 'g7',
+        plugin_id: 'imaginary.group',
+        options: {},
+        used: ['A', 'B'],
+        values: { coef: 1e9, power: -0.1 },
+        detail: { points: POINTS },
+        warnings: [],
+      },
+    ])
+    blocks.mockResolvedValue([PLOTTED, { ...PLOTTED, key: 'no_plot', plot: null }])
+    show(<GroupsPanel materialId="m1" />)
+
+    await userEvent.click(await screen.findByRole('button', { name: '그래프 보기' }))
+    const groups = screen.getAllByTestId('chart-dots')
+    expect(groups.map((one) => one.getAttribute('aria-label'))).toEqual(['점', '멈춤'])
+    expect(groups[0].querySelectorAll('circle')).toHaveLength(2)
+    expect(groups[1].querySelectorAll('circle')).toHaveLength(1)
+    expect(screen.getByText('계수로 그린 선')).toBeInTheDocument()
+    expect(screen.getByText('진폭 (MPa)')).toBeInTheDocument()
+  })
+
+  it('점의 키가 같은 선언이 둘이면 계수 선의 키가 결과에 있는 쪽으로 그린다', async () => {
+    // 한 직선 · 2구간 S-N 이 그렇다(2026-11-14) — 점만 보고 고르면 2구간 결과에 한 직선
+    // 그래프가 잡혀 선이 빠졌다.
+    const BENT = {
+      ...PLOTTED,
+      key: 'imaginary_bent',
+      rows: PLOTTED.rows.map((one) =>
+        one.key === 'level' ? { ...one, label: '꺾인 진폭' } : one
+      ),
+      plot: {
+        ...PLOTTED.plot,
+        line: { coefficient: 'a1', exponent: 'b1', knee: 'knee', exponent2: 'b2' },
+      },
+    }
+    ofMaterial.mockResolvedValue([
+      {
+        ...ROW,
+        id: 'g11',
+        plugin_id: 'imaginary.bent',
+        options: {},
+        used: ['A', 'B'],
+        values: { a1: 1e9, b1: -0.1, knee: 5e4, b2: -0.05 },
+        detail: { points: POINTS },
+        warnings: [],
+      },
+    ])
+    blocks.mockResolvedValue([PLOTTED, BENT])
+    show(<GroupsPanel materialId="m1" />)
+
+    await userEvent.click(await screen.findByRole('button', { name: '그래프 보기' }))
+    expect(screen.getByText('꺾인 진폭 (MPa)')).toBeInTheDocument()
+    expect(screen.getByText('계수로 그린 선')).toBeInTheDocument()
+  })
+
+  it('점이 없거나 선언의 키를 안 들면 그래프 단추가 없다', async () => {
+    ofMaterial.mockResolvedValue([
+      { ...ROW, id: 'g8', detail: { points: [{ member: 'A', other: 1 }] } },
+      { ...ROW, id: 'g9', detail: { method: 'representative' } },
+      { ...ROW, id: 'g10', values: { coef: 1e9, power: -0.1 }, detail: { points: POINTS } },
+    ])
+    blocks.mockResolvedValue([PLOTTED])
+    show(<GroupsPanel materialId="m1" />)
+    // 그려지는 하나가 선 뒤에 센다 — 블록이 오기 전의 빈 화면에서 틀린 이유로 통과하지 않게.
+    await screen.findByRole('button', { name: '그래프 보기' })
+    expect(screen.getAllByRole('button', { name: '그래프 보기' })).toHaveLength(1)
   })
 })

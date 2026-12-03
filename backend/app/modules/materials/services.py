@@ -16,20 +16,69 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.accounts.models import User
-from app.modules.materials.models import USE_AXES, Material, MaterialUse, Sample, Specimen
+from app.modules.materials import parts
+from app.modules.materials.models import Material, MaterialPart, Sample, Specimen
+from app.modules.materials.schemas import MaterialCreateRequest
 from app.modules.tests.models import TestRun, TestType
 from app.modules.vocabulary import services as vocabulary_services
 from app.modules.workspaces.models import Workspace
 from app.shared import audit, permissions, vocabulary_hooks
+from app.shared.display import DENSITY_SI_RANGE
 from app.shared.errors import AppError, Conflict, Forbidden, NotFound
 from matcore import naming, units
 
 logger = logging.getLogger(__name__)
 
 # --- 단위 -------------------------------------------------------------------
+
+
+def density_to_si(value: float | None, unit: str) -> float | None:
+    """밀도를 SI 로 — **울타리(`DENSITY_SI_RANGE`) 밖이면 거절한다.**
+
+    밀도는 단위가 틀려도 숫자만으로는 안 드러난다. 화면 값 7.85e-9 를 단위 없이 보내면(이제
+    기본은 SI 다) 7.85e-9 kg/m³ 가 되고, 읽은 7850 을 tonne/mm3 로 적어 보내면 7.85e15 가
+    된다 — 둘 다 오류 없이 저장되던 자리다. 카드가 이미 같은 울타리로 막는다.
+    """
+    si = to_si(value, unit, field="밀도", dimension="density")
+    if si is None:
+        return None
+    low, high = DENSITY_SI_RANGE
+    if not low <= si <= high:
+        raise AppError(
+            "MNX-MATERIALS-0037",
+            f"밀도가 {si:g} kg/m³ 가 됩니다 — 말이 되는 범위({low:g}~{high:g})가 아닙니다. "
+            f"보낸 단위는 {unit!r} 입니다: 단위를 안 적으면 SI(kg/m³, 강판 7850)로 읽고, "
+            "화면 값(tonne/mm³, 강판 7.85e-9)이면 `density_unit` 을 'tonne/mm3' 로 "
+            "함께 보내세요.",
+            status=422,
+        )
+    return si
+
+
+#: 시편 치수의 울타리 — **1 m 를 넘는 시편은 없다.** 단위를 안 적은 치수가 SI(m) 로 읽히게
+#: 되며(2026-09-24) mm 로 적은 값을 단위 없이 보내면 1000배가 된다 — 폭 12.5 가 12.5 m,
+#: 게이지 50 이 50 m. 한 시편의 세 칸 중 하나만 걸려도 요청 전체가 멈추므로 실수는 거의 다
+#: 잡힌다(두께 0.8 은 0.8 m 로 빠져나가도 폭·게이지가 걸린다). 아래쪽은 안 막는다 — 필름
+#: 두께는 µm 라 작은 값이 정상이다.
+SPECIMEN_LENGTH_MAX_M = 1.0
+
+
+def specimen_length_to_si(value: float | None, unit: str, *, field: str) -> float | None:
+    """시편 치수를 SI 로 — **1 m 를 넘으면 거절한다**(`SPECIMEN_LENGTH_MAX_M`)."""
+    si = to_si(value, unit, field=field, dimension="length")
+    if si is not None and si > SPECIMEN_LENGTH_MAX_M:
+        raise AppError(
+            "MNX-MATERIALS-0038",
+            f"{field} 값이 {si:g} m 가 됩니다 — {SPECIMEN_LENGTH_MAX_M:g} m 를 넘는 시편은 "
+            f"없습니다. 보낸 단위는 {unit!r} 입니다: 단위를 안 적으면 SI(m)로 읽고, mm 로 "
+            "적은 값이면 `length_unit` 을 'mm' 로 함께 보내세요.",
+            status=422,
+        )
+    return si
 
 
 def to_si(value: float | None, unit: str, *, field: str, dimension: str) -> float | None:
@@ -94,20 +143,80 @@ def get_material(db: Session, user: User, material_id: uuid.UUID) -> Material:
     return material
 
 
-def require_writable(db: Session, user: User, material: Material) -> None:
-    """전역 재료는 관리자만 고친다.
+def foreign_descendants(
+    db: Session, editor: permissions.Editor, material: Material
+) -> list[str]:
+    """통째로 지우면 함께 사라질 **남의 자료** — 사람 말로(`시험 5건(김철수)`).
 
-    아니면 A부서가 이름을 바꿔 B부서 데이터의 맥락이 사라진다 — 전역으로 올린
-    순간 그 재료는 특정 부서의 것이 아니게 된다.
+    재료를 고칠 수 있다고 그 아래 남이 붙인 시료·시편·시험까지 지울 수 있으면 안 된다
+    (ADR 0035 D4 계층). 층마다 제 등록자가 있고, 지우는 것은 그 사람의 일이다. 막을 때
+    **누구의 무엇 때문인지** 말해야 사람이 그 사람을 찾아간다.
     """
-    if user.is_system_admin:
-        return
-    if material.owner_workspace_id is None:
-        raise Forbidden(
-            "MNX-MATERIALS-0007", "전역 재료는 시스템 관리자만 수정할 수 있습니다."
+    if editor.steward:
+        return []
+    samples, specimens, runs = deletable_tree(db, material)
+    return _foreign(db, editor, [("시료", samples), ("시편", specimens), ("시험", runs)])
+
+
+def foreign_below_sample(db: Session, editor: permissions.Editor, sample: Sample) -> list[str]:
+    """시료를 통째로 지우면 함께 사라질 **남의 자료** — 재료와 같은 규칙(ADR 0035 D4)."""
+    if editor.steward:
+        return []
+    specimens, runs = sample_tree(db, sample)
+    return _foreign(db, editor, [("시편", specimens), ("시험", runs)])
+
+
+def specimen_runs(
+    db: Session, specimen_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, list[TestRun]]:
+    """고른 시편마다 매달린 **살아 있는** 시험(2026-10-20). 한 번에 읽는다 — 시편마다 물으면
+    200장을 고른 화면이 200번 묻는다."""
+    found: dict[uuid.UUID, list[TestRun]] = {}
+    if not specimen_ids:
+        return found
+    for run in db.scalars(
+        select(TestRun).where(
+            TestRun.specimen_id.in_(list(specimen_ids)), TestRun.deleted_at.is_(None)
         )
-    if material.owner_workspace_id not in my_workspace_ids(db, user):
-        raise Forbidden("MNX-MATERIALS-0008", "이 재료를 수정할 권한이 없습니다.")
+    ):
+        found.setdefault(run.specimen_id, []).append(run)
+    return found
+
+
+def foreign_below_specimen(
+    db: Session, editor: permissions.Editor, runs: Sequence[TestRun]
+) -> list[str]:
+    """시편을 지우면 함께 사라질 **남의 시험** — 재료 · 시료와 같은 규칙(ADR 0035 D4)."""
+    if editor.steward:
+        return []
+    return _foreign(db, editor, [("시험", runs)])
+
+
+def _foreign(
+    db: Session,
+    editor: permissions.Editor,
+    rows: Sequence[tuple[str, Sequence[Sample] | Sequence[Specimen] | Sequence[TestRun]]],
+) -> list[str]:
+    counts: dict[tuple[str, uuid.UUID | None], int] = {}
+    for label, found in rows:
+        for row in found:
+            if not editor.allows(row):
+                key = (label, row.registered_by_id)
+                counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return []
+    people = {
+        user_id: name
+        for user_id, name in db.execute(
+            select(User.id, User.display_name).where(
+                User.id.in_([uid for _, uid in counts if uid is not None])
+            )
+        )
+    }
+    return [
+        f"{label} {count}건({people.get(uid, '등록자 없음') if uid else '등록자 없음'})"
+        for (label, uid), count in counts.items()
+    ]
 
 
 def resolve_workspace(db: Session, user: User, slug: str | None) -> Workspace:
@@ -392,23 +501,21 @@ def next_specimen_seq(db: Session, sample_id: uuid.UUID, orientation: str) -> in
 def uses_of(
     db: Session, material_ids: Sequence[uuid.UUID]
 ) -> dict[uuid.UUID, dict[str, list[str]]]:
-    """재료들의 용도를 **한 번에** 읽는다.
+    """재료들의 **이름 목록**(적용 제품 · 파트)을 한 번에 — 적용 부품 줄에서 뽑는다(ADR
+    0064)."""
+    return parts.summary(db, material_ids)
 
-    목록이 재료마다 물으면 N+1 이다. 200건짜리 화면에서 그것이 200번이 된다.
-    """
-    empty: dict[str, list[str]] = {axis: [] for axis in USE_AXES}
+
+def part_counts(db: Session, material_ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, int]:
+    """재료들의 적용 부품 줄 수 — 목록 한 번에(N+1 을 피한다)."""
     if not material_ids:
         return {}
-    found: dict[uuid.UUID, dict[str, list[str]]] = {}
-    rows = db.scalars(
-        select(MaterialUse)
-        .where(MaterialUse.material_id.in_(material_ids))
-        .order_by(MaterialUse.axis, MaterialUse.position, MaterialUse.value)
+    rows = db.execute(
+        select(MaterialPart.material_id, func.count())
+        .where(MaterialPart.material_id.in_(list(material_ids)))
+        .group_by(MaterialPart.material_id)
     )
-    for row in rows:
-        found.setdefault(row.material_id, {axis: [] for axis in USE_AXES})
-        found[row.material_id].setdefault(row.axis, []).append(row.value)
-    return {mid: found.get(mid, dict(empty)) for mid in material_ids}
+    return {material_id: int(count) for material_id, count in rows}
 
 
 def set_uses(
@@ -419,64 +526,14 @@ def set_uses(
     *,
     created_by_id: uuid.UUID | None = None,
 ) -> None:
-    """한 축의 용도를 **통째로 갈아 끼운다.**
-
-    줄 하나를 지운 것과 안 보낸 것을 구별할 방법이 없어서다 — 선언 물성과 같은
-    규칙이다. 안 보내면 이 함수를 아예 안 부른다.
-
-    기준정보를 거친다(ADR 0010). 값마다 용어를 찾거나 만들고 `usage_count` 를
-    옮긴다 — **여기서 안 옮기면** 피커에 「쓰이지 않는 값」 이 남고 관리 화면의
-    「쓰는 곳」 이 거짓말을 한다.
-    """
-    if axis not in USE_AXES:
-        raise AppError("MNX-MATERIALS-0014", f"모르는 용도 축입니다: {axis}", status=422)
-
-    before = list(
-        db.scalars(
-            select(MaterialUse).where(
-                MaterialUse.material_id == material.id, MaterialUse.axis == axis
-            )
-        )
-    )
-    for row in before:
-        vocabulary_services.bump_usage(db, row.term_id, -1)
-        db.delete(row)
-    # 지운 줄이 아직 세션에 남아 있으면 유일 제약에 걸린다 — 같은 값을 다시
-    # 넣는 것이 가장 흔한 경우다(하나만 더 붙이는 수정).
-    db.flush()
-
-    vocabulary = vocabulary_services.get_vocabulary(db, axis)
-    seen: set[uuid.UUID] = set()
-    for position, raw in enumerate(values):
-        term = vocabulary_services.resolve_or_create(
-            db, vocabulary, raw, created_by_id=created_by_id
-        )
-        if term is None or term.id in seen:
-            # 빈 값과 **같은 값 두 번**은 넘긴다. 목록에 같은 칩이 둘 보이면
-            # 사람은 둘 중 하나가 다른 뜻이라고 읽는다.
-            continue
-        seen.add(term.id)
-        db.add(
-            MaterialUse(
-                material_id=material.id,
-                axis=axis,
-                term_id=term.id,
-                value=term.value,
-                position=position,
-            )
-        )
-        vocabulary_services.bump_usage(db, term.id, 1)
-    db.flush()
+    """예전 칸(`applied_products` · `applied_parts`)으로 저장한 것 — **이름만 있는 줄**만 갈아
+    끼운다(`parts.set_names`). 부품코드 · 제품 · 사업부가 붙은 줄은 표에서만 고친다."""
+    parts.set_names(db, material, axis, values, created_by_id=created_by_id)
 
 
 def release_uses(db: Session, material: Material) -> None:
-    """재료가 사라질 때 용도의 `usage_count` 를 되돌린다.
-
-    줄은 남긴다 — 재료가 소프트 삭제라 되살릴 수 있어야 하고, 세는 쪽은 이미
-    지워진 재료를 빼고 센다(`vocabulary._COUNT_SOURCES`).
-    """
-    for row in db.scalars(select(MaterialUse).where(MaterialUse.material_id == material.id)):
-        vocabulary_services.bump_usage(db, row.term_id, -1)
+    """재료가 사라질 때 적용 부품의 `usage_count` 를 되돌린다. 줄은 남긴다(되살릴 수 있다)."""
+    parts.release_all(db, material)
 
 
 def registrant_names(rows: Sequence[Any], db: Session) -> dict[uuid.UUID | None, str]:
@@ -570,7 +627,18 @@ def deletable_tree(
     )
     if not samples:
         return [], [], []
-    sample_ids = [one.id for one in samples]
+    specimens, runs = _below_samples(db, [one.id for one in samples])
+    return samples, specimens, runs
+
+
+def sample_tree(db: Session, sample: Sample) -> tuple[list[Specimen], list[TestRun]]:
+    """이 시료에 매달린 **살아 있는** 시편 · 시험(2026-10-20). 재료와 같은 셈이다."""
+    return _below_samples(db, [sample.id])
+
+
+def _below_samples(
+    db: Session, sample_ids: Sequence[uuid.UUID]
+) -> tuple[list[Specimen], list[TestRun]]:
     specimens = list(
         db.scalars(
             select(Specimen).where(
@@ -579,7 +647,7 @@ def deletable_tree(
         )
     )
     if not specimens:
-        return samples, [], []
+        return [], []
     specimen_ids = [one.id for one in specimens]
     runs = list(
         db.scalars(
@@ -588,7 +656,7 @@ def deletable_tree(
             )
         )
     )
-    return samples, specimens, runs
+    return specimens, runs
 
 
 def delete_plan(db: Session, material: Material) -> DeletePlan:
@@ -615,26 +683,7 @@ def delete_tree(db: Session, material: Material, *, actor: User, now: datetime) 
     """
     samples, specimens, runs = deletable_tree(db, material)
 
-    for run in runs:
-        run.deleted_at = now
-        vocabulary_services.release_bindings(db, run, vocabulary_services.TEST_RUN_BINDINGS)
-        # **건마다 남긴다.** 되돌리려면 먼저 무엇이 지워졌는지 알아야 하고,
-        # 파일 정리 잡이 나중에 파일을 치우면 그때는 정말로 되돌릴 수 없다.
-        audit.record(
-            db,
-            action=audit.TEST_RUN_DELETED,
-            actor=actor,
-            target_table="test_runs",
-            target_id=run.id,
-            target_label=run.source_filename or str(run.id),
-            workspace_id=run.workspace_id,
-            changes={"deleted_at": {"after": now.isoformat()}},
-        )
-    for specimen in specimens:
-        specimen.deleted_at = now
-        vocabulary_services.release_bindings(
-            db, specimen, vocabulary_services.SPECIMEN_BINDINGS
-        )
+    _bury(db, specimens, runs, actor=actor, now=now)
     for sample in samples:
         sample.deleted_at = now
         vocabulary_services.release_bindings(db, sample, vocabulary_services.SAMPLE_BINDINGS)
@@ -664,6 +713,93 @@ def delete_tree(db: Session, material: Material, *, actor: User, now: datetime) 
         },
     )
     return DeletePlan(samples=len(samples), specimens=len(specimens), test_runs=len(runs))
+
+
+def delete_sample_tree(
+    db: Session, sample: Sample, *, actor: User, now: datetime
+) -> DeletePlan:
+    """시료를 **아래까지** 지운다 — 시험 → 시편 → 시료(2026-10-20). 재료의 `delete_tree` 와
+    같은 길(`_bury`)을 지나고, 같은 규칙이다: 커밋은 부르는 쪽, 시험 허락도 부르는 쪽이 본다.
+
+    전에는 시편이 남은 시료를 못 지웠다 — 삭제 창은 「시편이 남아 있어 지울 수 없습니다」 라고
+    적어 놓고도 확인을 받았고, 누르면 서버가 거절해 아무 일도 없었다(사용자 보고). 휴지통에서
+    시료를 되살리면 함께 지운 시편 · 시험이 같이 돌아온다(`trash.services._tree`).
+    """
+    specimens, runs = sample_tree(db, sample)
+    _bury(db, specimens, runs, actor=actor, now=now)
+    sample.deleted_at = now
+    vocabulary_services.release_bindings(db, sample, vocabulary_services.SAMPLE_BINDINGS)
+    audit.record(
+        db,
+        action=audit.SAMPLE_DELETED,
+        actor=actor,
+        target_table="samples",
+        target_id=sample.id,
+        target_label=sample.record_name,
+        workspace_id=sample.workspace_id,
+        changes={
+            "deleted_at": {"after": now.isoformat()},
+            "cascade": {"after": {"specimens": len(specimens), "test_runs": len(runs)}},
+        },
+    )
+    return DeletePlan(samples=1, specimens=len(specimens), test_runs=len(runs))
+
+
+def delete_specimen_tree(
+    db: Session, specimen: Specimen, runs: Sequence[TestRun], *, actor: User, now: datetime
+) -> None:
+    """시편을 **매달린 시험까지** 지운다 — 시험 → 시편(2026-10-20). 재료 · 시료와 같은 길
+    (`_bury`)이고 같은 규칙이다: 커밋도 시험 허락도 부르는 쪽이 본다. 휴지통에서 시편을
+    되살리면 함께 지운 시험이 같이 돌아온다(`trash.services._tree`)."""
+    _bury(db, [specimen], runs, actor=actor, now=now)
+    audit.record(
+        db,
+        action=audit.SPECIMEN_DELETED,
+        actor=actor,
+        target_table="specimens",
+        target_id=specimen.id,
+        target_label=specimen.record_name,
+        workspace_id=specimen.workspace_id,
+        changes={
+            "deleted_at": {"after": now.isoformat()},
+            "cascade": {"after": {"test_runs": len(runs)}},
+        },
+    )
+
+
+def _bury(
+    db: Session,
+    specimens: Sequence[Specimen],
+    runs: Sequence[TestRun],
+    *,
+    actor: User,
+    now: datetime,
+) -> None:
+    """시험 → 시편 순서로 지운다. 재료 · 시료 통째로 지우기가 함께 지난다."""
+    for run in runs:
+        # **남의 시험이면 그 사람에게 남긴다** — 시험 목록에서 지우면 건마다 남는데
+        # (`tests.routes.delete_runs`), 통째로 지우는 길은 위의 재료 · 시료 · 시편에만 남겼다
+        # (2026-10-20 검토). 막는 판정은 이미 지났다(`foreign_below_*`).
+        permissions.note_edit(db, actor, run)
+        run.deleted_at = now
+        vocabulary_services.release_bindings(db, run, vocabulary_services.TEST_RUN_BINDINGS)
+        # **건마다 남긴다.** 되돌리려면 먼저 무엇이 지워졌는지 알아야 하고,
+        # 파일 정리 잡이 나중에 파일을 치우면 그때는 정말로 되돌릴 수 없다.
+        audit.record(
+            db,
+            action=audit.TEST_RUN_DELETED,
+            actor=actor,
+            target_table="test_runs",
+            target_id=run.id,
+            target_label=run.source_filename or str(run.id),
+            workspace_id=run.workspace_id,
+            changes={"deleted_at": {"after": now.isoformat()}},
+        )
+    for specimen in specimens:
+        specimen.deleted_at = now
+        vocabulary_services.release_bindings(
+            db, specimen, vocabulary_services.SPECIMEN_BINDINGS
+        )
 
 
 def workspace_names(db: Session, ids: Sequence[uuid.UUID | None]) -> dict[uuid.UUID, str]:
@@ -718,3 +854,88 @@ def rename_materials_of_grade(db: Session, term_id: uuid.UUID) -> None:
 
 
 vocabulary_hooks.on_rename("grade", rename_materials_of_grade)
+
+
+def record_name_for(payload: MaterialCreateRequest) -> str:
+    """이 값들이 만들 재료 이름. **이름을 만드는 곳은 서버 하나다**(ADR 0004)."""
+    return material_record_name(
+        grade=payload.grade,
+        details=payload.details,
+        spec_thickness_m=to_si(
+            payload.spec_thickness,
+            payload.spec_thickness_unit,
+            field="두께",
+            dimension="length",
+        ),
+    )
+
+
+def make_material(
+    db: Session, user: User, payload: MaterialCreateRequest, *, workspace: Workspace
+) -> Material:
+    """재료 하나를 만들어 세션에 넣는다 — **커밋은 부르는 쪽이 한다.**
+
+    하나씩 등록하는 길과 한꺼번에 넣는 길이 같은 코드를 지나게 하려고 뺐다.
+    두 벌로 두면 한쪽에만 기준정보 연결이 붙거나, 한쪽만 단위를 기록하는 일이
+    생긴다 — 그때 나는 차이는 몇 달 뒤 목록에서야 보인다.
+    """
+    record_name = record_name_for(payload)
+    ensure_name_free(db, owner_workspace_id=workspace.id, record_name=record_name)
+
+    material = Material(
+        owner_workspace_id=workspace.id,
+        record_name=record_name,
+        alias=payload.alias,
+        details=payload.details,
+        spec_thickness_m=to_si(
+            payload.spec_thickness,
+            payload.spec_thickness_unit,
+            field="두께",
+            dimension="length",
+        ),
+        density_si=density_to_si(payload.density, payload.density_unit),
+        poisson_ratio=payload.poisson_ratio,
+        input_units={
+            "spec_thickness": payload.spec_thickness_unit,
+            "density": payload.density_unit,
+        },
+        note=payload.note,
+        legacy_id=payload.legacy_id,
+        registered_by_id=user.id,
+    )
+    # Grade 는 기준정보를 거친다(ADR 0010). `SECC`/`secc` 가 서로 다른 재료를 만드는
+    # 것을 막는다 — 이 축의 이득이 가장 크다.
+    vocabulary_services.apply_bindings(
+        db,
+        material,
+        vocabulary_services.MATERIAL_BINDINGS,
+        payload.model_dump(),
+        created_by_id=user.id,
+    )
+    db.add(material)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        # **`ensure_name_free` 를 지나왔어도 부딪힌다.** 검사와 넣기 사이에 남이
+        # 같은 이름을 넣을 수 있다 — 그때 500 을 내면 사람은 자기가 뭘 잘못했는지
+        # 알 수 없다. 이름은 사람이 정한 값이라 말없이 바꾸지 않는다.
+        db.rollback()
+        raise Conflict(
+            "MNX-MATERIALS-0004",
+            f"같은 이름의 재료가 이미 있습니다: {material.record_name}",
+        ) from exc
+    # 용도는 재료의 칸이 아니라 매달린 줄이라, 재료가 id 를 받은 뒤에 붙는다.
+    set_uses(db, material, "product", payload.applied_products, created_by_id=user.id)
+    set_uses(db, material, "part", payload.applied_parts, created_by_id=user.id)
+    # **AI 가 만들었으면 남긴다**(화면에서 만든 것은 안 남는다 — `record_by_client`). 등록자
+    # 칸은 토큰 주인이라, 사람이 만든 재료와 구별할 길이 이것뿐이다(카드와 같은 까닭).
+    audit.record_by_client(
+        db,
+        action=audit.MATERIAL_CREATED_BY_CLIENT,
+        actor=user,
+        target_table="materials",
+        target_id=material.id,
+        target_label=material.record_name,
+        workspace_id=material.owner_workspace_id,
+    )
+    return material

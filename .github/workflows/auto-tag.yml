@@ -4,6 +4,12 @@
 # 릴리스를 만들지 않으므로, main 에 자유롭게 커밋하면서 배포 시점만 따로 정할 수
 # 있다(52에서 검증된 방식).
 #
+# **CI 가 통과한 커밋에만 태그를 단다**(2026-10-16). 전에는 package.json 이 바뀐 푸시에서
+# CI 와 나란히 돌아, v1.292.0 이 CI 빨강(새 설치가 마이그레이션에서 멈춤) 그대로 배포 패키지로
+# 나갔다. 이제 main 푸시의 CI 가 끝나 통과하면 돌고, 그 커밋의 버전에 태그가 아직 없을 때만
+# 태그를 단다 — 그래서 릴리스 커밋의 CI 가 빨개도, 고친 커밋의 CI 가 초록이 되는 순간 그 커밋에
+# 태그가 붙는다(고친 코드로 패키지가 나간다). 태그가 이미 있으면 몇 초 만에 넘어간다.
+#
 # 릴리스를 **같은 실행 안에서** 호출한다. GitHub 은 GITHUB_TOKEN 이 만든 이벤트로
 # 다른 워크플로를 트리거하지 않아서, 태그만 밀어 두면 release 워크플로가 영영 돌지
 # 않는다(실측). PAT 없이 해결하는 방법이 workflow_call 이다.
@@ -11,23 +17,41 @@
 name: Auto tag on version bump
 
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - 'frontend/package.json'
+  workflow_run:
+    workflows: ['CI - Windows']
+    types: [completed]
+    # **main 하나뿐이다**(2026-11-15 전반 점검). 전에는 `master` 도 받아, 보호되지 않은 `master`
+    # 브랜치에 버전을 올려 푸시하면 PR · Code Owner 승인 없이 CI 만 통과해도 태그와 배포 패키지가
+    # 생길 수 있었다. 아래 `if` 가 브랜치를 한 번 더 본다 — 트리거의 거르기만 믿지 않는다.
+    branches: [main]
+
+# 초록 CI 둘이 겹쳐도 같은 태그를 두 번 밀지 않게 줄 세운다.
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
 
 jobs:
   tag:
+    # **main 푸시의 CI 가 통과했을 때만.** PR 의 CI 는 보지 않는다 — 합쳐지기 전 커밋이다.
+    # 브랜치도 여기서 본다 — `main` 은 보호되어 PR · CI · Code Owner 승인을 거친 커밋만 있다.
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
       created: ${{ steps.tag.outputs.created }}
+      missing: ${{ steps.tag.outputs.missing }}
       value: ${{ steps.version.outputs.value }}
 
     steps:
       - uses: actions/checkout@v5
         with:
+          # **CI 가 검사한 그 커밋이다** — 그사이 main 이 앞서 나가도 검사 안 된 커밋에 태그를
+          # 달지 않는다.
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - name: 버전 읽기
@@ -38,10 +62,20 @@ jobs:
         id: tag
         env:
           TAG: v${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "$TAG 태그가 이미 있습니다 — 넘어갑니다."
             echo "created=false" >> "$GITHUB_OUTPUT"
+            # **태그는 있는데 배포 패키지가 없으면 다시 만든다**(2026-11-15 전반 점검). 태그를 민 뒤
+            # 패키징이 실패하면 그 뒤의 초록 CI 는 전부 여기서 넘어가, 릴리스 없는 태그가 남았다 —
+            # 운영에서 태그 없이 배포하면 직전 릴리스가 말없이 다시 깔린다.
+            if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q 'deploy_package.zip'; then
+              echo "$TAG 태그와 배포 패키지가 이미 있습니다 — 넘어갑니다."
+              echo "missing=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "$TAG 태그는 있는데 배포 패키지가 없습니다 — 다시 만듭니다."
+              echo "missing=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
           git config user.name  'github-actions[bot]'
@@ -52,7 +86,7 @@ jobs:
 
   release:
     needs: tag
-    if: needs.tag.outputs.created == 'true'
+    if: needs.tag.outputs.created == 'true' || needs.tag.outputs.missing == 'true'
     permissions:
       contents: write
     uses: ./.github/workflows/release-windows.yml

@@ -9,7 +9,9 @@ DMA)를 추가하는 일은 관리 화면에서 행을 넣는 일이고, 등록�
 
 채널은 실제 장비 파일(`Example.tra`, Zwick)을 열어 확인한 것에 맞췄다. 장비가
 주는 것은 응력-변형률이 아니라 **변위·하중·시편폭**이다 — 공칭→진응력 변환과
-n·r 값 계산은 MatNexus 가 한다.
+r 값 계산(이방성 확장)은 MatNexus 가 한다. **n 값(가공경화지수)은 아직 안 낸다** — 전에
+여기 「n·r 값 계산」 이라 적혀 있었는데 n 을 내는 처리는 없다(2026-10-07 점검). 옛 장비
+데이터의 n 은 프로파일이 읽어 둔 값뿐이다(`legacy_hardening_n`).
 
 멱등하다. 이미 있으면 건드리지 않는다.
 """
@@ -23,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.tests.models import TestChannel, TestConditionField, TestType
 from app.shared import standard_conditions
+from matcore import viscoelastic
 
 #: 시험 종류 → 채널 · 조건 항목.
 #:
@@ -91,6 +94,18 @@ BUILTIN_TEST_TYPES: list[dict[str, Any]] = [
             ("reference_temperature", "기준 온도", "number", "temperature", "K", None, False),
             ("preload", "예하중", "number", "force", "N", None, False),
             ("clamp", "지그", "text", None, None, None, False),
+            # **모드가 E 인지 G 인지를 정한다.** 열 이름은 둘 다 「저장 탄성률」 이라
+            # 곡선만으로는 못 가른다. 전단으로 잰 G′ 를 E′ 로 읽으면 덱이 2(1+ν) 로
+            # 한 번 더 나눠 고무가 약 3 배 무르게 나갔다(2026-09-30 가이드 대조에서 드러남).
+            (
+                "deformation_mode",
+                "변형 모드",
+                "choice",
+                None,
+                None,
+                list(viscoelastic.DMA_MODES),
+                False,
+            ),
         ],
     },
     {
@@ -143,11 +158,142 @@ BUILTIN_TEST_TYPES: list[dict[str, Any]] = [
             ("testing_group", "시험 그룹", "text", None, None, None, False),
         ],
     },
+    {
+        # **크리프**(2026-10-12) — 정하중을 걸고 시간에 따른 변형률을 잰다. 시험 한 건이 (응력,
+        # 온도) 점 하나의 최소 크리프 속도를 주고(처리 `creep.rate`), 여러 건을 묶어 Norton ·
+        # Garofalo 를 맞춘다(묶음 `creep.law`, 확장 `creep`). 장비마다 파일 모양이 달라 전용
+        # 파서는 없다 — 형식 프로파일이 읽는다. 보고서의 최소 크리프 속도만 있으면 표로 넣는다
+        # (요약값 `min_creep_rate`).
+        "key": "creep",
+        "label": "크리프",
+        "abbr": "CRP",
+        "parser_key": None,
+        "description": (
+            "정하중 크리프. 시간-변형률 곡선에서 최소(정상상태) 크리프 속도를 얻는다 — "
+            "응력 · 온도마다 한 건."
+        ),
+        "sort_order": 50,
+        "channels": [
+            ("time", "시간", "time", "s", True),
+            ("strain", "변형률", "strain", "1", True),
+            ("temperature", "온도", "temperature", "K", False),
+        ],
+        "conditions": [
+            # 묶음이 이 둘로 점을 놓는다 — 없으면 그 시험은 Norton 점이 못 된다.
+            ("applied_stress", "가한 응력", "number", "stress", "Pa", None, True),
+            ("temperature", "시험 온도", "number", "temperature", "K", None, True),
+            ("testing_group", "시험 그룹", "text", None, None, None, False),
+        ],
+    },
+    {
+        # **응력완화**(2026-10-12) — 변형률을 잡아 두고 시간에 따른 응력을 잰다. 완화 탄성률
+        # E(t) = σ(t)/ε₀ 가 시간 영역의 점탄성이라, 묶어서 Prony 를 맞추면 DMA 와 같은 점탄성
+        # 카드가 선다(확장 `relaxation`).
+        "key": "stress_relaxation",
+        "label": "응력완화",
+        "abbr": "SRX",
+        "parser_key": None,
+        "description": (
+            "응력완화. 변형률을 유지한 채 시간에 따른 응력에서 완화 탄성률 E(t) 를 얻는다."
+        ),
+        "sort_order": 60,
+        "channels": [
+            ("time", "시간", "time", "s", True),
+            ("stress", "응력", "stress", "Pa", True),
+            ("strain", "변형률", "strain", "1", False),
+            ("temperature", "온도", "temperature", "K", False),
+        ],
+        "conditions": [
+            # E(t) = σ/ε₀ 의 ε₀ — 변형률 채널이 있으면 그 평균을 쓰고 이것과 견준다.
+            ("held_strain", "유지 변형률", "number", "strain", "1", None, False),
+            ("temperature", "시험 온도", "number", "temperature", "K", None, False),
+            ("testing_group", "시험 그룹", "text", None, None, None, False),
+        ],
+    },
+    {
+        # **굽힘**(2026-10-16) — 3점 · 4점. 칩 · 모듈처럼 인장 시편을 못 만드는 것의 등가 E 를
+        # 이 길로 낸다(확장 `flexural`). 처짐은 처짐계(`deflection`)가 있으면 그것, 없으면
+        # 크로스헤드(`displacement`) — 둘 중 하나면 된다. 스팬 · 폭 · 두께는 **시편
+        # 기록**(규격)이 정한다(분류 「굽힘」). Zwick `.tra` 는 파서가, Instron Bluehill
+        # CSV 는 형식 프로파일이 읽는다.
+        "key": "flexural",
+        "label": "굽힘시험",
+        "abbr": "FLX",
+        "parser_key": "zwick_tra",
+        "description": (
+            "3점 · 4점 굽힘. 하중-처짐에서 굽힘 응력 · 변형률 · 탄성률(등가 E) · 강도를 낸다."
+        ),
+        "sort_order": 70,
+        "channels": [
+            ("force", "하중", "force", "N", True),
+            ("displacement", "크로스헤드 변위", "length", "m", False),
+            ("deflection", "처짐(처짐계)", "length", "m", False),
+            ("time", "시간", "time", "s", False),
+        ],
+        "conditions": [
+            ("temperature", "시험 온도", "number", "temperature", "K", None, False),
+            ("test_speed", "시험 속도", "number", "velocity", "m/s", None, False),
+            ("testing_group", "시험 그룹", "text", None, None, None, False),
+        ],
+    },
+    {
+        # **압축**(2026-10-16) — 고무 · 폼 · 플라스틱. 변형은 압축계 변형률(`strain`)이 있으면
+        # 그것, 없으면 크로스헤드 변위 ÷ 초기 높이. 높이 · 면적은 시편 기록(분류 「압축」)이
+        # 정한다. 반복 하중(Mullins · ISO 3386 의 4번째 사이클)은 처리에서 고른다(확장
+        # `compression`).
+        "key": "compression",
+        "label": "압축시험",
+        "abbr": "CMP",
+        "parser_key": "zwick_tra",
+        "description": (
+            "압축. 하중-변위에서 압축 응력 · 변형률 · 탄성률과 규격 보고값(몇 % 압축 응력 · "
+            "압축 강도 · 폼 지표)을 낸다."
+        ),
+        "sort_order": 80,
+        "channels": [
+            ("force", "하중", "force", "N", True),
+            ("displacement", "크로스헤드 변위", "length", "m", False),
+            ("strain", "변형률(압축계)", "strain", "1", False),
+            ("time", "시간", "time", "s", False),
+        ],
+        "conditions": [
+            ("temperature", "시험 온도", "number", "temperature", "K", None, False),
+            ("test_speed", "시험 속도", "number", "velocity", "m/s", None, False),
+            ("testing_group", "시험 그룹", "text", None, None, None, False),
+        ],
+    },
+    {
+        # **박리 · 이탈력**(2026-10-20) — 테이프 박리, 배터리 PTT(당김), SIM 트레이 삽입 ·
+        # 인출. 하중-변위에서 최대 하중 · 안정 구간 평균 박리력 · 박리 강도(N/m) · 파단
+        # 에너지를 낸다(확장 `adhesion`). 폭은 시편 기록, 박리 각도는 조건이다. 사용자 보고:
+        # 이 시험들의 처리 단계가 없었다.
+        "key": "adhesion",
+        "label": "박리 · 이탈력",
+        "abbr": "ADH",
+        "parser_key": "zwick_tra",
+        "description": (
+            "박리 · 삽입/인출 · 이탈. 하중-변위에서 최대 하중 · 안정 구간 평균 박리력 · "
+            "박리 강도(N/m) · 파단 에너지를 낸다."
+        ),
+        "sort_order": 90,
+        "channels": [
+            ("force", "하중", "force", "N", True),
+            ("displacement", "변위", "length", "m", True),
+            ("time", "시간", "time", "s", False),
+        ],
+        "conditions": [
+            ("temperature", "시험 온도", "number", "temperature", "K", None, False),
+            ("test_speed", "시험 속도", "number", "velocity", "m/s", None, False),
+            ("peel_angle", "박리 각도", "number", "angle", "rad", None, False),
+            ("testing_group", "시험 그룹", "text", None, None, None, False),
+        ],
+    },
 ]
 
 
 def refresh_builtin_test_types(db: Session) -> list[str]:
-    """이미 있는 기본 시험 종류에 **빠진 채널·조건**을 더한다. 있는 것은 안 건드린다.
+    """이미 있는 기본 시험 종류에 **빠진 채널·조건**을 더한다. 있는 것은 안 건드린다 — 보기를
+    잃은 「선택」 조건에 보기를 되살리는 것만 예외다.
 
     `ensure` 는 종류가 있으면 통째로 건너뛴다 — 라벨·정렬은 관리자 것이라 옳다.
     그런데 코드가 채널을 더하면(예: DMA 의 위상각·복소 탄성률) 기존 DB 는 그것을
@@ -191,6 +337,24 @@ def refresh_builtin_test_types(db: Session) -> list[str]:
         for order, condition in enumerate(spec["conditions"]):
             key, label, value_type, dimension, si_unit, choices, required = condition
             if key in have_conditions:
+                # **잃은 보기는 되살린다**(2026-11-28). 편집 창이 보기를 늘 `null` 로 보내,
+                # 관리자가 라벨만 고쳐 저장해도 DMA 「변형 모드」 의 보기가 지워졌다 — 보기가
+                # 빈 「선택」 조건은 어떤 값도 받지 않아 업로드가 막힌다. 관리자가 고친 보기는
+                # 안 건드린다.
+                field = db.scalar(
+                    select(TestConditionField).where(
+                        TestConditionField.test_type_id == test_type.id,
+                        TestConditionField.key == key,
+                    )
+                )
+                if (
+                    field is not None
+                    and choices
+                    and field.value_type == "choice"
+                    and not field.choices
+                ):
+                    field.choices = list(choices)
+                    touched = True
                 continue
             db.add(
                 TestConditionField(

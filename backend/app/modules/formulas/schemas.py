@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from matcore.processing import SCALAR_KEY_MAX
+
 
 class FormulaVariableIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
@@ -24,7 +26,8 @@ class FormulaParameterIn(BaseModel):
 
 
 class FormulaResultIn(BaseModel):
-    key: str = Field(min_length=1, max_length=60)
+    key: str = Field(min_length=1, max_length=SCALAR_KEY_MAX)
+    """값 단계의 이 이름은 채택되면 요약값 표로 간다 — 그 칸 폭을 넘으면 채택이 500 이었다."""
     label: str = Field(min_length=1, max_length=120)
     si_unit: str = "1"
 
@@ -124,6 +127,10 @@ class FormulaVocabularyOut(BaseModel):
 
     columns: list[dict[str, str]]
     scalars: list[dict[str, str]]
+    inputs: list[dict[str, str]] = []
+    """**그 시험이 들고 오는 값** — `specimen_*`(시편 치수) · `condition_*`(시험 조건)
+    (2026-10-20).
+    스칼라 식에서도, 열 식에서도 쓴다 — 열 식에서는 점마다 같은 수 하나다."""
     blocks: list[dict[str, str]]
     functions: list[str]
     constants: list[str]

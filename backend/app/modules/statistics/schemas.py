@@ -77,14 +77,27 @@ class CurveStatsOut(BaseModel):
 
 
 class GroupOut(BaseModel):
-    """묶음 하나 — **재료 + 시험종류 + 방향.**"""
+    """묶음 하나 — **재료 + 시험종류 + 방향 + 시험 온도.**"""
 
     test_type_key: str
     test_type_label: str
     orientation: str
+    temperature_k: float | None = None
+    """이 묶음의 시험 온도(K, 구성원 중앙값). **`null` 은 미기재**다 — 상온이라고 단정하지
+    않는다.
+
+    2026-11-15: 묶음 열쇠가 (시험 종류, 방향)뿐이라 23 ℃ 5건과 80 ℃ 3건이 한 평균 · 대표
+    곡선 · 카드가 됐다. 시험 조건 `temperature` 로 가르고(첫 값과 2 K 이내면 한 묶음), 그
+    방향에 묶음이 둘 이상이면 카드 · 맞춰 보기 · 분포 요청에 이 값을 `temperature_k` 로 함께
+    보낸다."""
     sample_count: int
     skipped_unadopted: int
     """채택되지 않아 빠진 시험 수. **조용히 빼면 n 이 왜 이 수인지 모른다.**"""
+    duplicate_count: int = 0
+    """앞 시험과 **같은 지문**의 곡선을 채택한 시험 수(VOC 54). `unique` 로 불렀으면 빠진
+    뒤다."""
+    unique: bool = False
+    """「같은 지문은 하나로」 로 셌나."""
     fittable: bool = False
     """경화식·초탄성 적합에 넣을 수 있나 — 채택 결과에 진소성변형률·진응력 열이 있는가.
 
@@ -115,6 +128,9 @@ class EnsembleSaveRequest(BaseModel):
     material_id: uuid.UUID
     test_type_key: str
     orientation: str
+    temperature_k: float | None = None
+    """어느 온도 묶음인가(K, ±2 K 로 맞춘다). **안 보내면** 그 방향의 묶음이 하나일 때만 받고,
+    둘 이상이면 422(`MNX-STATISTICS-0007`). `null` 을 보내면 온도 미기재 묶음이다."""
 
 
 class EnsembleResultOut(BaseModel):
@@ -122,6 +138,8 @@ class EnsembleResultOut(BaseModel):
     material_id: uuid.UUID
     test_type_key: str
     orientation: str
+    temperature_k: float | None = None
+    """그 통계의 시험 온도(K). 미기재 · 온도 구분 전(2026-11-15)에 남긴 것은 `null`."""
     sample_count: int
     test_run_ids: list[uuid.UUID]
     created_at: datetime
@@ -198,6 +216,8 @@ class DistributionReportOut(BaseModel):
     material_id: uuid.UUID
     test_type_key: str
     orientation: str
+    temperature_k: float | None = None
+    """그 묶음의 시험 온도(K). `null` 은 미기재."""
     scalar_key: str
     scalar_label: str
     si_unit: str
@@ -276,6 +296,9 @@ class CompareOut(BaseModel):
     scalars: list[AnalysisScalarOut]
     """고른 재료들이 **함께 가진** 항목이 앞에 온다 — 비교표의 열이 된다."""
     skipped_unadopted: int
+    duplicate_count: int = 0
+    """앞 시험과 **같은 지문**의 곡선을 채택한 시험 수(VOC 54). `unique` 로 불렀으면 빠진
+    뒤다."""
 
 
 class DistributionGroupOut(BaseModel):
@@ -292,6 +315,9 @@ class AnalysisDistributionOut(BaseModel):
     groups: list[DistributionGroupOut]
     scalars: list[AnalysisScalarOut]
     skipped_unadopted: int
+    duplicate_count: int = 0
+    """앞 시험과 **같은 지문**의 곡선을 채택한 시험 수(VOC 54). `unique` 로 불렀으면 빠진
+    뒤다."""
 
 
 class MaterialChoiceOut(BaseModel):
@@ -312,7 +338,15 @@ class MaterialChoiceOut(BaseModel):
 
 
 class SpecGapOut(BaseModel):
-    """선언한 값과 잰 값. **차이가 큰 것이 위로 온다.**"""
+    """선언한 값과 **같은 온도에서** 잰 값. **차이가 큰 것이 위로 온다.**
+
+    잰 값은 견준 선언 점의 온도 ±2 K 안의 것만이다(2026-11-15) — 전에는 그 재료의 모든 온도의
+    잰 값 평균과 견줘, 차이가 재료가 아니라 온도의 것이 될 수 있었다.
+
+    같은 항목의 잰 값은 있는데 **그 온도의 것이 하나도 없으면** 줄은 남되 `measured_mean` ·
+    `gap_ratio` 가 `null` 이고 `measured_count` 가 0 이다(「견줄 잰 값 없음」 — 맨 아래로
+    간다). 잰 값이 아예 없는 항목은 줄이 아니라 `unmatched_items` 에 선다.
+    """
 
     material_id: uuid.UUID
     material_name: str
@@ -320,17 +354,30 @@ class SpecGapOut(BaseModel):
     declared_si: float
     declared_source: str | None
     declared_reference: str | None
-    measured_mean: float
+    temperature_k: float | None
+    """견준 선언 점의 온도(K) — 적힌 그대로. `null` 은 선언에 온도가 없어 **상온(293.15 K)으로
+    보고** 견준 것이다. 선언이 여러 온도면 상온에 가까운 점부터, 그 온도의 잰 값이 있는 점을
+    고른다."""
+    measured_mean: float | None
+    """견준 잰 값의 평균. `null` 이면 그 온도의 잰 값이 없다(다른 온도의 수는
+    `measured_other_temperature`)."""
     measured_count: int
+    measured_unknown_temperature: int = 0
+    """`measured_count` 가운데 **시험 온도 미기재** 값 — 선언 점이 상온(±5 K)이라 넣었다(시험은
+    대개 상온이다). 0 이 아니면 그만큼은 온도를 모르고 견준 것이다."""
+    measured_other_temperature: int = 0
+    """온도가 달라 **뺀** 잰 값 수. 상온이 아닌 선언 점에서는 시험 온도 미기재 값도 여기
+    센다."""
     si_unit: str
-    gap_ratio: float
-    """(잰 값 - 선언값) / 선언값. 부호가 방향을 말한다."""
+    gap_ratio: float | None
+    """(잰 값 - 선언값) / 선언값. 부호가 방향을 말한다. `null` 은 견줄 잰 값이 없는 줄."""
 
 
 class AnalysisSpecGapOut(BaseModel):
     rows: list[SpecGapOut]
     unmatched_items: list[str]
-    """선언은 있는데 잰 값이 없어 못 견준 항목. **숨기면 「없다」 로 읽힌다.**"""
+    """선언은 있는데 잰 값이 없어 못 견준 항목. **숨기면 「없다」 로 읽힌다.** 잰 값이 다른
+    온도에만 있는 것은 여기가 아니라 `rows` 에 「견줄 잰 값 없음」 줄로 선다."""
 
 
 class TrendPointOut(BaseModel):
@@ -356,6 +403,9 @@ class AnalysisTrendOut(BaseModel):
     series: list[TrendSeriesOut]
     scalars: list[AnalysisScalarOut]
     skipped_unadopted: int
+    duplicate_count: int = 0
+    """앞 시험과 **같은 지문**의 곡선을 채택한 시험 수(VOC 54). `unique` 로 불렀으면 빠진
+    뒤다."""
 
 
 class CoverageCellOut(BaseModel):
@@ -388,6 +438,131 @@ class CoverageTypeOut(BaseModel):
 class AnalysisCoverageOut(BaseModel):
     test_types: list[CoverageTypeOut]
     groups: list[CoverageGroupOut]
+
+
+class CardItemValueOut(BaseModel):
+    """항목란에 든 값 하나. 숫자는 **SI** 다 — 화면이 표시 단위로 바꾼다."""
+
+    label: str
+    value: float | str | None
+    """글자인 값도 있다(경화식의 「식」). `None` 이면 이름만 안다 — 레지스트리가 모르는
+    항목란이라 단위를 몰라서 숫자를 안 보인다."""
+    si_unit: str
+
+
+class CardItemCardOut(BaseModel):
+    id: uuid.UUID
+    label: str
+    status: str
+    values: list[CardItemValueOut]
+    row_count: int
+    """표의 줄 수. 0 이면 표가 없는 항목란이다."""
+
+
+class CardItemTestOut(BaseModel):
+    """이 항목란을 내는 시험 가운데 **채택된 결과가 있는 것.**"""
+
+    key: str
+    label: str
+    adopted_count: int
+
+
+class CardItemCellOut(BaseModel):
+    """칸 하나의 속 — 누를 때만 받는다(`/analysis/card-items/cell`)."""
+
+    state: str
+    """`published` · `draft` · `deprecated`(사용 중지한 카드에만) · `source`(카드는 없고
+    그 항목란을 내는 시험의 채택 결과나 그 칸으로 갈 선언 물성만 있다)."""
+    cards: list[CardItemCardOut]
+    """이 항목란이 든 카드 — 확정 · 초안 · 사용 중지 차례."""
+    tests: list[CardItemTestOut]
+    declared: list[CardItemValueOut]
+    """이 항목란의 칸으로 갈 선언 물성(선언 카드를 만들면 실릴 값)."""
+
+
+class CardItemColumnOut(BaseModel):
+    """카드 항목란 하나 — **아무 재료에도 없어도 열로 선다.**
+
+    수는 그 응답이 다룬 재료 가운데서 센다 — 요약은 전부, 전체는 거른 재료.
+    """
+
+    key: str
+    label: str
+    help: str
+    tests: list[str]
+    """이 항목란을 내는 시험 종류의 이름. 비어 있으면 사람이 적거나 문헌에서 오는 항목란."""
+    registered: bool
+    """`False` 면 레지스트리가 모르는 항목란 — 꺼졌거나 만든 확장이 사라졌다."""
+    published_materials: int
+    card_materials: int
+    """확정이든 초안이든 카드에 이 항목란이 있는 재료 수."""
+    deprecated_materials: int
+    """사용 중지한 카드에만 있는 재료 수. 이것까지 0 이어야 빈 열이다 — 안 세면 「중지」
+    칸만 있는 열이 빈 열로 접힌다."""
+    source_materials: int
+    """카드는 없고 시험·선언만 있는 재료 수."""
+
+
+class CardItemTallyOut(BaseModel):
+    """분류 하나 · 항목란 하나 — 칸의 상태별 재료 수."""
+
+    published: int
+    draft: int
+    deprecated: int
+    source: int
+
+
+class CardItemGroupOut(BaseModel):
+    """요약의 한 줄 — **재료가 아니라 분류다.** 재료가 1만이어도 줄은 분류 수다."""
+
+    family: str
+    category: str
+    material_count: int
+    """이 분류의 재료 전부 — 칸이 없는 재료까지. 카드가 하나도 없는 분류도 줄로 선다."""
+    card_materials: int
+    source_only_materials: int
+    cells: dict[str, CardItemTallyOut]
+
+
+class CardItemSummaryOut(BaseModel):
+    columns: list[CardItemColumnOut]
+    groups: list[CardItemGroupOut]
+    material_total: int
+    card_material_count: int
+    """카드(사용 중지 포함)에 든 칸이 하나라도 있는 재료."""
+    source_only_count: int
+    """카드는 없고 시험·선언만 있는 재료. 나머지(`material_total` 에서 둘을 뺀 것)는 둘 다
+    없다."""
+
+
+class CardItemStateOut(BaseModel):
+    state: str
+    card_count: int
+    """이 항목란이 든 카드 장 수(사용 중지 포함). 시험·선언만 있는 칸은 0."""
+    tests: bool
+    """그 항목란을 내는 시험의 채택 결과가 있나 — 「시험 있음」 과 「선언 있음」 을 가른다."""
+    declared: bool
+    """그 칸으로 갈 선언 물성이 있나."""
+
+
+class CardItemRowOut(BaseModel):
+    """전체의 한 줄 — 재료 하나. **보이는 칸만** 싣는다."""
+
+    material_id: uuid.UUID
+    material_name: str
+    family: str
+    category: str
+    cells: dict[str, CardItemStateOut]
+
+
+class CardItemRowsOut(BaseModel):
+    columns: list[CardItemColumnOut]
+    """거른 재료 가운데서 센 열 — 분류로 들어오면 그 분류의 수다."""
+    rows: list[CardItemRowOut]
+    total: int
+    """거른 뒤의 재료 수. `rows` 는 그중 `offset` 부터 `limit` 줄."""
+    limit: int
+    offset: int
 
 
 class DivisionTallyOut(BaseModel):
@@ -464,6 +639,8 @@ class OverviewOut(BaseModel):
     card_total: int
     card_published: int
     card_draft: int
+    card_asked: int = 0
+    """초안 중 확정 요청이 와 있는 것(2026-10-16)."""
     card_deprecated: int
     materials_with_card: int
     """카드가 하나라도 있는 재료 수. `material_count` 와 견주면 **덮인 정도**다."""
@@ -481,6 +658,13 @@ class OverviewOut(BaseModel):
     commissions_mine_open: int = 0
     """우리 부서가 **낸** 의뢰 중 아직 닫히지 않은 것(초안·완료·반려 제외) — 「내 의뢰
     어디까지 됐나」."""
+    commissions_received_testing: int = 0
+    """우리 부서가 받은 의뢰 중 **시험 중**(`in_progress`) — 받는 쪽이 지금 손에 든 일
+    (2026-10-03, [계획] 측정 의뢰 2단계의 「접수 대기 · 시험 중 · 기한 임박」)."""
+    commissions_due_soon: int = 0
+    """기한이 다가왔거나 지난 의뢰 중 **내가 봐야 하는 것** — 담당자이거나, 담당자가 없으면
+    받는 부서 관리자. 하루 한 번 오는 알림과 **같은 규칙**이다(`shared/commission_due`) —
+    따로 세면 알림은 왔는데 홈은 0 이 된다."""
     inbox_waiting: int
     """장비가 보냈는데 **사람이 붙여야** 하는 파일. 시편을 못 정한 것과 후보가
     정해져 승인을 기다리는 것을 함께 센다 — 둘 다 사람이 한 번 봐야 한다.

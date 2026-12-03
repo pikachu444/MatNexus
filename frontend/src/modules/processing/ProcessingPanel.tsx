@@ -20,7 +20,7 @@
  * 끝나야 한다는 원칙(D7)이 프론트에서 깨지는 자리가 정확히 여기다.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookMarked,
   ChevronDown,
@@ -38,14 +38,18 @@ import {
 import { RecipePicker } from '@/modules/processing/RecipePicker'
 import { CurveChart } from '@/modules/tests/CurveChart'
 import {
+  isOptionalReference,
   isReference,
   isUsed,
   processingApi,
+  referenceFor,
+  referenceKey,
   referenceLabel,
   referencesFor,
 } from '@/modules/processing/api'
 import type {
   ProcessingPreview,
+  ProcessingResult,
   ProcessingScalar,
   ProcessingStep,
   RecipeStep,
@@ -72,12 +76,7 @@ import {
   SelectValue,
 } from '@/shared/components/ui/select'
 import { missingSteps } from '@/modules/processing/gaps'
-import {
-  DMA_STARTER,
-  RHEOMETER_STARTER,
-  TENSILE_STARTER,
-  missingStandard,
-} from '@/modules/processing/standard'
+import { STARTERS, missingStandard } from '@/modules/processing/standard'
 import {
   blockersAt,
   columnsAt,
@@ -87,6 +86,7 @@ import {
   insertionIndex,
   outOfOrder,
   vocabularyOf,
+  withStep,
 } from '@/modules/processing/flow'
 import type { Blocker, Carried, CarryKind, StepIO } from '@/modules/processing/flow'
 import { testsApi } from '@/modules/tests/api'
@@ -100,11 +100,17 @@ import {
 } from '@/shared/units'
 import { BatchFromSteps } from '@/modules/processing/BatchFromSteps'
 import { RightPanel } from '@/shared/layout/SidePanel'
+import { WarningList } from '@/shared/components/WarningList'
 import { useResource } from '@/shared/hooks/useResource'
 
 interface Props {
   testRunId: string
   testTypeKey: string
+  /**
+   * 결과를 저장했다 — **시험 상세의 진행 띠 · 「결과」 배지가 다시 읽는다**(2026-11-28 전반 점검). 전에는
+   * 저장해도 띠가 「처리 단계를 돌려 결과를 저장하세요」 로 남았다.
+   */
+  onSaved?: () => void
   curveKey: string | null
   /** 원본 곡선의 채널 키. 기준 열을 고를 때 쓴다. */
   sourceColumns: string[]
@@ -113,7 +119,11 @@ interface Props {
    * 하려면 필요하다** — 키만 보여 주면 무엇인지 코드를 읽어야 안다.
    */
   sourceChannels?: { key: string; label: string; si_unit: string }[]
-  /** 관리자인 부서. 비어 있으면 '레시피로 저장' 을 감춘다 — 서버가 거절한다. */
+  /**
+   * 레시피를 올릴 수 있는 부서 — **내가 속한 부서 전부**(ADR 0035 3단계 — 전에는 관리자인
+   * 부서만). 첫 것이 기본(내 소속)이다. 비어 있으면 '레시피로 저장' 을 감춘다 — 소속이
+   * 없으면 서버가 등록 부서를 못 정한다.
+   */
   managedWorkspaces?: { slug: string; name: string }[]
   /**
    * 이 시험이 딸린 재료. **「이 단계 그대로 여러 건에」 가 형제를 찾는 데 쓴다** —
@@ -166,6 +176,23 @@ const SOURCE_HELP: Record<string, string> = {
 }
 
 /** `ParamSpec` 의 기본값. 화면과 서버가 같은 값을 보게 하는 유일한 출처다. */
+/**
+ * 규격이 채운 옵션 하나를 사람이 읽는 말로 — 「굽힘 탄성률 (등가 E) 방법 = 접선」.
+ * `null` 은 「비움」(굽힘의 하중 스팬이면 3점), `@` 는 참조다.
+ */
+function presetLabel(plugin: ProcessingStep | undefined, name: string, value: unknown): string {
+  const param = plugin?.params.find((one) => one.name === name)
+  const shown =
+    value === null
+      ? '비움'
+      : isReference(value)
+        ? `시편의 ${referenceLabel(value)}`
+        : param?.type === 'choice'
+          ? (param.choice_labels?.[String(value)] ?? String(value))
+          : String(value)
+  return `${plugin?.label ?? ''} ${param?.label ?? name} = ${shown}`.trim()
+}
+
 function defaults(plugin: ProcessingStep | undefined): Record<string, unknown> {
   const options: Record<string, unknown> = {}
   for (const param of plugin?.params ?? []) {
@@ -195,13 +222,21 @@ export function ProcessingPanel({
   sourceChannels = [],
   managedWorkspaces = [],
   materialId = null,
+  onSaved,
 }: Props) {
   const catalog = useResource(() => processingApi.steps(testTypeKey), [testTypeKey])
   const [steps, setSteps] = useState<RecipeStep[]>([])
   const [result, setResult] = useState<ProcessingPreview | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
-  const [saved, setSaved] = useState<string | null>(null)
+  /** 방금 저장한 결과. 있으면 단추가 「저장됨」 으로 잠긴다 — 고치거나 다시 돌리면 풀린다. */
+  const [saved, setSaved] = useState<ProcessingResult | null>(null)
+  /**
+   * **불러온 레시피**(2026-10-03, 이슈 #2). 저장할 때 그 키를 보낸다 — 전에는 안 보내서
+   * 결과가 어느 레시피로 나왔는지가 비었다. 단계를 고쳤는지는 서버가 견준다: 그대로면
+   * 그 레시피의 결과로 잇고, 고쳤으면 이름에 「(단계 고침)」 만 남긴다.
+   */
+  const [fromRecipe, setFromRecipe] = useState<{ key: string; label: string } | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [axes, setAxes] = useState<{ x: string; y: string }>({
     x: 'strain_engineering',
@@ -291,32 +326,53 @@ export function ProcessingPanel({
     [available]
   )
 
+  /**
+   * **시편 규격이 정한 처리 옵션**(2026-10-16). 전에는 처리 로직이 시험 종류로만 골라져서,
+   * 굽힘이면 늘 「현」 이 깔렸다 — D790(접선) 시편을 그대로 돌리면 몇 % 다른 탄성률이 오류 없이
+   * 남았다. 규격이 방법을 들고, 기본 순서를 깔 때 이것으로 채운다. 사람이 바꿔도 된다.
+   */
+  const standard = useResource(() => processingApi.defaults(testRunId), [testRunId])
+  /** 규격 기준으로 채운 것 — **무엇을 어느 규격으로 채웠는지 말한다.** 안 말하면 사람은
+   * 기본값인 줄 안다. 레시피를 불러오면 지운다(그때는 레시피가 정한다). */
+  const [fromStandard, setFromStandard] = useState<{ standard: string; filled: string[] } | null>(
+    null
+  )
+
   useEffect(() => {
-    // 인장이면 바로 돌려 볼 수 있는 순서를 깔아 둔다. 다른 종류는 빈 상태에서
-    // 시작한다 — 아직 그 종류의 표준 순서를 우리가 모른다.
+    // 표준 순서를 아는 종류(인장 · DMA · 레오미터 · 굽힘 · 압축)면 바로 돌려 볼 수 있는
+    // 순서를 깔아 둔다. 다른 종류는 빈 상태에서 시작한다 — 아직 그 종류의 표준 순서를
+    // 우리가 모른다(`STARTERS`).
     //
     // **기본값은 여기서 채운다.** 서버도 생략된 옵션에 기본값을 쓰지만, 화면이
     // 빈 칸을 보여 주면 사람은 "설정 안 됨" 으로 읽는다. 실제로 '변위 열' 이
     // '열을 고르세요' 로 비어 보였는데 서버는 displacement 로 잘 돌고 있었다 —
     // 화면과 서버가 서로 다른 것을 아는 상태다.
-    if (!available.length) return
-    const starter: RecipeStep[] =
-      testTypeKey === 'tensile'
-        ? TENSILE_STARTER
-        : testTypeKey === 'dma_sweep'
-          ? DMA_STARTER
-          : testTypeKey === 'rheometer_flow'
-            ? RHEOMETER_STARTER
-            : []
+    //
+    // **규격의 처리 옵션을 덮는다.** 그것이 오기 전에는 깔지 않는다 — 깐 뒤에 오면 사람이
+    // 고치던 단계를 다시 덮게 된다. 못 받았으면(오류) 규격 없이 깐다.
+    if (!available.length || standard.loading) return
+    const starter: RecipeStep[] = STARTERS[testTypeKey] ?? []
+    const preset = standard.data?.steps ?? {}
+    const filled: string[] = []
     setSteps(
-      starter.map((step) => ({
-        ...step,
-        options: { ...defaults(byId.get(step.plugin)), ...step.options },
-      }))
+      starter.map((step) => {
+        const plugin = byId.get(step.plugin)
+        const rule = preset[step.plugin] ?? {}
+        for (const [name, value] of Object.entries(rule)) {
+          filled.push(presetLabel(plugin, name, value))
+        }
+        return { ...step, options: { ...defaults(plugin), ...step.options, ...rule } }
+      })
+    )
+    setFromStandard(
+      standard.data?.standard && filled.length
+        ? { standard: standard.data.standard, filled }
+        : null
     )
     setResult(null)
     setSaved(null)
-  }, [testTypeKey, curveKey, available.length, byId])
+    setFromRecipe(null)
+  }, [testTypeKey, curveKey, available.length, byId, standard.loading, standard.data])
 
   /**
    * 그림이 **어느 단계의 것인가.** `null` 이면 마지막.
@@ -330,14 +386,28 @@ export function ProcessingPanel({
   /** 겹쳐 볼 단계들. 비면 처리 결과 하나만 그린다. */
   const [compared, setCompared] = useState<number[]>([])
 
+  /**
+   * **가장 마지막에 보낸 요청의 답만 받는다**(2026-11-15 전반 점검).
+   *
+   * 「미리보기」 를 누르고 답이 오기 전에 옵션을 고치면 결과는 비워지는데, 늦게 온 옛 답이 다시
+   * 채웠다 — 화면에는 옛 옵션의 값이 서고 「결과 저장」 은 지금의 단계로 나가, 본 값과 저장된
+   * 값이 달랐다. 요청마다 번호를 매기고, 단계 · 곡선이 바뀌면 번호를 올려 앞의 답을 버린다.
+   */
+  const asked = useRef(0)
+  useEffect(() => {
+    asked.current += 1
+  }, [steps, curveKey, testRunId])
+
   /** 그림만 다시 받는다. 단계 구성은 그대로다. */
   async function draw(next: { x: string; y: string }, stage: number | null) {
+    const mine = ++asked.current
     try {
-      setResult(await processingApi.preview(
+      const drawn = await processingApi.preview(
         { test_run_id: testRunId, source_curve_key: curveKey, steps },
         next,
         stage
-      ))
+      )
+      if (mine === asked.current) setResult(drawn)
     } catch {
       // 그림을 못 바꿔도 **지금 보고 있는 것을 지우지 않는다** — 축을 잘못
       // 고른 순간 화면이 비면 되돌릴 자리도 사라진다.
@@ -356,10 +426,13 @@ export function ProcessingPanel({
       // **다시 돌리면 마지막으로 되돌린다.** 단계를 더하거나 지운 뒤라
       // 3번이 아까 그 3번이 아니다.
       setStageShown(null)
+      const mine = ++asked.current
       const preview = await processingApi.preview(
         { test_run_id: testRunId, source_curve_key: curveKey, steps },
         axes
       )
+      // 그 사이 단계를 고쳤으면 이 답은 지금 단계의 것이 아니다 — 버린다.
+      if (mine !== asked.current) return null
       setResult(preview)
       return preview
     } catch (caught) {
@@ -379,8 +452,13 @@ export function ProcessingPanel({
         test_run_id: testRunId,
         source_curve_key: curveKey,
         steps,
+        recipe_key: fromRecipe?.key ?? null,
       })
-      setSaved(stored.id)
+      setSaved(stored)
+      // **저장 확인이 가려지지 않게** — 「불러왔습니다」 같은 앞 안내가 남아 있으면 그것이
+      // 저장 확인 자리를 차지해, 저장이 됐는지 몰라 한 번 더 눌렀다(이슈 #2, 같은 결과 둘).
+      setNotice(null)
+      onSaved?.()
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('저장하지 못했습니다.'))
     } finally {
@@ -414,9 +492,7 @@ export function ProcessingPanel({
       if (current.some((step) => step.plugin === pluginId)) {
         return current.filter((step) => step.plugin !== pluginId)
       }
-      const at = insertionIndex(current, pluginId, byId)
-      const added = { plugin: pluginId, options: defaults(byId.get(pluginId)) }
-      return [...current.slice(0, at), added, ...current.slice(at)]
+      return withStep(current, pluginId, byId, defaults)
     })
   }
 
@@ -451,6 +527,30 @@ export function ProcessingPanel({
    * 자리였다. 이제 계산이 선언한 `makes_columns` 를 접어서 계산한다.
    */
   const columnsFor = (index: number) => columnsAt(steps, index, sourceColumns, byId)
+
+  /**
+   * 이 단계 **앞의 단계들이 내는 값** — 숫자 칸에 「자동 연결」 로 잇는다(2026-10-03, 이슈 #2).
+   *
+   * 서버는 `@proof_strain` 같은 표기를 어느 칸에서든 앞 단계의 값으로 바꾼다. 그런데 화면은
+   * 시편 치수만 후보로 내서, 「구간 자르기 시작을 항복 변형률로」 를 화면에서 고를 길이 없었다 —
+   * `@proof_strain` 을 손으로 치면 숫자 칸이라 이전 숫자로 되돌아갔다. 지금 값은 돌려 본
+   * 결과에서 읽는다(돌려 보기 전에는 모른다).
+   */
+  const madeBefore = (index: number): LinkCandidate[] =>
+    steps.slice(0, index).flatMap((one) => {
+      const plugin = byId.get(one.plugin)
+      return (plugin?.makes_values ?? []).map((item) => {
+        const now = result?.scalars.find((scalar) => scalar.key === item.key)
+        return {
+          key: item.key,
+          label: item.label,
+          si_unit: item.si_unit,
+          dimension: now?.dimension ?? null,
+          value: now ? now.value : null,
+          madeBy: plugin?.label ?? one.plugin,
+        }
+      })
+    })
 
   /** 지금 구성에서 못 도는 단계와 그 이유. **막지 않고 말한다.** */
   const stepBlockers = useMemo(
@@ -593,6 +693,8 @@ export function ProcessingPanel({
               ariaLabel="레시피 불러오기"
               onSelect={(recipe) => {
                 setSteps((recipe.steps as unknown as RecipeStep[]).map((s) => ({ ...s })))
+                setFromRecipe({ key: recipe.key, label: recipe.label })
+                setFromStandard(null)
                 setResult(null)
                 setSaved(null)
                 setNotice(`'${recipe.label}' 을 불러왔습니다. 돌려 보고 저장하세요.`)
@@ -605,25 +707,43 @@ export function ProcessingPanel({
             <Play className="size-3.5" />
             미리보기
           </Button>
-          {/* **멈춘 결과는 저장 못 한다.** 서버도 거절하지만, 눌러 놓고 거절당하는
-              것과 처음부터 못 누르는 것은 다르다 — 앞의 것은 「고장」 으로 읽힌다. */}
+          {/* **실패한 단계가 있어도 나온 값은 저장한다**(2026-10-22) — 부분 결과로 남고 실패가
+              함께 기록된다. 전에는 저장을 막아 멀쩡한 인장강도까지 잃었다(v1.285.0 보고). 나온
+              값이 하나도 없으면 서버가 거절하므로 처음부터 잠근다 — 눌러 놓고 거절당하는 것은
+              「고장」 으로 읽힌다. */}
           <Button
             size="sm"
             onClick={save}
-            disabled={busy || !result || Boolean(result.problem)}
-            title={result?.problem ? '멈춘 자리를 고친 뒤 저장할 수 있습니다.' : undefined}
+            // **저장했으면 잠근다** — 같은 단계로 한 번 더 누르면 같은 결과가 둘 생긴다(이슈 #2).
+            // 단계를 고치거나 다시 돌리면 풀린다.
+            disabled={
+              busy ||
+              !result ||
+              (Boolean(result.problem) && result.scalars.length === 0) ||
+              saved !== null
+            }
+            title={
+              result?.problem
+                ? result.scalars.length === 0
+                  ? '나온 값이 없어 저장할 수 없습니다 — 실패한 단계를 고쳐 주세요.'
+                  : '부분 결과로 저장됩니다 — 실패한 단계가 결과에 함께 남습니다.'
+                : saved
+                  ? '이 단계의 결과는 저장했습니다 — 단계를 고치거나 다시 돌리면 다시 저장할 수 있습니다.'
+                  : undefined
+            }
           >
             <Save className="size-3.5" />
-            결과 저장
+            {saved ? '저장됨' : '결과 저장'}
           </Button>
           {/* **레시피가 없으면 배치를 걸 수 없다.** 한 건으로 단계를 맞춘 뒤
               나머지 20건에 같은 것을 거는 것이 실제 작업 흐름인데, 그 '같은 것'
               에 이름을 붙일 자리가 여기 말고 없었다 — 레시피 테이블은 있는데
               화면에서 만들 길이 없었다. */}
-          {/* **레시피 없이도 배치를 건다.** 레시피 저장은 부서 관리자만 할 수
-              있어서, 그것을 요구하는 동안 관리자가 아닌 사람은 배치를 아예 못
+          {/* **레시피 없이도 배치를 건다.** 레시피 저장이 부서 관리자만 되던 때(ADR 0035
+              이전) 그것을 요구하는 동안 관리자가 아닌 사람은 배치를 아예 못
               썼다 — 실측(2026-09-11): 채택된 결과 52건 중 49건이 레시피 없이
-              나왔고, 그 49건은 전부 한 건씩 손으로 돌린 것이다. */}
+              나왔고, 그 49건은 전부 한 건씩 손으로 돌린 것이다. 지금은 소속 부서가
+              있는 누구나 레시피를 저장하고, 모든 부서의 레시피를 불러 쓴다. */}
           <Button
             size="sm"
             variant="outline"
@@ -817,14 +937,34 @@ export function ProcessingPanel({
         </div>
       )}
 
+      {fromStandard && (
+        <p className="text-muted-foreground mb-3 text-xs" role="note">
+          시편 규격 <b className="text-foreground">{fromStandard.standard}</b> 기준으로
+          채웠습니다 — {fromStandard.filled.join(' · ')}. 바꿔도 됩니다.
+        </p>
+      )}
+
       {(saved || notice) && (
-        <div className="mb-3 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3 text-sm">
-          {notice ?? (
+        <div
+          className="mb-3 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3 text-sm"
+          role="status"
+        >
+          {/* **저장 확인이 먼저다.** 앞 안내가 이 자리를 차지하면 저장이 됐는지 몰라 한 번
+              더 누른다(이슈 #2 — 같은 결과가 둘 생겼다). */}
+          {saved ? (
             <>
-              결과를 저장했습니다. <b>저장된 결과는 바뀌지 않습니다</b> — 단계를 고쳐
-              다시 저장하면 새 결과가 생기고, 예전 결과는 그때의 단계를 그대로 갖고
-              있습니다. <b>결과</b> 탭에서 채택하면 이 시험의 물성이 됩니다.
+              결과를 저장했습니다
+              {saved.recipe_key
+                ? ` — 레시피 「${saved.recipe_label}」 그대로입니다`
+                : saved.recipe_label
+                  ? ` — 「${saved.recipe_label}」: 불러온 레시피에서 단계를 고쳐, 그 레시피의 결과로는 세지 않습니다`
+                  : ''}
+              . <b>저장된 결과는 바뀌지 않습니다</b> — 단계를 고쳐 다시 저장하면 새 결과가
+              생기고, 예전 결과는 그때의 단계를 그대로 갖고 있습니다. <b>결과</b> 탭에서
+              채택하면 이 시험의 물성이 됩니다.
             </>
+          ) : (
+            notice
           )}
         </div>
       )}
@@ -948,7 +1088,9 @@ export function ProcessingPanel({
               }
 
               const { step, index, plugin } = row
-              const stage = result?.stages[index]
+              // **단계 번호로 찾는다** — 실패해 건너뛴 단계가 있으면 목록의 차례와 번호가 다르다.
+              const stage = result?.stages.find((one) => one.index === index)
+              const failed = result?.failures?.find((one) => one.index === index)
               const trouble = stepBlockers[index] ?? []
               const isOpen = open.has(index)
               const summary = stepSummary(step, byId, inputs)
@@ -1070,6 +1212,7 @@ export function ProcessingPanel({
                           columns={columnsFor(index)}
                           columnInfo={columnInfo}
                           inputs={inputs}
+                          made={madeBefore(index)}
                           catalog={byId}
                           options={step.options}
                           /* **안 쓰는 칸은 잠근다.** 탄성계수를 구간으로 재는데
@@ -1094,6 +1237,21 @@ export function ProcessingPanel({
                             </li>
                           ))}
                         </ul>
+                      )}
+                      {/* **경고는 노트와 따로** — 저장하면 결과에 남고 채택할 때 확인을 받는다. */}
+                      {stage?.warnings?.map((warning) => (
+                        <p
+                          key={warning}
+                          className="border-l-2 border-amber-500 pl-2 text-xs text-amber-800 dark:text-amber-300"
+                        >
+                          {warning}
+                        </p>
+                      ))}
+                      {failed && (
+                        <p className="border-destructive text-destructive border-l-2 pl-2 text-xs">
+                          {failed.stopped ? '여기서 멈췄습니다' : '이 단계만 건너뛰었습니다'} —{' '}
+                          {failed.message}
+                        </p>
                       )}
 
                       <div className="flex gap-0.5 pt-1">
@@ -1286,11 +1444,22 @@ export function ProcessingPanel({
                   다만 「다 됐다」 로 읽히면 안 되므로 무엇이 멈췄는지 먼저 적는다. */}
               {result.problem && (
                 <p className="mb-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1 text-xs">
-                  <b>여기까지만 돌았습니다.</b> {result.problem}
+                  <b>
+                    {result.failures?.some((one) => one.stopped)
+                      ? '여기까지만 돌았습니다.'
+                      : '실패한 단계를 건너뛰었습니다.'}
+                  </b>{' '}
+                  {result.problem}
                   <br />
-                  아래 그림과 값은 <b>멈추기 전까지</b>의 것입니다 — 저장은 되지 않습니다.
+                  아래 값은 <b>나온 것만</b>입니다 — 저장하면 부분 결과로 남고 실패한 단계가 함께
+                  기록됩니다.
                 </p>
               )}
+              <WarningList
+                items={result.warnings ?? []}
+                title="저장하면 결과에 남는 경고 — 채택할 때 확인"
+                className="mb-2 text-xs"
+              />
 
               {/* **중간을 보고 있다는 것을 말한다.** 안 적으면 그 그림을
                   최종 결과로 읽고, 「값이 왜 다르지」 로 이어진다. 서버가
@@ -1299,7 +1468,11 @@ export function ProcessingPanel({
               {result.stage_index !== null && result.stage_index !== undefined && (
                 <p className="mb-2 rounded-md border border-sky-300 bg-sky-50 px-2 py-1 text-xs text-sky-900 dark:bg-sky-950 dark:text-sky-200">
                   <b>
-                    {result.stage_index + 1}. {result.stages[result.stage_index]?.label}
+                    {result.stage_index + 1}.{' '}
+                    {
+                      result.stages.find((one) => one.index === result.stage_index)?.label ??
+                      steps[result.stage_index]?.plugin
+                    }
                   </b>{' '}
                   까지만 돌린 곡선입니다 — 아래 요약값은 <b>전체를 돌린 것</b>입니다.
                 </p>
@@ -1519,12 +1692,26 @@ function StepCarry({ io }: { io: StepIO }) {
   )
 }
 
+/** 숫자 칸에 이을 수 있는 값 하나 — 시편이 주는 것이거나 앞 단계가 내는 것. */
+interface LinkCandidate {
+  key: string
+  label: string
+  si_unit: string
+  dimension?: string | null
+  /** 지금 값. 앞 단계가 내는 것은 돌려 보기 전에는 모른다. */
+  value: number | null
+  source?: string | null
+  /** 앞 단계가 내는 값이면 그 단계 이름. */
+  madeBy?: string
+}
+
 function ParamField({
   param,
   value,
   columns,
   columnInfo,
   inputs,
+  made = [],
   catalog,
   options,
   disabled = false,
@@ -1546,6 +1733,8 @@ function ParamField({
    * 그것이 몇인지 못 보여 주고, 몇인지 모르면 고칠지 말지를 못 정한다.
    */
   inputs: Map<string, ProcessingScalar>
+  /** 이 단계 앞의 단계들이 내는 값 — 단위가 맞으면 「자동 연결」 후보에 든다. */
+  made?: LinkCandidate[]
   disabled?: boolean
   onChange: (value: unknown) => void
 }) {
@@ -1559,6 +1748,19 @@ function ParamField({
    * 환산표는 `modules/tests/units` 하나뿐이다 — 곡선 축도 같은 것을 쓴다.
    */
   const shown = display(param.unit, param.dimension)
+  /**
+   * 칸에 단위가 없고 **열이 정하는 칸**(`unit_from` — 구간 자르기 · 재샘플의 시작 · 끝)이면 그 열.
+   *
+   * **배지와 환산이 같은 단위를 읽는다.** 전에는 배지만 열의 표시 단위(°C · mm · MPa)를 적고
+   * 환산은 칸의 단위(없음)로 해서, 25 °C 라고 친 값이 25 K 로, 10 mm 가 10 m 로 나갔다
+   * (2026-10-04). 열 선언에는 차원이 없어 단위만으로 읽는다 — 배지도 그렇게 읽는다.
+   */
+  const byColumn =
+    !param.unit && param.unit_from
+      ? columnInfo.get(String(options[param.unit_from] ?? ''))
+      : undefined
+  const siUnit = byColumn ? byColumn.si_unit : param.unit
+  const siDimension = byColumn ? null : param.dimension
   const numeric = param.type === 'float' || param.type === 'int'
   /**
    * 칸 이름 옆에 붙일 **단위 또는 물리량 이름.**
@@ -1581,13 +1783,12 @@ function ParamField({
   const badge = (() => {
     if (shown.unit) return shown.unit
     if (param.unit_from) {
-      const column = options[param.unit_from]
-      const info = column ? columnInfo.get(String(column)) : undefined
-      if (info) {
-        const byColumn = display(info.si_unit, null)
-        if (byColumn.unit) return byColumn.unit
+      if (byColumn) {
+        // 환산(`toSi` · `fromSi`)과 같은 단위다.
+        const columnUnit = display(siUnit, siDimension)
+        if (columnUnit.unit) return columnUnit.unit
         // 열도 무차원이면 열 이름을 적는다 — 「시작 (공칭 변형률)」.
-        return info.label
+        return byColumn.label
       }
       return undefined
     }
@@ -1601,8 +1802,8 @@ function ParamField({
   }`
   // **나누기만 하면 안 된다.** 섭씨는 원점이 달라서 25 °C 를 25 K 로 보내면
   // -248 °C 가 된다. 환산은 `units` 의 짝 함수를 쓴다.
-  const toSi = (value: number) => fromDisplay(value, param.unit, param.dimension)
-  const fromSi = (value: number) => toDisplay(value, param.unit, param.dimension)
+  const toSi = (value: number) => fromDisplay(value, siUnit, siDimension)
+  const fromSi = (value: number) => toDisplay(value, siUnit, siDimension)
 
   /** 타이핑 중인 글자. 확정된 값과 나눠 두지 않으면 소수점이 지워진다. */
   const [draft, setDraft] = useState<string | null>(null)
@@ -1684,11 +1885,32 @@ function ParamField({
    * 하나뿐이면 단추 하나, 여럿이면 목록을 낸다 — 고를 것이 없는데 목록을 내면
    * 누르는 수만 는다.
    */
-  const candidates = referencesFor(param, inputs)
+  const best = referenceFor(param, inputs)
+  const fromInputs: LinkCandidate[] = referencesFor(param, inputs)
+  /**
+   * 앞 단계가 내는 값은 **단위가 맞을 때만** 후보다. 단위가 칸에 적혀 있지 않으면(구간 자르기의
+   * 시작 · 끝) 그 칸이 따르는 열의 단위로 견준다 — 변형률 열이면 무차원 값만 든다.
+   */
+  const unitHere = param.unit
+    ? param.unit
+    : param.unit_from
+      ? columnInfo.get(String(options[param.unit_from] ?? ''))?.si_unit
+      : undefined
+  const fromSteps =
+    unitHere === undefined
+      ? []
+      : made.filter(
+          (one) => one.si_unit === unitHere && !fromInputs.some((item) => item.key === one.key)
+        )
+  const candidates: LinkCandidate[] = [...fromInputs, ...fromSteps]
 
   /** 이어 붙인 값이 지금 얼마인가. **몇인지 모르면 고칠지 말지를 못 정한다.** */
-  const linked = referenced ? (inputs.get(String(value).slice(1)) ?? null) : null
-  const linkedShown = linked
+  const linkedName = referenced ? referenceKey(String(value)) : ''
+  const linked: LinkCandidate | null = referenced
+    ? (inputs.get(linkedName) ?? made.find((one) => one.key === linkedName) ?? null)
+    : null
+  const linkedShown =
+    linked && linked.value !== null
     ? `${Number(toDisplay(linked.value, linked.si_unit, linked.dimension).toPrecision(6))}${
         display(linked.si_unit, linked.dimension).unit
           ? ` ${display(linked.si_unit, linked.dimension).unit}`
@@ -1715,11 +1937,16 @@ function ParamField({
               {/* **자동이라는 것을 말한다.** 「쓴다」만으로는 지금 숫자를 한 번
                   베낀 것인지, 돌릴 때마다 다시 가져오는 것인지 알 수 없다 —
                   그 둘은 곡선을 다시 처리했을 때 갈린다. */}
-              앞 단계의{' '}
+              {isOptionalReference(value) ? '있으면 ' : '앞 단계의 '}
               <b className="text-foreground">
                 {referenceLabel(String(value), inputs, catalog)}
               </b>
               를 자동으로 가져옵니다
+              {/* **있으면 쓰는 참조가 지금 없으면 그렇다고 말한다** — 굽힘의 하중 스팬이면
+                  그것이 곧 「3점」 이다. 말하지 않으면 4점 시편에서 값을 빠뜨린 것을 모른다. */}
+              {isOptionalReference(value) && !linked && (
+                <b className="text-foreground"> · 지금 없음(비움)</b>
+              )}
               {/* **규격의 공칭과 그 시편의 실측은 뜻이 조금 다르다.** 얼마인지
                   보여 주지 않으면 고칠지 말지를 판단할 수 없다. */}
               {linkedShown && <b className="text-foreground"> · 지금 {linkedShown}</b>}
@@ -1738,7 +1965,15 @@ function ParamField({
               variant="outline"
               className="ml-auto h-7 shrink-0 text-xs"
               title="지금 값을 그대로 옮겨 담고 자동 연결을 끊습니다. 그 뒤로는 곡선을 다시 처리해도 이 숫자가 그대로 남습니다."
-              onClick={() => onChange(linked ? linked.value : (param.default ?? null))}
+              onClick={() =>
+                onChange(
+                  linked && linked.value !== null
+                    ? linked.value
+                    : isOptionalReference(value)
+                      ? null
+                      : (param.default ?? null)
+                )
+              }
             >
               숫자로 고정
             </Button>
@@ -1770,7 +2005,11 @@ function ParamField({
                 size="sm"
                 variant="ghost"
                 className="h-7 shrink-0 text-xs"
-                title={`${candidates[0].label} 을 돌릴 때마다 다시 가져옵니다. 손으로 옮겨 적으면 원본이 바뀌었을 때 어긋납니다.`}
+                title={
+                  candidates[0].madeBy
+                    ? `앞 단계 「${candidates[0].madeBy}」 가 내는 ${candidates[0].label} 을 돌릴 때마다 가져옵니다.`
+                    : `${candidates[0].label} 을 돌릴 때마다 다시 가져옵니다. 손으로 옮겨 적으면 원본이 바뀌었을 때 어긋납니다.`
+                }
                 onClick={() => onChange(`@${candidates[0].key}`)}
               >
                 {/* **자동이라는 것이 이름에 있어야 한다.** 「쓰기」만으로는
@@ -1789,21 +2028,29 @@ function ParamField({
                   <SelectValue placeholder="자동 연결" />
                 </SelectTrigger>
                 <SelectContent>
-                  {candidates.map((one, at) => (
+                  {candidates.map((one) => (
                     <SelectItem key={one.key} value={one.key}>
                       <span className="flex items-center gap-2">
                         {one.label}
                         <span className="text-muted-foreground text-xs">
-                          {Number(
-                            toDisplay(one.value, one.si_unit, one.dimension).toPrecision(6)
-                          )}
-                          {display(one.si_unit, one.dimension).unit
-                            ? ` ${display(one.si_unit, one.dimension).unit}`
-                            : ''}
+                          {one.value === null
+                            ? '돌려 보면 정해짐'
+                            : `${Number(
+                                toDisplay(one.value, one.si_unit, one.dimension).toPrecision(6)
+                              )}${
+                                display(one.si_unit, one.dimension).unit
+                                  ? ` ${display(one.si_unit, one.dimension).unit}`
+                                  : ''
+                              }`}
                         </span>
                         {/* **무엇이 권장인지 순서만으로는 안 보인다.** */}
-                        {at === 0 && (
+                        {one.key === best?.key && (
                           <span className="text-muted-foreground text-xs">· 이름이 맞음</span>
+                        )}
+                        {one.madeBy && (
+                          <span className="text-muted-foreground text-xs">
+                            · 「{one.madeBy}」 이 냄
+                          </span>
                         )}
                       </span>
                     </SelectItem>
@@ -1839,7 +2086,6 @@ function SaveRecipeDialog({
   onClose: () => void
   onSaved: (label: string) => void
 }) {
-  const [key, setKey] = useState('')
   const [label, setLabel] = useState('')
   const [owner, setOwner] = useState(workspaces[0]?.slug ?? '')
   const [error, setError] = useState<Error | null>(null)
@@ -1849,8 +2095,9 @@ function SaveRecipeDialog({
     setBusy(true)
     setError(null)
     try {
+      // **key 는 안 보낸다 — 서버가 짓는다.** key 는 전사에서 하나라(ADR 0035) 사람이
+      // 적게 하면 옆 부서가 먼저 쓴 이름 때문에 막힌다. 사람이 읽는 것은 이름이다.
       await processingApi.createRecipe({
-        key,
         label,
         description: null,
         test_type_key: testTypeKey,
@@ -1881,21 +2128,6 @@ function SaveRecipeDialog({
 
         <div className="space-y-3">
           <div className="space-y-1.5">
-            <Label htmlFor="recipe-key">키</Label>
-            <Input
-              id="recipe-key"
-              value={key}
-              placeholder="tensile_standard"
-              onChange={(event) =>
-                setKey(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))
-              }
-            />
-            <p className="text-muted-foreground text-xs">
-              소문자·숫자·밑줄. <b>부서 안에서만 유일하면 됩니다</b> — 같은 인장이라도
-              부서마다 따르는 규격이 다르므로, 다른 부서가 같은 이름을 써도 됩니다.
-            </p>
-          </div>
-          <div className="space-y-1.5">
             <Label htmlFor="recipe-label">이름</Label>
             <Input
               id="recipe-label"
@@ -1905,7 +2137,9 @@ function SaveRecipeDialog({
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="recipe-owner">누구 것</Label>
+            {/* **등록 부서** — 권한이 아니다. 고치는 사람은 나(등록자)와, 내가 「권한」 에서
+                편집을 준 부서, 자료 관리자다(ADR 0035). */}
+            <Label htmlFor="recipe-owner">등록 부서</Label>
             <Select value={owner} onValueChange={setOwner}>
               <SelectTrigger id="recipe-owner">
                 <SelectValue placeholder="부서를 고르세요" />
@@ -1925,7 +2159,7 @@ function SaveRecipeDialog({
           <Button variant="outline" onClick={onClose}>
             취소
           </Button>
-          <Button onClick={save} disabled={busy || !key || !label || !owner}>
+          <Button onClick={save} disabled={busy || !label || !owner}>
             저장
           </Button>
         </DialogFooter>

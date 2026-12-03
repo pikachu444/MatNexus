@@ -34,8 +34,10 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 
+import { commissionsApi } from '@/modules/commissions/api'
+import { presetConditions } from '@/modules/commissions/itemConditions'
 import { LENGTH_UNIT, materialsApi } from '@/modules/materials/api'
 import type { Material, Sample, Specimen } from '@/modules/materials/api'
 import { MaterialPicker } from '@/modules/materials/MaterialPicker'
@@ -45,12 +47,22 @@ import { VocabularyField } from '@/modules/vocabulary/VocabularyField'
 import { nominalSizes, SIZE_FIELDS } from '@/modules/tests/nominalSizes'
 import type { Nominal } from '@/modules/tests/nominalSizes'
 import { testsApi } from '@/modules/tests/api'
+import { overrideCount, rowConditions } from '@/modules/tests/batchConditions'
+import type { ConditionDraft } from '@/modules/tests/batchConditions'
 import type { TestType } from '@/modules/tests/api'
 import { conditionUnits, display } from '@/shared/units'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/shared/components/ui/dialog'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import {
@@ -60,6 +72,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/shared/components/ui/select'
+import { FormatSelect, formatChoices } from '@/modules/tests/FormatSelect'
 import {
   Table,
   TableBody,
@@ -94,6 +107,14 @@ interface Row {
   typeKey: string | null
   typeSource: TypeSource
   typeReason?: string
+  /** 읽을 형식 — `null` 이면 자동(2026-10-20). 종류를 바꾸면 비운다. */
+  profileKey: string | null
+  /**
+   * 지문이 맞은 형식들(서버 추정) · 그 추정이 고른 종류. **둘 이상이면 자동이 틀릴 수 있다** —
+   * 그 줄에 「맞는 형식 N개」 를 띄워 사람이 고르게 한다(사용자 보고: 곡선 하나로 읽혔다).
+   */
+  candidates: string[]
+  candidatesFor: string | null
   materialId: string | null
   sampleId: string | null
   /** 올리고 나면 만들어진 시험 id. **치수 채우기가 이 값을 쓴다.** */
@@ -117,6 +138,11 @@ interface Row {
   gauge: string
   /** 기존 시편 id 이거나, `new:<방향>` 이면 올릴 때 새로 만든다. */
   specimen: string | null
+  /**
+   * **이 줄만의 시험 조건**(2026-09-29). 비운 칸은 아래 종류 기본값을 따른다. 전에는 조건이
+   * 종류마다 한 벌이라 온도가 다른 파일을 섞으면 전부 같은 조건으로 올라갔다.
+   */
+  conditions: ConditionDraft
   status: RowStatus
   message?: string
 }
@@ -144,9 +170,20 @@ export default function BatchUploadPage() {
   const [asked] = useSearchParams()
   const askedMaterial = asked.get('material')
   const askedSample = asked.get('sample')
-  const { slug } = useParams<{ slug?: string }>()
+  // **의뢰 항목에서 왔나**(2026-10-03) — 의뢰 상세의 「여러 파일 한꺼번에」 가 `?commission=&item=`
+  // 으로 보낸다. 종류 · 조건을 항목에서 채우고, 올린 시험을 그 항목에 붙인다. 전에는 여기서
+  // 올리고 의뢰 화면으로 돌아가 한 건씩 「붙이기」 를 눌렀다.
+  const askedCommission = asked.get('commission')
+  const askedItem = asked.get('item')
   const navigate = useNavigate()
   const types = useResource(() => testsApi.types(), [])
+  /** 읽을 형식 전부 — 한 번 받아 줄마다 그 종류의 것만 고른다(줄마다 묻지 않는다). */
+  const formats = useResource(() => testsApi.formats(), [])
+  const commission = useResource(
+    () => (askedCommission ? commissionsApi.get(askedCommission) : Promise.resolve(null)),
+    [askedCommission]
+  )
+  const commissionItem = commission.data?.items.find((one) => one.id === askedItem) ?? null
 
   const [rows, setRows] = useState<Row[]>([])
 
@@ -173,6 +210,18 @@ export default function BatchUploadPage() {
 
   // `?? []` 를 그대로 두면 매 렌더마다 새 배열이라 아래 훅들이 계속 돈다.
   const availableTypes = useMemo(() => types.data ?? [], [types.data])
+
+  // 의뢰 항목의 조건을 그 종류의 기본 조건으로 — 이미 적은 것이 있으면 안 덮는다.
+  useEffect(() => {
+    if (!commissionItem?.test_type_key) return
+    const definition = availableTypes.find((one) => one.key === commissionItem.test_type_key)
+    if (!definition) return
+    const preset = presetConditions(commissionItem, definition)
+    if (Object.keys(preset).length === 0) return
+    setConditions((current) =>
+      current[definition.key] ? current : { ...current, [definition.key]: preset }
+    )
+  }, [commissionItem, availableTypes])
 
   /** 확장자만 보고 종류가 정해지는 것 — 파서가 선언한 것들. */
   const byExtension = useMemo(
@@ -218,11 +267,19 @@ export default function BatchUploadPage() {
       selected: true,
       // 확장자로 먼저 채워 둔다 — 서버 응답을 기다리는 동안 빈칸으로 두면
       // 사용자는 인식이 안 된 줄 안다.
-      typeKey: guessType(file, availableTypes),
-      typeSource: (guessType(file, availableTypes) ? 'extension' : null) as TypeSource,
+      // 의뢰 항목이 종류를 정했으면 그것 — 서버 추정이 덮지 않게 「사람이 정함」 으로 둔다.
+      typeKey: commissionItem?.test_type_key ?? guessType(file, availableTypes),
+      typeSource: (commissionItem?.test_type_key
+        ? 'manual'
+        : guessType(file, availableTypes)
+          ? 'extension'
+          : null) as TypeSource,
       // **어디서 왔는지 이어받는다.** 재료 화면에서 「파일 여러 개 올리기」 로
       // 오면 그 재료·시료가 정해져 있다 — 줄마다 다시 고르게 하면 열 줄부터 일이
       // 되고, 그것이 이 화면을 만든 이유다.
+      profileKey: null,
+      candidates: [],
+      candidatesFor: null,
       materialId: askedMaterial,
       sampleId: askedSample,
       specimen: null,
@@ -231,6 +288,7 @@ export default function BatchUploadPage() {
       thickness: '',
       width: '',
       gauge: '',
+      conditions: {},
       status: 'incomplete' as RowStatus,
     }))
     setRows((current) => [...current, ...added])
@@ -249,12 +307,21 @@ export default function BatchUploadPage() {
       const found = await testsApi.detectType(file)
       setRows((current) =>
         current.map((row) => {
-          if (row.key !== key || row.typeSource === 'manual') return row
+          if (row.key !== key) return row
+          // 후보는 사람이 종류를 골랐어도 남긴다 — 그 종류가 같으면 여전히 쓸모 있다.
+          const seen = {
+            candidates: found.profile_candidates ?? [],
+            candidatesFor: found.test_type_key ?? null,
+          }
+          if (row.typeSource === 'manual') return { ...row, ...seen }
+          row = { ...row, ...seen }
           if (!found.test_type_key) {
             return { ...row, typeReason: found.reason }
           }
           return {
             ...row,
+            // 응답을 기다리는 사이 고른 형식은 **다른 종류의 것**일 수 있다 — 남기면 서버가 거절한다.
+            ...(found.test_type_key !== row.typeKey ? { profileKey: null } : {}),
             typeKey: found.test_type_key,
             typeSource: found.source === 'profile' ? 'profile' : 'extension',
             typeReason: found.reason,
@@ -310,8 +377,23 @@ export default function BatchUploadPage() {
   }, [rows, nominal])
 
   function patch(key: string, change: Partial<Row>) {
-    setRows((current) => current.map((row) => (row.key === key ? { ...row, ...change } : row)))
+    setRows((current) =>
+      current.map((row) => {
+        if (row.key !== key) return row
+        // **종류가 바뀌면 줄의 개별 조건을 비운다** — 칸 정의가 종류마다 다르다.
+        // 고른 형식도 — 형식은 종류에 딸려 있다.
+        const retyped = change.typeKey !== undefined && change.typeKey !== row.typeKey
+        return {
+          ...row,
+          ...(retyped ? { conditions: {}, profileKey: null } : {}),
+          ...change,
+        }
+      })
+    )
   }
+
+  /** 조건을 줄별로 고치는 창이 열린 줄. */
+  const [conditionRow, setConditionRow] = useState<string | null>(null)
 
   /** 일괄 지정이 걸리는 줄 — **고른 것 중 아직 안 올린 것.** */
   const assignable = rows.filter((row) => row.selected && row.status !== 'done')
@@ -325,9 +407,13 @@ export default function BatchUploadPage() {
     }
     setNotice(null)
     setRows((current) =>
-      current.map((row) =>
-        row.selected && row.status !== 'done' ? { ...row, ...change } : row
-      )
+      current.map((row) => {
+        if (!row.selected || row.status === 'done') return row
+        // **종류를 바꾸면 고른 형식을 비운다**(줄의 `patch` 와 같다). 남기면 새 종류에 고를 형식이
+        // 하나뿐이라 칸이 안 보이는데도 옛 형식이 실려 가 서버가 422 로 거절했다.
+        const retyped = change.typeKey !== undefined && change.typeKey !== row.typeKey
+        return { ...row, ...(retyped ? { profileKey: null } : {}), ...change }
+      })
     )
   }
 
@@ -406,11 +492,29 @@ export default function BatchUploadPage() {
           specimenId,
           testType: row.typeKey as string,
           file: row.file,
-          conditions: numericConditions(row.typeKey as string, conditions, availableTypes),
+          // 종류 기본값 위에 이 줄의 값을 얹는다(비운 칸은 기본값).
+          conditions: rowConditions(
+            row.typeKey as string,
+            conditions,
+            row.conditions,
+            availableTypes
+          ),
           conditionUnits: conditionUnits(definition?.conditions ?? []),
           division: row.division || undefined,
+          profileKey: row.profileKey ?? undefined,
         })
-        patch(row.key, { status: 'done', selected: false, runId: created.id })
+        // **의뢰 항목에 붙인다.** 붙이기가 막혀도 올린 것은 남는다 — 무엇이 안 됐는지 그 줄에 적는다.
+        let linkNote: string | undefined
+        if (askedCommission && commissionItem) {
+          try {
+            await commissionsApi.linkRun(askedCommission, commissionItem.id, created.id)
+          } catch (caught) {
+            linkNote = `올렸지만 의뢰에 못 붙였습니다 — ${
+              caught instanceof Error ? caught.message : '이유를 모릅니다'
+            }`
+          }
+        }
+        patch(row.key, { status: 'done', selected: false, runId: created.id, message: linkNote })
       } catch (caught) {
         patch(row.key, {
           status: 'error',
@@ -475,13 +579,27 @@ export default function BatchUploadPage() {
         title="일괄 등록"
         description="파일을 한꺼번에 올립니다. 줄마다 다른 재료·시료·시험 종류를 가리킬 수 있습니다."
         actions={
-          <Button variant="outline" onClick={() => navigate(slug ? `/w/${slug}/tests` : '/tests')}>
+          <Button variant="outline" onClick={() => navigate('/tests')}>
             목록으로
           </Button>
         }
       />
 
-      <ErrorNotice error={types.error} className="mb-4" />
+      <ErrorNotice error={types.error ?? commission.error} className="mb-4" />
+
+      {commission.data && (
+        <div className="mb-4 rounded-md border px-3 py-2 text-sm" role="status">
+          {commissionItem ? (
+            <>
+              측정 의뢰 #{commission.data.seq} · {commissionItem.position + 1}번 항목(
+              {commissionItem.test_type_label ?? '종류 미정'} × {commissionItem.count}) — 올린
+              시험을 이 항목에 붙입니다. 종류 · 조건은 항목에서 채웠습니다.
+            </>
+          ) : (
+            <>측정 의뢰 #{commission.data.seq} 에 그 항목이 없습니다 — 붙이지 않고 올리기만 합니다.</>
+          )}
+        </div>
+      )}
 
       <div
         onDragOver={(event) => {
@@ -771,7 +889,7 @@ export default function BatchUploadPage() {
                     />
                   </TableHead>
                   <TableHead>파일</TableHead>
-                  <TableHead className="w-36">종류</TableHead>
+                  <TableHead className="w-44">종류 · 형식</TableHead>
                   <TableHead className="w-52">재료</TableHead>
                   <TableHead className="w-32">시료</TableHead>
                   <TableHead className="w-36">시편</TableHead>
@@ -779,6 +897,7 @@ export default function BatchUploadPage() {
                       규격을 골라도 표가 그대로라, 걸렸는지 알 길이 없었다. */}
                   <TableHead className="w-40">시편 규격</TableHead>
                   <TableHead className="w-56">치수 (두께·폭·게이지, mm)</TableHead>
+                  <TableHead className="w-28">조건</TableHead>
                   <TableHead className="w-24">사업부</TableHead>
                   <TableHead className="w-44">상태</TableHead>
                 </TableRow>
@@ -838,6 +957,31 @@ export default function BatchUploadPage() {
                           자동 인식 안 됨
                         </span>
                       )}
+                      {(() => {
+                        // **고를 형식이 둘 이상일 때만** 칸이 선다(2026-10-20).
+                        const choices = formatChoices(formats.data ?? [], row.typeKey)
+                        if (choices.length < 2) return null
+                        const many =
+                          row.candidatesFor === row.typeKey && row.candidates.length > 1
+                        return (
+                          <>
+                            <FormatSelect
+                              className="mt-1 h-8 text-xs"
+                              choices={choices}
+                              value={row.profileKey}
+                              onChange={(next) => patch(row.key, { profileKey: next })}
+                            />
+                            {many && row.profileKey === null && (
+                              <span
+                                className="mt-0.5 block text-xs text-amber-600 dark:text-amber-500"
+                                title={`지문이 맞은 형식: ${row.candidates.join(', ')} — 자동은 첫 번째로 읽습니다.`}
+                              >
+                                맞는 형식 {row.candidates.length}개 — 확인
+                              </span>
+                            )}
+                          </>
+                        )
+                      })()}
                     </TableCell>
 
                     <TableCell>
@@ -945,6 +1089,28 @@ export default function BatchUploadPage() {
                       </div>
                     </TableCell>
 
+                    {/* **줄마다 다른 조건.** 비워 두면 아래 종류 기본값을 따른다. */}
+                    <TableCell>
+                      {(() => {
+                        const type = availableTypes.find((one) => one.key === row.typeKey)
+                        if (!type || type.conditions.length === 0) {
+                          return <span className="text-muted-foreground">—</span>
+                        }
+                        const count = overrideCount(row.conditions)
+                        return (
+                          <Button
+                            size="sm"
+                            variant={count > 0 ? 'secondary' : 'ghost'}
+                            className="h-7 px-2"
+                            onClick={() => setConditionRow(row.key)}
+                            title="이 줄만의 시험 조건 — 비운 칸은 종류 기본값을 따릅니다"
+                          >
+                            {count > 0 ? `개별 ${count}` : '기본값'}
+                          </Button>
+                        )
+                      })()}
+                    </TableCell>
+
                     {/* 옆에서 일괄로 넣은 값이 줄마다 보인다 — 안 보이면
                         「넣었나」 를 확인할 데가 없다. 다른 줄만 고치려면 그
                         줄을 골라 다시 일괄 지정한다(규격·치수와 같은 방식). */}
@@ -967,7 +1133,7 @@ export default function BatchUploadPage() {
                 <p className="mb-2 text-sm font-medium">
                   {type.label} 조건
                   <span className="text-muted-foreground ml-2 text-xs">
-                    이 종류의 모든 줄에 같이 적용됩니다
+                    이 종류의 기본값입니다. 줄마다 다른 조건은 표의 「조건」 에서 바꿉니다
                   </span>
                 </p>
                 <div className="grid grid-cols-4 gap-3">
@@ -1048,7 +1214,7 @@ export default function BatchUploadPage() {
               <Button
                 variant="outline"
                 className="ml-auto"
-                onClick={() => navigate(slug ? `/w/${slug}/tests` : '/tests')}
+                onClick={() => navigate('/tests')}
               >
                 목록에서 확인
               </Button>
@@ -1056,6 +1222,59 @@ export default function BatchUploadPage() {
           </div>
         </>
       )}
+
+      {(() => {
+        const row = rows.find((one) => one.key === conditionRow)
+        const type = row ? availableTypes.find((one) => one.key === row.typeKey) : undefined
+        return (
+          <Dialog open={Boolean(row && type)} onOpenChange={(next) => !next && setConditionRow(null)}>
+            <DialogContent className="sm:max-w-xl">
+              <DialogHeader>
+                <DialogTitle>이 줄의 시험 조건</DialogTitle>
+                <DialogDescription>
+                  {row?.file.name} · {type?.label}. 비운 칸은 종류 기본값(흐린 글씨)을 따릅니다.
+                </DialogDescription>
+              </DialogHeader>
+              {row && type && (
+                <div className="grid grid-cols-2 gap-3">
+                  {type.conditions.map((field) => (
+                    <div key={field.key} className="space-y-1">
+                      <Label htmlFor={`row-cond-${field.key}`} className="text-muted-foreground text-xs">
+                        {field.label}
+                        {field.si_unit && ` (${display(field.si_unit, field.dimension).unit})`}
+                        {field.is_required && <span className="text-destructive"> *</span>}
+                      </Label>
+                      <Input
+                        id={`row-cond-${field.key}`}
+                        className="h-8"
+                        type={field.value_type === 'number' ? 'number' : 'text'}
+                        step="any"
+                        placeholder={conditions[type.key]?.[field.key] || '기본값 없음'}
+                        value={row.conditions[field.key] ?? ''}
+                        onChange={(event) =>
+                          patch(row.key, {
+                            conditions: { ...row.conditions, [field.key]: event.target.value },
+                          })
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+              <DialogFooter>
+                <Button
+                  variant="ghost"
+                  onClick={() => row && patch(row.key, { conditions: {} })}
+                  disabled={!row || overrideCount(row.conditions) === 0}
+                >
+                  기본값으로
+                </Button>
+                <Button onClick={() => setConditionRow(null)}>닫기</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )
+      })()}
 
       <NewSampleDialog
         materialId={commonMaterial}
@@ -1080,9 +1299,13 @@ export default function BatchUploadPage() {
 function RowStatusCell({ row }: { row: Row }) {
   if (row.status === 'done') {
     return (
-      <span className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-500">
-        <CheckCircle2 className="size-3.5" />
-        올림
+      <span className="flex flex-col gap-0.5 text-xs">
+        <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-500">
+          <CheckCircle2 className="size-3.5" />
+          올림
+        </span>
+        {/* 올렸지만 뒤따른 일(의뢰에 붙이기)이 막혔으면 그렇다고 말한다. */}
+        {row.message && <span className="text-destructive line-clamp-2">{row.message}</span>}
       </span>
     )
   }
@@ -1120,20 +1343,3 @@ function RowStatusCell({ row }: { row: Row }) {
   return <Badge variant="outline">준비됨</Badge>
 }
 
-/** 문자열로 받은 조건을 정의에 맞춰 숫자로 바꾼다. 빈 칸은 보내지 않는다. */
-function numericConditions(
-  typeKey: string,
-  all: Record<string, Record<string, string>>,
-  types: TestType[]
-): Record<string, unknown> {
-  const definition = types.find((type) => type.key === typeKey)
-  const raw = all[typeKey] ?? {}
-  return Object.fromEntries(
-    Object.entries(raw)
-      .filter(([, value]) => value !== '')
-      .map(([key, value]) => {
-        const field = definition?.conditions.find((c) => c.key === key)
-        return [key, field?.value_type === 'number' ? Number(value) : value]
-      })
-  )
-}

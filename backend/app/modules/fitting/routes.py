@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
+import io
 import math
-import re
 import uuid
-from collections.abc import Sequence
+import zipfile
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -28,31 +30,69 @@ from app import version
 from app.database import get_db
 from app.modules.accounts.models import User
 from app.modules.catalog.models import CatalogMaterial
-from app.modules.fitting import bundle, card_tiers, readiness, renderers
-from app.modules.fitting.models import ExportProfile, PropertyCard, UnitSystemDef
+from app.modules.fitting import blocks, bundle, card_tiers, lineage, readiness, renderers
+from app.modules.fitting.models import (
+    REMARK_COMMENT,
+    REMARK_PUBLISH_REQUESTED,
+    CardBlock,
+    ExportFormatHold,
+    ExportProfile,
+    PropertyCard,
+    PropertyCardRemark,
+    UnitSystemDef,
+)
 from app.modules.fitting.schemas import (
+    BlockPlotOut,
     BlockSpecOut,
+    BomDeckFallbackOut,
     BomDeckIn,
     BomDeckOut,
+    BomDeckRowIn,
+    BomDeckRowOut,
     BomDeckSkippedOut,
+    BuiltinFormatOut,
+    CardBlockCreate,
+    CardBlockOut,
+    CardBlockUpdate,
     CardBundleRequest,
     CardFacetOut,
     CardFacetsOut,
+    CardLineageOut,
+    CardRemarkIn,
+    CardRemarkOut,
+    CardSlotIn,
     CardValueOut,
+    CardWarningOut,
+    CurveBasisIn,
     DeckCheckItemOut,
     DeckCheckOut,
     DeckCheckRequest,
+    DeckGrammarOut,
     DeckKeyOut,
     DeckKeysOut,
+    DeckLayoutOut,
+    DeckLayoutSkippedOut,
+    DeckLayoutSpanOut,
+    DeckLayoutValueOut,
+    DeckLineageIn,
+    DeckLineageItemOut,
+    DeckLineageOut,
     DeckPreviewIn,
     DeckPreviewOut,
     DeckReadinessOut,
     DeckScanIn,
     DeckScanOut,
     DeckTableOut,
+    DeclaredBlockOptionOut,
     DeclaredCardPreviewOut,
     DeclaredCardSaveRequest,
+    DeclaredSlotOut,
+    DmaPreviewTableOut,
+    DmaTemperatureCardPreviewRequest,
+    DmaTemperatureCardSaveRequest,
+    DmaTemperaturePreviewOut,
     ExportFormatOut,
+    ExportProfileActiveRequest,
     ExportProfileCreateRequest,
     ExportProfileOut,
     ExportProfileSaveRequest,
@@ -61,13 +101,21 @@ from app.modules.fitting.schemas import (
     FitPreviewOut,
     FitPreviewRequest,
     FittedParameterOut,
+    FormatHoldIn,
+    FormatHoldOut,
     GroupCardSaveRequest,
     InheritedValueOut,
+    LineageRunOut,
+    LineageValueOut,
     LveCardSaveRequest,
     MemberCurveOut,
+    PairedFormatsOut,
+    PowerLineOut,
     PropertyCardOut,
     PropertyCardSaveRequest,
     PropertyCardUpdateRequest,
+    PublishAskIn,
+    PublishAskOut,
     RateCardSaveRequest,
     ResampleMethodOut,
     ShortRunOut,
@@ -84,17 +132,51 @@ from app.modules.materials.models import Material, MaterialParameterSet, Sample,
 from app.modules.processing.models import ProcessingResult
 from app.modules.statistics import services as statistics_services
 from app.modules.tests.models import TestRun, TestType
-from app.modules.viscoelastic.models import MasterCurve, PronyFit
+from app.modules.viscoelastic.models import MasterCurve, ModulusTable, PronyFit
 from app.modules.workspaces.models import Workspace
-from app.shared import audit, display, filestore, litdeck, pagination, permissions
+from app.shared import (
+    audit,
+    card_notes,
+    codes,
+    conditions,
+    curve_origins,
+    curvedata,
+    deckmap,
+    declared_card,
+    declared_slots,
+    definition_keys,
+    filestore,
+    holds,
+    hyperelastic_sets,
+    litdeck,
+    pagination,
+    permissions,
+    result_staleness,
+    steward_notice,
+    tiers,
+    unit_systems,
+)
+from app.shared.access import AccessBook, EditAccessOut, access_of
 from app.shared.auth import current_user, require_system_admin
+from app.shared.declared_card import (
+    INHERITED_UNITS,
+    Inherited,
+)
+from app.shared.declared_card import constants as _constants
+from app.shared.declared_card import declared as _declared
+from app.shared.declared_card import declared_items as _declared_items
+from app.shared.declared_card import declared_row as _declared_row
+from app.shared.declared_card import declared_table as _declared_table
+from app.shared.declared_card import inherit_density as _inherit_density
+from app.shared.declared_card import inherit_poisson as _inherit_poisson
+from app.shared.declared_card import item_of as _item_of
+from app.shared.declared_card import synthetic_plastic as _synthetic_plastic
+from app.shared.declared_card import table_items as _table_items
+from app.shared.declared_card import temperature_aware as _temperature_aware
+from app.shared.declared_card import thermal_block as _thermal_block
 from app.shared.errors import AppError, Conflict, Forbidden, NotFound
 from app.shared.pagination import Page
-from app.shared.permissions import (
-    require_owner_edit,
-    resolve_owner_workspace,
-    visible_owner_clause,
-)
+from app.shared.request_context import get_client
 from matcore import (
     cards,
     curves,
@@ -105,11 +187,15 @@ from matcore import (
     resample,
     runtime,
     statistics,
-    synth,
     units,
+    viscoelastic,
 )
-from matcore.export import scan, template
-from matcore.export.systems import UnitSystem
+from matcore.cards import viscoelastic as card_viscoelastic
+from matcore.cards.hyperelastic import from_parameter_set
+from matcore.export import dyna_base, scan, template, verify
+from matcore.export import fallback as deck_fallback
+from matcore.export import layout as export_layout
+from matcore.export.systems import MM_N_TONNE, UnitSystem
 from matcore.fitting import hyperelastic
 from matcore.processing import dma
 from matcore.processing.tensile import PLASTIC_STRAIN, TRUE_STRESS
@@ -161,6 +247,7 @@ def _produced(item: Produced) -> CardValueOut:
         si_unit=item.si_unit,
         help=item.help,
         property_key=item.property_key,
+        is_span=item.is_span,
     )
 
 
@@ -186,6 +273,27 @@ def list_blocks(user: User = Depends(current_user)) -> list[BlockSpecOut]:
             in_deck=spec.key in in_decks,
             curve=list(spec.curve) if spec.curve else None,
             kind_priority=spec.kind_priority,
+            plot=(
+                BlockPlotOut(
+                    x=spec.plot.x,
+                    y=spec.plot.y,
+                    log_x=spec.plot.log_x,
+                    log_y=spec.plot.log_y,
+                    hollow=spec.plot.hollow,
+                    line=(
+                        PowerLineOut(
+                            coefficient=spec.plot.line.coefficient,
+                            exponent=spec.plot.line.exponent,
+                            knee=spec.plot.line.knee,
+                            exponent2=spec.plot.line.exponent2,
+                        )
+                        if spec.plot.line
+                        else None
+                    ),
+                )
+                if spec.plot
+                else None
+            ),
         )
         for spec in cards.list_blocks()
     ]
@@ -199,7 +307,10 @@ SOURCE_NOTES = {
     "sample": "시료에서 잰 값",
     "material": "재료에 적힌 공칭값",
     "manual": "사람이 직접 넣은 값",
+    "mixed": "잰 값과 사람이 넣은 값을 섞은 평균",
     "prony": "Prony 적합의 순간 탄성률",
+    "statistics": "채택한 시험 결과들의 평균",
+    "lve": "선형 점탄성 구간의 탄성률(시험 평균)",
 }
 
 
@@ -211,26 +322,79 @@ def _origin(source: str) -> str:
     핸드북 이름보다 먼저 알아야 할 것이다.
     """
     if source.startswith("declared:"):
-        where = declared.SOURCES.get(source.removeprefix("declared:"))
-        return f"사람이 적은 값 ({where})" if where else "사람이 적은 값"
+        mark = source.removeprefix("declared:")
+        code, approved = tiers.split_declared(mark)
+        where = declared.SOURCES.get(code)
+        fetched = tiers.catalog_tier_in(mark)
+        # 승인은 「누가 근거를 확인했나」 라 출처 곁에 함께 적는다(ADR 0049). 문헌 카탈로그에서
+        # 받아 온 값이면 그 문헌 값의 등급도 — 덱만 받은 사람이 숫자의 무게를 되짚는 자리다.
+        parts = [
+            part
+            for part in (
+                where,
+                f"문헌 카탈로그 {fetched}등급 값" if fetched else None,
+                "자료 관리자 승인" if approved else None,
+            )
+            if part
+        ]
+        return f"사람이 적은 값 ({' · '.join(parts)})" if parts else "사람이 적은 값"
+    if source.startswith("equivalent:"):
+        what = source.removeprefix("equivalent:")
+        return f"{what} 등가값 — 이 칸이 뜻하는 시험의 값이 아님(등급 3 상한)"
+    if source.startswith("group:"):
+        plugin_id = source.removeprefix("group:")
+        try:
+            label = registry.get(plugin_id).label
+        except KeyError:
+            label = plugin_id
+        return f"묶음 「{label}」 이 시험들에서 낸 값"
     return SOURCE_NOTES.get(source, "")
 
 
-@dataclass(frozen=True)
-class Inherited:
-    """물려받은 값 하나와 **어디서 왔는지.**
+def _condition_text(values: dict[str, Any], slot: str) -> str:
+    """칸에 붙은 조건 — ` @ 1 GHz` · ` @ 587.6 nm`. 표가 있으면 표가 말하므로 첫 값의
+    조건만."""
+    frequency = values.get(f"{slot}_frequency_hz")
+    if isinstance(frequency, int | float):
+        for symbol in ("GHz", "MHz", "kHz"):
+            shown = units.from_si(float(frequency), symbol)
+            if shown >= 1:
+                return f" @ {shown:.6g} {symbol}"
+        return f" @ {float(frequency):.6g} Hz"
+    wavelength = values.get(f"{slot}_wavelength_m")
+    if isinstance(wavelength, int | float):
+        return f" @ {units.from_si(float(wavelength), 'nm'):.6g} nm"
+    return ""
 
-    카드는 불변이라 값을 참조로 두면 안 된다 — 재료의 밀도를 고치는 순간 이미
-    확정한 카드가 조용히 달라진다. 그래서 값은 복사한다. 대신 출처를 함께
-    복사한다: 덱만 받은 사람이 7850 을 보고 그것이 실측인지 관례값인지 물을 때,
-    답할 데가 있어야 한다.
+
+def _declared_blocks(
+    db: Session,
+    material: Material,
+    poisson_override: float | None,
+    density_override: float | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[InheritedValueOut]]:
+    """적어 둔 값만으로 만들 블록들과 **그 근거 목록** — 조립은 `shared/declared_card`.
+
+    근거 목록을 화면의 모양(`InheritedValueOut`)으로 옮기는 것만 여기서 한다.
     """
-
-    value: float | None
-    source: str
-    """`sample` | `material` | `manual` | `measured` | `conflict` | `missing`."""
-    detail: str | None = None
-    """사람이 읽는 한 줄. 갈렸으면 무엇과 무엇이 갈렸는지 여기 적는다."""
+    elastic, thermal, found = declared_card.declared_blocks(
+        db, material, poisson_override, density_override
+    )
+    return (
+        elastic,
+        thermal,
+        [
+            InheritedValueOut(
+                key=key,
+                label=label,
+                value=one.value,
+                si_unit=INHERITED_UNITS[key],
+                source=one.source,
+                detail=one.detail,
+            )
+            for key, label, one in found
+        ],
+    )
 
 
 def _samples_of(db: Session, group: statistics_services.Group) -> list[Sample]:
@@ -248,206 +412,6 @@ def _samples_of(db: Session, group: statistics_services.Group) -> list[Sample]:
     )
 
 
-def _inherit_density(
-    material: Material, samples: list[Sample], override: float | None
-) -> Inherited:
-    """시료 실측 → 재료 공칭 순. **로트마다 다를 수 있는 값이다.**
-
-    강판은 로트가 달라도 7850 이지만 복합재·발포재·소결재는 실제로 다르다.
-    그래서 실측이 있으면 그것을 먼저 쓴다.
-    """
-    if override is not None:
-        return Inherited(override, "manual", "직접 입력한 값입니다.")
-
-    measured = {s.density_si for s in samples if s.density_si is not None}
-    if len(measured) == 1:
-        value = next(iter(measured))
-        return Inherited(
-            value, "sample", f"시료에서 잰 값입니다 ({display.density_text(value)})."
-        )
-    if len(measured) > 1:
-        # **말없이 하나 고르지 않는다.** 어느 로트의 값을 썼는지 모르는 카드는
-        # 근거가 없는 것과 같다.
-        joined = ", ".join(display.density_text(v) for v in sorted(measured))
-        return Inherited(
-            None,
-            "conflict",
-            f"시료마다 밀도가 다릅니다({joined}) — 쓸 값을 직접 넣으세요.",
-        )
-    if material.density_si is not None:
-        return Inherited(
-            material.density_si,
-            "material",
-            f"재료의 공칭값입니다 ({display.density_text(material.density_si)}).",
-        )
-    return Inherited(None, "missing", "재료에도 시료에도 밀도가 없습니다.")
-
-
-def _declared(material: Material, item: str) -> Inherited:
-    """재료에 **사람이 적어 둔** 물성 하나(ADR 0016).
-
-    시험이 안 주는 값들이다 — 탄성계수는 시험을 안 한 재료에서, 열물성은
-    언제나 여기서 온다.
-
-    출처를 `declared:<어디서>` 로 남긴다. `measured` 와 한 글자도 안 겹쳐야
-    한다 — 덱을 받은 사람이 **잰 값인지 적은 값인지** 구별할 수 있어야 하고,
-    그 구별이 이 저장소가 카드에 근거를 박는 이유 전부다.
-    """
-    row = _declared_row(material, item)
-    if row is None:
-        return Inherited(None, "missing", f"재료에 '{item}' 이 없습니다.")
-    where = str(row.get("source") or "declared")
-    reference = str(row.get("reference") or "").strip()
-    points = _declared_points(row)
-    # **대푯값은 첫 점이다.** 온도를 안 타는 값이면 그것뿐이고, 표라면 가장 낮은
-    # 온도(대개 상온)다 — 표 자체는 블록의 `rows` 로 따로 실린다.
-    spread = (
-        f" (온도 {len(points)}점: "
-        f"{_celsius(points[0]['temperature_k'])}~{_celsius(points[-1]['temperature_k'])})"
-        if len(points) > 1
-        else ""
-    )
-    return Inherited(
-        float(points[0]["value_si"]),
-        f"declared:{where}",
-        f"사람이 적은 값입니다 — {reference or '근거 문서 없음'}.{spread}",
-    )
-
-
-def _celsius(kelvin: float | None) -> str:
-    """섭씨로 적는다. **상온을 298 로 적는 사람은 없다.**
-
-    환산은 `shared/display` 를 거친다. `- 273.15` 를 손으로 적으면 표 바깥에
-    정본이 하나 더 생기고, 표를 바꾼 날 이 자리만 옛 값을 낸다 — 화면 쪽에서
-    같은 부류를 다섯 군데 걷어냈다.
-    """
-    return "?" if kelvin is None else display.quantity(kelvin, "degC")
-
-
-def _declared_points(row: dict[str, Any]) -> list[dict[str, Any]]:
-    """한 줄이 든 온도-값 점들. 값이 숫자가 아닌 점은 없는 것으로 본다."""
-    return [
-        point
-        for point in (row.get("points") or [])
-        if isinstance(point, dict) and isinstance(point.get("value_si"), (int, float))
-    ]
-
-
-def _declared_row(material: Material, item: str) -> dict[str, Any] | None:
-    """선언 물성 한 줄. 쓸 수 있는 점이 없으면 없는 것으로 본다."""
-    for row in material.declared_properties or []:
-        if str(row.get("item")) == item and _declared_points(row):
-            return dict(row)
-    return None
-
-
-#: 열물성 블록의 키 ↔ 기준정보 물성 항목 이름.
-#:
-#: **이름을 코드에 박는다.** 항목 목록 자체는 기준정보가 정하지만(D7), 덱의
-#: `*EXPANSION` 이 무엇을 받는지는 솔버가 정한 것이라 데이터가 아니다. 항목을
-#: 지우거나 이름을 바꾸면 그냥 이 블록이 비는 것이고, 그것이 맞는 결과다 —
-#: **틀린 값이 실리는 것보다 안 실리는 것이 낫다.**
-THERMAL_ITEMS = {
-    "thermal_expansion": "선팽창계수(CTE)",
-    "specific_heat": "비열",
-    "thermal_conductivity": "열전도율",
-}
-
-#: 물려받는 값의 저장 단위. **응답에 값과 함께 실린다** — SI 값만 주면 받는 쪽이
-#: 단위를 짐작하고, 밀도에서 그것이 10¹² 배로 틀렸다(2026-09-06·09-11).
-INHERITED_UNITS: dict[str, str] = {
-    "youngs_modulus": "Pa",
-    "poisson_ratio": "1",
-    "density": "kg/m3",
-    "thermal_expansion": "1/K",
-    "specific_heat": "J/(kg.K)",
-    "thermal_conductivity": "W/(m.K)",
-}
-
-
-def _thermal_block(material: Material) -> dict[str, Any]:
-    """선언 물성에서 열물성 블록을 만든다. 셋 다 없으면 빈 dict.
-
-    **하나만 있어도 낸다.** 열팽창만 아는 재료로 열응력 해석은 돌아간다 —
-    셋을 다 요구하면 그 재료는 영영 덱이 안 나온다.
-
-    기준 온도는 **값들이 서로 다른 온도에서 왔으면 안 적는다.** 하나를 골라
-    적으면 나머지 둘이 그 온도의 값인 것처럼 보인다.
-    """
-    values: dict[str, Any] = {}
-    temperatures: set[float | None] = set()
-    for key, item in THERMAL_ITEMS.items():
-        found = _declared(material, item)
-        if found.value is None:
-            continue
-        values[key] = found.value
-        values[f"{key}_source"] = found.source
-        # **근거 문서를 카드 안에 복사한다.** 재료의 선언 물성을 나중에 고쳐도
-        # 이미 확정한 카드가 무엇을 근거로 했는지는 그대로 남아야 한다 —
-        # 값을 복사하면서 근거를 참조로 두면 그 둘이 어긋난다.
-        row = _declared_row(material, item) or {}
-        if row.get("reference"):
-            values[f"{key}_reference"] = str(row["reference"])
-        # **물성마다 자기 온도를 든다.** 한 통에 모아 두면 「비열을 잰 온도」가
-        # 열팽창의 기준 온도로 나가는 일이 생긴다 — 실제로 그랬다(§10.5).
-        points = _declared_points(row)
-        if len(points) == 1 and isinstance(points[0].get("temperature_k"), (int, float)):
-            values[f"{key}_temperature"] = float(points[0]["temperature_k"])
-            temperatures.add(float(points[0]["temperature_k"]))
-        else:
-            # 표인 물성은 온도를 하나로 말할 수 없다. **그것을 셈에 넣지 않으면**
-            # 나머지 둘이 우연히 같을 때 「전부 그 온도」로 읽힌다.
-            temperatures.add(None)
-
-    # 블록 전체의 기준 온도. **전부 한 점이고 그 온도가 같을 때만** 뜻이 있다.
-    if values and len(temperatures) == 1 and None not in temperatures:
-        values["reference_temperature"] = next(iter(temperatures))
-    return values
-
-
-#: 온도에 따라 변하는 물성의 격자. `{블록 열 이름: 물성 항목 이름}`.
-#:
-#: **`*ELASTIC` 은 한 줄에 `(E, ν, T)` 를 받는다** — 둘이 한 표에 올라야 한다.
-#: **푸아송비는 여기 없다.** 선언 물성 항목이 아니라 재료 컬럼에서 오므로
-#: `constants` 로 들어간다 — 온도를 타게 하려면 그 항목을 축에 먼저 넣어야 한다.
-ELASTIC_COLUMNS = {"youngs_modulus": "탄성계수"}
-
-#: 열물성은 **키워드가 셋으로 갈리므로** 각자 자기 표를 갖는다. 그래도 한 격자에
-#: 모아 두는 이유는 카드가 표 하나로 읽히는 편이 낫기 때문이고, 렌더러가 값이
-#: 있는 온도만 그 키워드에 싣는다.
-THERMAL_COLUMNS = {key: label for key, label in THERMAL_ITEMS.items()}
-
-
-def _constants(values: dict[str, Any]) -> dict[str, float]:
-    """온도를 안 타는 값들 — 표의 모든 줄에 같이 실린다.
-
-    **푸아송비와 밀도가 그렇다.** 선언 물성이 아니라 재료 컬럼이나 측정에서
-    오는데, 표에 안 실으면 `*ELASTIC` 이 줄을 못 만든다 — 한 줄에 `(E, ν, T)`
-    가 다 있어야 하기 때문이다.
-    """
-    return {
-        key: float(values[key])
-        for key in ("poisson_ratio", "density")
-        if isinstance(values.get(key), (int, float))
-    }
-
-
-def _temperature_aware(
-    block: str, values: dict[str, Any], rows: list[dict[str, Any]]
-) -> dict[str, Any]:
-    """블록 하나. **표는 온도를 탈 때만 붙는다.**
-
-    한 온도짜리에 표를 붙이면 솔버가 「이 온도에서만 유효」로 읽고, 그 밖에서
-    외삽 규칙이 달라진다 — 상수인 재료가 갑자기 온도 의존이 된다.
-    """
-    if not values:
-        return {}
-    payload: dict[str, Any] = {"values": values}
-    if len(rows) > 1:
-        payload["rows"] = rows
-    return {block: payload}
-
-
 def _visible_material(db: Session, user: User, material_id: uuid.UUID) -> Material:
     """볼 권한이 있는 재료 하나."""
     material = db.scalar(
@@ -456,180 +420,6 @@ def _visible_material(db: Session, user: User, material_id: uuid.UUID) -> Materi
     if material is None:
         raise NotFound("MNX-MATERIALS-0001", "재료를 찾을 수 없습니다.")
     return material
-
-
-def _declared_blocks(
-    db: Session,
-    material: Material,
-    poisson_override: float | None,
-    density_override: float | None,
-) -> tuple[dict[str, Any], dict[str, Any], list[InheritedValueOut]]:
-    """적어 둔 값만으로 만들 블록들과 **그 근거 목록.**
-
-    미리보기와 저장이 **같은 함수를 쓴다.** 각자 만들면 화면이 "실린다" 고 한
-    값이 안 실리거나 그 반대가 되는데, 그때 사람은 화면을 믿을 근거를 잃는다
-    (`FitPreviewOut.elastic` 이 같은 이유로 적합 응답에 실린다).
-
-    밀도는 **시료 실측을 여전히 먼저 본다.** 시험을 안 했어도 시료의 밀도는 잰
-    값일 수 있고, 이 경로가 그것을 무시하면 같은 재료가 어느 버튼을 눌렀느냐에
-    따라 다른 밀도를 갖는다.
-    """
-    stated = _declared(material, "탄성계수")
-    stated_row = _declared_row(material, "탄성계수")
-    poisson = _inherit_poisson(material, poisson_override)
-    # **지운 시료는 안 본다.** 밀도를 잘못 적어 지운 시료의 값이 카드에
-    # 「실측」으로 박히면, 지운 그 값으로 해석을 돌리게 된다.
-    samples = list(
-        db.scalars(
-            select(Sample).where(
-                Sample.material_id == material.id, Sample.deleted_at.is_(None)
-            )
-        )
-    )
-    density = _inherit_density(material, samples, density_override)
-
-    elastic: dict[str, Any] = {
-        **(
-            {
-                "youngs_modulus": stated.value,
-                "youngs_modulus_source": stated.source,
-                **(
-                    {"youngs_modulus_reference": str(stated_row["reference"])}
-                    if stated_row and stated_row.get("reference")
-                    else {}
-                ),
-            }
-            if stated.value is not None
-            else {}
-        ),
-        **(
-            {"poisson_ratio": poisson.value, "poisson_ratio_source": poisson.source}
-            if poisson.value is not None
-            else {}
-        ),
-        **(
-            {"density": density.value, "density_source": density.source}
-            if density.value is not None
-            else {}
-        ),
-    }
-    thermal = _thermal_block(material)
-
-    found = [
-        InheritedValueOut(
-            key=key,
-            label=label,
-            value=one.value,
-            si_unit=INHERITED_UNITS[key],
-            source=one.source,
-            detail=one.detail,
-        )
-        for key, label, one in (
-            ("youngs_modulus", "탄성계수", stated),
-            ("poisson_ratio", "푸아송비", poisson),
-            ("density", "밀도", density),
-            *(
-                (key, label, _declared(material, label))
-                for key, label in THERMAL_ITEMS.items()
-                if key in thermal
-            ),
-        )
-        if one.value is not None
-    ]
-    return elastic, thermal, found
-
-
-#: 합성 소성 표의 재료가 되는 선언 항목들 — 기준정보 이름(2026-09-06 개명 후).
-SYNTH_ITEMS = ("항복강도", "인장강도", "연신율")
-
-
-def _synthetic_plastic(
-    material: Material, elastic: dict[str, Any]
-) -> tuple[list[dict[str, Any]], list[str]] | str:
-    """선언 스칼라로 소성 표를 짓는다 — 못 지으면 **이유 문자열**을 돌려준다.
-
-    E 는 elastic 블록에 이미 선 값(선언 탄성계수)을 그대로 쓴다 — 합성이 다른
-    E 를 쓰면 카드 안에서 탄성과 소성이 서로 다른 재료가 된다.
-    """
-    E = elastic.get("youngs_modulus")
-    if not isinstance(E, (int, float)):
-        return "탄성계수가 없습니다 — 선언 물성에 먼저 적으세요."
-    scalars = {item: _declared(material, item) for item in SYNTH_ITEMS}
-    curve = synth.synthesize(
-        float(E),
-        scalars["항복강도"].value,
-        scalars["인장강도"].value,
-        scalars["연신율"].value,
-    )
-    if curve is None:
-        return "항복강도(또는 인장강도)가 없습니다 — 지어낼 근거가 없습니다."
-    if not curve.table_rows:
-        return f"소성 표가 안 나오는 재료입니다({curve.model})."
-    # 첫 줄에 모델, 둘째 줄에 주의 — 둘 다 "합성" 으로 시작해야 덱 각주까지
-    # 따라간다(네킹 줄과 같은 규칙). 접두어는 여기서 한 번만 붙인다.
-    notes = [
-        f"합성 소성 표 — 실측이 아니다. 모델: {curve.model}",
-        f"합성 주의 — {curve.note}",
-    ]
-    for item in SYNTH_ITEMS:
-        one = scalars[item]
-        if one.value is None:
-            continue
-        row = _declared_row(material, item) or {}
-        reference = str(row.get("reference") or "").strip()
-        notes.append(
-            f"합성 입력 {item}: {one.source}" + (f" — {reference}" if reference else "")
-        )
-    return [dict(one) for one in curve.table_rows], notes
-
-
-def _declared_table(
-    material: Material,
-    columns: dict[str, str],
-    *,
-    constants: dict[str, float] | None = None,
-) -> list[dict[str, Any]]:
-    """여러 물성을 온도 격자에 올린 표. `columns` 는 `{블록 열: 물성 항목}`.
-
-    온도를 **합집합으로 모으고 값이 없는 칸은 비워 둔다.** 0 으로 채우면 비열
-    0 인 재료가 되고, 빼 버리면 그 온도가 통째로 사라진다.
-
-    ## 점이 하나면 상수다
-
-    모든 줄에 같은 값을 쓴다. **지어내는 것이 아니라 명시된 모형 가정**이고,
-    빼 두면 솔버가 그 온도에서 그 값을 모른다. `constants` 도 같은 자리다 —
-    선언 물성이 아니라 재료 컬럼이나 측정에서 온 값들이다(푸아송비·밀도).
-
-    ## 격자가 어긋나는지는 여기서 안 본다
-
-    `*ELASTIC` 은 한 줄에 `(E, ν, T)` 를 받으므로 둘이 같은 온도에 있어야
-    하지만, `*EXPANSION` 은 자기 표를 따로 갖는다 — **블록마다 다르다.** 그
-    판단은 그 키워드를 아는 렌더러가 한다(`_elastic_lines`).
-    """
-    grids: dict[str, dict[float, float]] = {}
-    singles: dict[str, float] = dict(constants or {})
-    for column, item in columns.items():
-        points = _declared_points(_declared_row(material, item) or {})
-        if not points:
-            continue
-        if len(points) == 1:
-            singles[column] = float(points[0]["value_si"])
-            continue
-        grids[column] = {
-            float(point["temperature_k"]): float(point["value_si"]) for point in points
-        }
-
-    if not grids:
-        return []
-
-    rows: list[dict[str, Any]] = []
-    for temperature in sorted({one for found in grids.values() for one in found}):
-        row: dict[str, Any] = {"temperature": temperature, **singles}
-        for column, found in grids.items():
-            if temperature in found:
-                row[column] = found[temperature]
-        rows.append(row)
-    return rows
 
 
 #: 기대값과 카드 값이 이만큼 안에 들면 같다고 본다. 사람이 「205 GPa」 라고 말할
@@ -769,24 +559,11 @@ def _thermal_notes(material: Material, thermal: dict[str, Any]) -> list[str]:
     """
     return [
         f"{label}: {found.detail}"
-        for key, label in THERMAL_ITEMS.items()
+        for key, label in _declared_items("thermal").items()
         if key in thermal
         for found in [_declared(material, label)]
         if found.detail
     ]
-
-
-def _inherit_poisson(material: Material, override: float | None) -> Inherited:
-    """**재료에서만 온다.** 로트마다 달라지는 값이 아니다."""
-    if override is not None:
-        return Inherited(override, "manual", "직접 입력한 값입니다.")
-    if material.poisson_ratio is not None:
-        return Inherited(material.poisson_ratio, "material", "재료에 적힌 값입니다.")
-    return Inherited(
-        None,
-        "missing",
-        "재료에 푸아송비가 없습니다 — 인장시험은 이 값을 주지 않습니다.",
-    )
 
 
 def _chosen(
@@ -828,14 +605,11 @@ def _chosen(
 def _available_columns(db: Session, user: User, payload: FitPreviewRequest) -> set[str]:
     """이 묶음의 채택 결과가 가진 열 — 어느 식을 물릴 수 있는지 가르는 근거."""
     _, groups = statistics_services.groups_for_material(db, user, payload.material_id)
-    group = next(
-        (
-            item
-            for item in groups
-            if item.test_type.key == payload.test_type_key
-            and item.orientation == payload.orientation
-        ),
-        None,
+    group = statistics_services.pick_group(
+        groups,
+        payload.test_type_key,
+        payload.orientation,
+        statistics_services.requested_temperature(payload),
     )
     if group is None:
         return set()
@@ -843,6 +617,27 @@ def _available_columns(db: Session, user: User, payload: FitPreviewRequest) -> s
     for member in group.members:
         found.update(member.result.columns)
     return found
+
+
+@dataclass(frozen=True)
+class _Represented:
+    """대표 곡선 — 적합에 쓸 축의 점과, 그것이 **무엇인지**(평균·하한 …)."""
+
+    group: statistics_services.Group
+    x: np.ndarray
+    y: np.ndarray
+    notes: list[str]
+    label: str
+    reference: list[tuple[float, float]]
+    """평균이 아니면 평균 곡선(같은 축, 같은 다듬기). 평균이면 비어 있다."""
+
+
+def _basis(payload: CurveBasisIn | None) -> statistics.CurveBasis | None:
+    return (
+        statistics.CurveBasis(kind=payload.kind, method=payload.method, k=payload.k)
+        if payload is not None
+        else None
+    )
 
 
 def _representative(
@@ -853,7 +648,9 @@ def _representative(
     orientation: str,
     family: fitting.Family | None = None,
     test_run_ids: list[uuid.UUID] | None = None,
-) -> tuple[statistics_services.Group, np.ndarray, np.ndarray, list[str]]:
+    basis: statistics.CurveBasis | None = None,
+    temperature: statistics_services.TemperatureChoice = statistics_services.ANY_TEMPERATURE,
+) -> _Represented:
     """대표 곡선에서 **그 식이 쓰는 축**을 꺼낸다.
 
     금속 경화식은 진응력·진소성변형률, 고무 초탄성은 공칭이다 — 축은 식이 안다
@@ -866,16 +663,12 @@ def _representative(
     막으면 사람은 시스템 밖에서 계산해 카드 없이 덱을 만든다 — 그러면 근거가
     아무 데도 안 남는다. 대신 표본 수를 카드에 박고(`source.sample_count`),
     1건이면 그 사실을 근거에 문장으로 남긴다.
+
+    **시험 온도도 묶음의 열쇠다**(2026-11-15, `temperature`). 그 방향에 온도 묶음이 둘 이상인데
+    온도를 안 주면 422 — 있는 온도를 댄다(`statistics_services.pick_group`).
     """
     _, groups = statistics_services.groups_for_material(db, user, material_id)
-    group = next(
-        (
-            item
-            for item in groups
-            if item.test_type.key == test_type_key and item.orientation == orientation
-        ),
-        None,
-    )
+    group = statistics_services.pick_group(groups, test_type_key, orientation, temperature)
     if group is None:
         raise NotFound("MNX-FITTING-0001", "그 묶음을 찾을 수 없습니다.")
     if not group.members:
@@ -894,7 +687,7 @@ def _representative(
     # 「레시피의 재샘플 구간을 고정한 뒤 다시 처리하세요」 로 막았고, 시편 열 개면
     # 그것이 열 번의 일이었다(2026-09-18 요청).
     curve, notes = statistics_services.curve_table(
-        db, group, x=x_column, y=y_column, align=True
+        db, group, x=x_column, y=y_column, align=True, basis=basis
     )
     # **유난히 짧은 시편은 자동으로 빼지 않고 말한다.** 그 시편이 공통 구간의 끝을
     # 정하면 나머지의 뒤쪽이 통째로 잘린다 — 빼는 것은 사람이 정한다.
@@ -913,6 +706,14 @@ def _representative(
             *notes,
         ]
     if curve is None:
+        if basis is not None and basis.kind != "mean":
+            # **기준이 못 선 것은 곡선이 없는 것과 다르다.** 열이 없다고 안내하면 레시피를
+            # 뒤지게 된다 — 이유는 시편 수·흩어짐이다(`statistics.pick_curve` 의 말).
+            raise AppError(
+                "MNX-FITTING-0043",
+                "이 기준으로 대표 곡선을 만들 수 없습니다. " + " ".join(notes),
+                status=422,
+            )
         raise AppError(
             "MNX-FITTING-0003",
             "대표 곡선을 만들 수 없습니다. "
@@ -920,12 +721,21 @@ def _representative(
             + f" 레시피가 '{x_column}'·'{y_column}' 열을 만드는지 확인하세요.",
             status=422,
         )
-    mean = np.asarray(curve["mean"], dtype=np.float64)
+    # **고른 기준의 곡선이 적합의 입력이다**(2026-09-29). 기준을 안 줬으면 평균 — 전과 같다.
+    chosen = np.asarray(curve.get("picked", curve["mean"]), dtype=np.float64)
+    label = str(curve.get("picked_label", "평균"))
     # **적합 전에 구간을 다듬는다.** 무엇을 다듬는지는 식이 안다 — 금속은 탄성
     # 구간의 자국을 걷고(안 걷으면 x 가 전부 0 인 점 수십 개가 적합을 지배해서
     # 식이 맞는데도 R² 가 0.4 로 나온다), 고무는 식이 성립하지 않는 점을 걷는다.
     prepare = (family.prepare if family else None) or fitting.plastic_branch
-    strain, stress, trimmed = prepare(mean[:, 0], mean[:, 1])
+    strain, stress, trimmed = prepare(chosen[:, 0], chosen[:, 1])
+    reference: list[tuple[float, float]] = []
+    if label != "평균":
+        # 평균도 **같은 다듬기**를 거쳐 곁에 둔다 — 다듬기 전의 평균을 깔면 탄성 구간의
+        # 자국까지 그려져, 얼마나 물러섰는지 견줄 수가 없다.
+        mean = np.asarray(curve["mean"], dtype=np.float64)
+        mean_x, mean_y, _ = prepare(mean[:, 0], mean[:, 1])
+        reference = [(float(px), float(py)) for px, py in zip(mean_x, mean_y, strict=True)]
     single = (
         [
             "시편 1개의 곡선으로 적합했습니다 — 재료의 대푯값이 아니라 그 시편의 "
@@ -935,7 +745,139 @@ def _representative(
         if len(group.members) == 1
         else []
     )
-    return group, strain, stress, [*notes, *single, *trimmed]
+    return _Represented(
+        group=group,
+        x=strain,
+        y=stress,
+        notes=[*notes, *single, *trimmed],
+        label=label,
+        reference=reference,
+    )
+
+
+#: 시편마다 달라도 되는지 견주는 속도 조건 — 인장은 탄성 · 소성 구간 속도, 그 밖은 시험 속도.
+SPEED_KEYS = ("speed_elastic", "speed_plastic", "test_speed", "crosshead_speed", "strain_rate")
+
+
+def _card_warnings(db: Session, group: statistics_services.Group) -> list[dict[str, str]]:
+    """대표를 만든 시험들의 경고 — 카드 근거에 실린다(2026-11-14, VOC 53~58).
+
+    - 채택된 처리 결과가 든 경고(시험 점검 · 단계 경고) — 채택할 때 확인한 그것이다.
+    - **속도가 시편마다 다르면**(VOC 55) — 속도에 민감한 재료면 대표 곡선이 섞인 속도의 평균이
+      된다. 1 % 안은 같은 속도로 본다.
+    - **낡은 채택 결과**(2026-11-15) — 그 결과를 낸 뒤 시편 치수 · 원본이 바뀌었다
+      (`shared/result_staleness`). 옛 치수로 낸 응력 · 탄성률이 카드에 들어간다.
+    """
+    found = [
+        {
+            "record_name": member.run.record_name,
+            "label": str(one.get("label", "")),
+            "message": str(one.get("message", "")),
+        }
+        for member in group.members
+        for one in member.result.warnings or []
+        if isinstance(one, dict)
+    ]
+    found.extend(
+        _stale_warnings(db, [(member.run, member.result) for member in group.members])
+    )
+    fields = {one.key: one for one in conditions.condition_fields(db, group.test_type.id)}
+    for key in SPEED_KEYS:
+        values = [
+            (member, float(member.run.conditions[key]))
+            for member in group.members
+            if isinstance((member.run.conditions or {}).get(key), int | float)
+        ]
+        if len(values) < 2:
+            continue
+        low = min(value for _, value in values)
+        high = max(value for _, value in values)
+        if high - low <= 0.01 * max(abs(high), 1e-30):
+            continue
+        field = fields.get(key)
+        unit = (
+            (values[0][0].run.input_units or {}).get(key)
+            or (field.si_unit if field else None)
+            or "SI"
+        )
+        if unit != "SI":
+            low, high = units.from_si(low, unit), units.from_si(high, unit)
+        found.append(
+            {
+                "record_name": "",
+                "label": "시험 조건",
+                "message": f"{field.label if field else key} 가 시편마다 다릅니다 — "
+                f"{low:.4g}~{high:.4g} {unit}. 속도에 민감한 재료면 대표 곡선이 섞인 속도의 "
+                "평균입니다.",
+            }
+        )
+    return found
+
+
+def _stale_warnings(
+    db: Session, used: Sequence[tuple[TestRun, ProcessingResult]]
+) -> list[dict[str, str]]:
+    """카드 근거의 경고 줄 — 시험마다 「낡은 결과」(`shared/result_staleness`)와 「실측이 아닌
+    곡선」(`shared/curve_origins`, 2026-11-17). 없으면 빈 것. 막지 않는다 — 카드에 남긴다."""
+    stale = [
+        {"record_name": run.record_name, "label": result_staleness.LABEL, "message": message}
+        for run, result in used
+        for message in result_staleness.reasons(db, run, result)
+    ]
+    origin = [
+        {
+            "record_name": run.record_name,
+            "label": curve_origins.LABEL,
+            "message": curve_origins.warning(run.curve_origin),
+        }
+        for run in dict.fromkeys(run for run, _ in used)
+        if not curve_origins.is_measured(run.curve_origin)
+    ]
+    return [*stale, *origin]
+
+
+def _unmeasured_runs(db: Session, card: PropertyCard) -> list[TestRun]:
+    """카드 근거 시험 가운데 **지금** 곡선 출처가 실측이 아닌 것 — 이름 차례."""
+    ids: list[uuid.UUID] = []
+    for raw in (card.source or {}).get("test_run_ids") or []:
+        try:
+            ids.append(uuid.UUID(str(raw)))
+        except ValueError:
+            continue
+    if not ids:
+        return []
+    return [
+        run
+        for run in db.scalars(
+            select(TestRun).where(TestRun.id.in_(ids)).order_by(TestRun.record_name)
+        )
+        if not curve_origins.is_measured(run.curve_origin)
+    ]
+
+
+def _live_source(db: Session, card: PropertyCard) -> dict[str, Any]:
+    """카드 근거 — 「실측이 아닌 곡선」 경고만 **지금의 시험 출처로** 바꿔 낸다(2026-11-28 전반
+    점검).
+
+    저장된 근거는 그대로 둔다(카드는 불변). 경고는 만들 때 찍어 둔 것이라, ADR 0096 의
+    흐름(곡선 점검 → 출처를 「덱 카드에서 복원」 으로 고침) 뒤에도 기존 카드에 안 섰다."""
+    source = dict(card.source or {})
+    kept = [
+        one
+        for one in source.get("warnings") or []
+        if not (isinstance(one, dict) and one.get("label") == curve_origins.LABEL)
+    ]
+    live = [
+        {
+            "record_name": run.record_name,
+            "label": curve_origins.LABEL,
+            "message": curve_origins.warning(run.curve_origin),
+        }
+        for run in _unmeasured_runs(db, card)
+    ]
+    if kept or live or "warnings" in source:
+        source["warnings"] = [*kept, *live]
+    return source
 
 
 def _fit_out(
@@ -1005,7 +947,20 @@ def _save_card(db: Session, user: User, item: PropertyCard) -> PropertyCardOut:
 
     카드 만드는 길이 여섯이라 한 함수로 모은다. 새 카드 종류가 생겨도 여기로
     오게 — 꼬리를 손으로 적게 두면 그중 하나만 안 남는다.
+
+    **적어 둔 값이 빈 칸을 채우는 것도 여기서 한다**(`declared_slots`). 여섯 길에
+    각자 적으면 그중 하나만 빠지고, 그때 사람은 「어떤 카드는 되고 어떤 카드는
+    안 된다」 를 겪는다 — 감사 꼬리와 같은 이유로 같은 자리에 둔다.
     """
+    stated = declared_slots.fill(db, db.get(Material, item.material_id), item.blocks or {})
+    if stated:
+        # **채웠으면 말한다.** 덱을 받은 사람이 「이 값은 잰 것인가」 를 물을 때,
+        # 카드 안의 `_source` 와 각주가 같은 말을 해야 한다.
+        source = dict(item.source or {})
+        notes = list(source.get("notes") or [])
+        notes.append(f"적어 둔 값으로 채운 칸: {' · '.join(stated)}.")
+        source["notes"] = notes
+        item.source = source
     db.add(item)
     # 감사는 **같은 트랜잭션** 안에 있어야 한다. id 는 flush 뒤에 생긴다.
     db.flush()
@@ -1021,7 +976,7 @@ def _save_card(db: Session, user: User, item: PropertyCard) -> PropertyCardOut:
     )
     db.commit()
     db.refresh(item)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
 
 
 @router.post("/preview", response_model=FitPreviewOut)
@@ -1091,9 +1046,11 @@ def preview(
     group = None
     strain = np.asarray([], dtype=np.float64)
     stress = np.asarray([], dtype=np.float64)
+    basis_label = "평균"
+    reference: list[tuple[float, float]] = []
     for axes in dict.fromkeys((item.x_column, item.y_column) for item in chosen):
         same = [item for item in chosen if (item.x_column, item.y_column) == axes]
-        found, x, y, axis_notes = _representative(
+        found = _representative(
             db,
             user,
             payload.material_id,
@@ -1101,12 +1058,16 @@ def preview(
             payload.orientation,
             same[0],
             payload.test_run_ids,
+            _basis(payload.basis),
+            statistics_services.requested_temperature(payload),
         )
+        x, y = found.x, found.y
         if group is None:
             # **점은 첫 축의 것이다.** 축이 섞이면 아래에서 그 사실을 말한다 —
             # 그래프 하나에 두 축의 점을 겹쳐 놓으면 무엇을 보는지 알 수 없다.
-            group, strain, stress = found, x, y
-            notes.extend(axis_notes)
+            group, strain, stress = found.group, x, y
+            basis_label, reference = found.label, found.reference
+            notes.extend(found.notes)
         # **자기 축의 곡선에 맞춘다.** 여기서 `strain`(첫 축의 점)을 넘기면 두
         # 번째 축의 식이 남의 데이터에 맞춰지고, 그 결과는 그럴듯하게 나온다.
         results.extend(fitting.compare(x, y, families=tuple(item.key for item in same)))
@@ -1171,14 +1132,14 @@ def preview(
     samples = _samples_of(db, group)
     # **묶음 전체에서 본다** — 고른 것만 보면 짧은 시편을 뺀 순간 표시가 사라진다.
     _, all_groups = statistics_services.groups_for_material(db, user, payload.material_id)
-    whole = next(
-        (
-            item
-            for item in all_groups
-            if item.test_type.key == payload.test_type_key
-            and item.orientation == payload.orientation
-        ),
-        group,
+    whole = (
+        statistics_services.pick_group(
+            all_groups,
+            payload.test_type_key,
+            payload.orientation,
+            statistics_services.requested_temperature(payload),
+        )
+        or group
     )
     short_runs = [
         ShortRunOut(
@@ -1193,9 +1154,13 @@ def preview(
     ]
     return FitPreviewOut(
         source_points=[(float(x), float(y)) for x, y in zip(strain, stress, strict=True)],
+        basis_label=basis_label,
+        reference_points=reference,
         members=drawn_members,
         short_runs=short_runs,
         sample_count=len(group.members),
+        temperature_k=group.temperature_k,
+        warnings=[CardWarningOut(**one) for one in _card_warnings(db, group)],
         fits=[_fit_out(item, extrapolate_to=payload.extrapolate_to) for item in drawn],
         elastic=[
             InheritedValueOut(
@@ -1215,8 +1180,15 @@ def preview(
     )
 
 
-def _deck(item: PropertyCard, *, name: str, provenance: tuple[str, ...] = ()) -> export.Deck:
-    """카드 행을 솔버 덱으로. **블록을 그대로 넘긴다.**
+def _deck(
+    item: PropertyCard,
+    *,
+    name: str,
+    provenance: tuple[str, ...] = (),
+    blocks: dict[str, Any] | None = None,
+) -> export.Deck:
+    """카드 행을 솔버 덱으로. **블록을 그대로 넘긴다.** `blocks` 를 주면 그것으로(짝과 낼 때
+    뺀 블록이 있을 때).
 
     전에는 여기서 `card_kwargs` 로 블록을 "카드 양식" 의 칸에 옮겨 담았다. 그
     양식이 없어졌으므로 옮길 일도 없다 — 무엇이 필요한지는 렌더러가 안다.
@@ -1224,7 +1196,7 @@ def _deck(item: PropertyCard, *, name: str, provenance: tuple[str, ...] = ()) ->
     return export.Deck(
         name=name,
         solver_id=export.solver_id_from(str(item.id)),
-        blocks=item.blocks,
+        blocks=item.blocks if blocks is None else blocks,
         provenance=provenance,
     )
 
@@ -1246,19 +1218,66 @@ def _table_problem(deck: export.Deck) -> str | None:
     return None
 
 
+def _remarks_of(
+    db: Session, card_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[CardRemarkOut]]:
+    """카드들의 코멘트를 **한 번에** — 목록이 카드마다 물으면 50장이면 50번이다."""
+    found: dict[uuid.UUID, list[CardRemarkOut]] = {}
+    if not card_ids:
+        return found
+    rows = db.execute(
+        select(PropertyCardRemark, User.display_name)
+        .outerjoin(User, User.id == PropertyCardRemark.created_by_id)
+        .where(PropertyCardRemark.card_id.in_(card_ids))
+        .order_by(PropertyCardRemark.created_at)
+    ).all()
+    for remark, name in rows:
+        found.setdefault(remark.card_id, []).append(
+            CardRemarkOut(
+                id=remark.id,
+                kind=remark.kind,
+                message=remark.message,
+                comment=remark.comment,
+                created_by_id=remark.created_by_id,
+                created_by_name=name,
+                via=_via_label(remark.payload),
+                created_at=remark.created_at,
+            )
+        )
+    return found
+
+
+def _via(client: str | None) -> dict[str, Any]:
+    """코멘트 · 확정 요청이 **어느 길로** 들어왔나(2026-10-16) — 화면이면 비운다.
+
+    카드를 보는 사람에게 「앨리스」 라고만 보이면 앨리스가 직접 쓴 말로 읽힌다. 토큰 주인의
+    AI 가 쓴 말이면 그렇다고 곁에 적는다(감사의 `client` 와 같은 값)."""
+    return {"client": client} if client else {}
+
+
+def _via_label(payload: dict[str, Any] | None) -> str | None:
+    client = (payload or {}).get("client")
+    return steward_notice.client_label(str(client)) if client else None
+
+
 def _card_out(
     db: Session,
     item: PropertyCard,
     *,
     material: Material | None = None,
-    workspace_id: uuid.UUID | None = None,
     targets: list[export.Renderer] | None = None,
+    access: EditAccessOut | None = None,
+    remarks: list[CardRemarkOut] | None = None,
+    live_origin: bool = True,
 ) -> PropertyCardOut:
     """카드 하나를 응답 모양으로.
 
     `material` 을 받는 이유는 **목록의 N+1 때문**이다. 한 장씩 부르면 카드마다
     재료를 다시 읽는데, 50장이면 그것만 50번이다 — 목록은 join 으로 한 번에
     끌어와 여기에 넘긴다.
+
+    `live_origin` 이면 근거의 「실측이 아닌 곡선」 경고를 **지금의 시험 출처로** 다시 짓는다
+    (`_live_source`). 목록은 끈다 — 카드마다 시험을 다시 읽게 되고, 목록은 경고를 안 그린다.
     """
     cards.load_builtin()
     material = material or db.get(Material, item.material_id)
@@ -1288,28 +1307,32 @@ def _card_out(
     # 정의」 는 내려받기 메뉴에서 늘 회색이다 — 만들 수는 있는데 쓸 수는 없는 것이
     # 됐다(2026-09-05 순환 점검). 목록은 한 번 만든 것을 돌려 쓴다(N+1).
     if targets is None:
-        targets = renderers.all_renderers(db, workspace_id)
+        targets = renderers.all_renderers(db)
     formats = [one.key for one in targets if not export.missing_for(deck, one)]
     if problem is None:
         problem = _table_problem(deck)
     return PropertyCardOut(
         id=item.id,
+        code=item.code,
         material_id=item.material_id,
         material_name=material.record_name if material else "?",
         test_type_key=test_type.key if test_type else None,
         orientation=item.orientation,
         label=item.label,
         status=item.status,
-        source=item.source,
+        source=_live_source(db, item) if live_origin else item.source,
         blocks=item.blocks,
         available_formats=formats,
         problem=problem,
+        remarks=remarks
+        if remarks is not None
+        else _remarks_of(db, [item.id]).get(item.id, []),
         point_count=item.point_count,
         note=item.note,
         owner_workspace_name=workspace.name if workspace else None,
-        is_global=material is not None and material.owner_workspace_id is None,
         published_at=item.published_at,
         created_at=item.created_at,
+        access=access,
     )
 
 
@@ -1329,7 +1352,8 @@ def create_card(
     if payload.family and spec is None:
         raise NotFound("MNX-FITTING-0013", f"모르는 적합식입니다: {payload.family}")
 
-    group, strain, stress, notes = _representative(
+    basis = _basis(payload.basis)
+    represented = _representative(
         db,
         user,
         payload.material_id,
@@ -1337,7 +1361,22 @@ def create_card(
         payload.orientation,
         spec,
         payload.test_run_ids,
+        basis,
+        statistics_services.requested_temperature(payload),
     )
+    group, strain, stress, notes = (
+        represented.group,
+        represented.x,
+        represented.y,
+        represented.notes,
+    )
+    if basis is not None and basis.bounded:
+        # **곡선에만 적용했다는 것을 카드가 말한다.** 이름만 「하한」 이면 탄성계수까지 하한인
+        # 줄 안다.
+        notes.append(
+            f"대표 곡선은 {represented.label} 입니다 — 곡선(소성 표·식)에만 적용했고, "
+            "탄성계수·푸아송비·밀도는 평균·물려받은 값 그대로입니다."
+        )
 
     fitted: dict[str, Any] = {}
     if spec is not None:
@@ -1442,17 +1481,23 @@ def create_card(
         None,
     )
     samples = _samples_of(db, group)
-    stated = _declared(group.material, "탄성계수")
-    stated_row = _declared_row(group.material, "탄성계수")
+    modulus_item = _item_of("elastic", "youngs_modulus")
+    stated = _declared(group.material, modulus_item)
+    stated_row = _declared_row(group.material, modulus_item)
+    modulus_origin = _modulus_source(
+        [member.result for member in group.members], group.material, measured="measured"
+    )
     poisson = _inherit_poisson(group.material, payload.poisson_ratio)
     density = _inherit_density(group.material, samples, payload.density)
     thermal = _thermal_block(group.material)
     uncut = _uncut_necking(group, strain)
-    thermal_rows = _declared_table(group.material, THERMAL_COLUMNS)
+    thermal_rows = _declared_table(group.material, _table_items("thermal"))
     inherited_notes = [
         # 잰 값이면 처리 결과가 근거를 들고 있다. 적은 값일 때만 적는다 —
         # **어느 문서에서 왔는지가 카드에 없으면 되짚을 수 없다.**
         f"탄성계수: {stated.detail}" if modulus is None and stated.value is not None else "",
+        # 결과의 E 가 사람이 넣은 값이면 그것도 — 처리 결과만으로는 「직접 입력」 이 안 보인다.
+        modulus_origin.note if modulus is not None else "",
         f"푸아송비: {poisson.detail}" if poisson.detail else "",
         f"밀도: {density.detail}" if density.detail else "",
         *_thermal_notes(group.material, thermal),
@@ -1554,7 +1599,11 @@ def create_card(
         # 사람이 적은 문헌값을 쓴다 — 밀도가 `시료 실측 → 재료 공칭` 으로
         # 떨어지는 것과 같은 규칙이다(ADR 0016).
         **(
-            {"youngs_modulus": modulus, "youngs_modulus_source": "measured"}
+            {
+                "youngs_modulus": modulus,
+                "youngs_modulus_source": modulus_origin.source,
+                **modulus_origin.extra,
+            }
             if modulus is not None
             else (
                 {
@@ -1565,18 +1614,34 @@ def create_card(
                         if stated_row and stated_row.get("reference")
                         else {}
                     ),
+                    # 적은 값이 **상온이 아닌 한 점**이면 그 온도를 싣는다 — 선언 카드
+                    # (`declared_card.declared_blocks`)와 같은 칸(2026-11-15). 안 실으면
+                    # 이 카드의 E 가 상온 값으로 읽힌다.
+                    **(
+                        {"youngs_modulus_temperature": off}
+                        if (off := declared_card.off_room(stated_row)) is not None
+                        else {}
+                    ),
                 }
                 if stated.value is not None
                 else {}
             )
         ),
         **(
-            {"poisson_ratio": poisson.value, "poisson_ratio_source": poisson.source}
+            {
+                "poisson_ratio": poisson.value,
+                "poisson_ratio_source": poisson.source,
+                **poisson.reference_of("poisson_ratio"),
+            }
             if poisson.value is not None
             else {}
         ),
         **(
-            {"density": density.value, "density_source": density.source}
+            {
+                "density": density.value,
+                "density_source": density.source,
+                **density.reference_of("density"),
+            }
             if density.value is not None
             else {}
         ),
@@ -1584,9 +1649,29 @@ def create_card(
 
     # 온도를 타면 표가 붙는다. **격자가 어긋나면 여기서 멈춘다** — 조용히 한쪽을
     # 버리면 덱은 나가고 재료만 딴판이 된다.
+    #
+    # **잰 E 가 있으면 적어 둔 E(T) 표를 안 붙인다**(2026-11-15). 전에는 값 칸은 잰 E(195 GPa),
+    # 표는 적어 둔 206/170 GPa 라, 표를 받는 솔버(Abaqus · Ansys · Nastran)와 안 받는 솔버
+    # (LS-DYNA)가 다른 E 로 돌았다. 시험 온도 하나의 잰 값이 그 카드의 E 다.
+    elastic_columns = _table_items("elastic")
+    if modulus is not None:
+        elastic_columns = {
+            column: item
+            for column, item in elastic_columns.items()
+            if column != "youngs_modulus"
+        }
     elastic_rows = _declared_table(
-        group.material, ELASTIC_COLUMNS, constants=_constants(elastic)
+        group.material, elastic_columns, constants=_constants(elastic)
     )
+    if (
+        modulus is not None
+        and stated.value is not None
+        and len(declared_card.declared_points(stated_row or {})) > 1
+    ):
+        notes.append(
+            "탄성계수: 시험으로 잰 값을 썼습니다 — 재료에 적어 둔 온도별 탄성계수 표는 싣지 "
+            "않았습니다(잰 E 와 적은 E(T) 가 한 카드에 서면 솔버마다 다른 E 로 돕니다)."
+        )
 
     item = PropertyCard(
         material_id=group.material.id,
@@ -1598,13 +1683,31 @@ def create_card(
             "sample_count": len(group.members),
             "test_run_ids": [str(member.run.id) for member in group.members],
             "record_names": [member.run.record_name for member in group.members],
+            # **어느 시험 온도의 카드인가**(2026-11-15) — `null` 은 미기재.
+            "temperature_k": group.temperature_k,
             "strain_min": float(strain[0]),
             "strain_max": float(strain[-1]),
             "notes": [*notes, *[line for line in inherited_notes if line]],
+            # 근거 시험들의 경고 — 채택할 때 확인한 것 · 시편마다 다른 속도(VOC 53~58).
+            "warnings": _card_warnings(db, group),
             # **카드가 자기 근거를 들고 있다** 는 원칙의 나머지 절반이다 —
             # 값이 무엇에서 나왔는지에 더해 **무엇 위에서 계산됐는지**.
             "runtime": runtime.manifest(),
             **({"resample": resampled} if resampled else {}),
+            # **무엇으로 만든 대표 곡선인가**(2026-09-29). 안 주면 평균이라 안 적는다 — 전과
+            # 같은 카드는 전과 같은 근거를 든다.
+            **(
+                {
+                    "curve_basis": {
+                        "kind": basis.kind,
+                        "method": basis.method,
+                        "k": basis.k,
+                        "label": represented.label,
+                    }
+                }
+                if basis is not None
+                else {}
+            ),
         },
         blocks={
             **_temperature_aware("elastic", elastic, elastic_rows),
@@ -1763,8 +1866,62 @@ def preview_declared_card(
             *(["thermal"] if thermal else []),
             *(["table"] if synthesize_plastic and synthetic.ok else []),
         ],
+        fillable=_fillable_options(db, material),
         synthetic=synthetic,
     )
+
+
+#: 저절로 실리는 항목란 — 고르는 목록에서 뺀다.
+#:
+#: 탄성·열물성은 이 경로가 **이미 만든다**(`_declared_blocks`). 고를 수 있게 두면
+#: 「켰는데 이미 있다」 와 「껐는데 실렸다」 가 생기고, 그때 화면이 거짓말이 된다.
+_ALWAYS_DECLARED = ("elastic", "thermal")
+
+
+def _fillable_options(db: Session, material: Material) -> list[DeclaredBlockOptionOut]:
+    """적어 둔 값으로 **더** 실을 수 있는 항목란들.
+
+    화면에서 만든 항목란(ADR 0033)도 여기 온다 — 그것이 이 기능의 요점이다.
+    곡선이 없는 물성은 적합식으로 카드에 올릴 길이 없어서, 항목란을 만들어 두고
+    값을 적어도 앉을 자리가 안 생겼다.
+    """
+    return [
+        DeclaredBlockOptionOut(
+            key=one.key,
+            label=one.label,
+            slots=[
+                DeclaredSlotOut(
+                    key=slot, label=label, si_unit=unit, value=value, source=source
+                )
+                for slot, label, unit, value, source in one.slots
+            ],
+        )
+        for one in declared_slots.fillable(db, material)
+        if one.key not in _ALWAYS_DECLARED
+    ]
+
+
+def _chosen_blocks(db: Session, material: Material, wanted: list[str]) -> list[str]:
+    """고른 항목란 중 **실제로 채워질 것**만. 나머지는 이름을 대고 거절한다.
+
+    빈 칸만 든 블록이 카드에 앉으면 목록은 「이 물성이 있다」 고 말하는데 값은
+    없다 — 이 엔드포인트가 빈 카드를 막는 것과 같은 자리다. 조용히 빼지 않는
+    이유는 **고른 사람이 켰다고 믿기 때문**이다.
+    """
+    if not wanted:
+        return []
+    can = {one.key for one in declared_slots.fillable(db, material)}
+    empty = [key for key in wanted if key not in can]
+    if empty:
+        raise AppError(
+            "MNX-FITTING-0016",
+            f"적어 둔 값이 닿는 칸이 없는 항목란입니다: {', '.join(sorted(empty))}. "
+            "항목란의 칸에 물성 키가 있는지, 그 키가 기준정보 항목과 이어져 있는지 "
+            "보세요(문헌 물성의 「사내 항목 연결」).",
+            status=422,
+        )
+    # 이미 저절로 실리는 것은 빼고 준다 — 같은 키를 두 번 얹으면 뒤엣것이 이긴다.
+    return [key for key in wanted if key not in _ALWAYS_DECLARED]
 
 
 def _parameter_blocks(
@@ -1801,6 +1958,9 @@ def _parameter_blocks(
             rows.append(
                 {
                     "set": where,
+                    # 벌을 가르는 열쇠 — 모델 글자에 `/` 가 든 벌이 있어 `set` 을 갈라 쓰면
+                    # 틀린다(문헌 Garofalo: `…exp(-C4/T)`). 같은 출처의 벌을 합칠 때 쓴다.
+                    "group": one.source_ref or where,
                     "name": term.get("term"),
                     "value": term.get("value"),
                     "unit": term.get("unit") or "1",
@@ -1810,7 +1970,7 @@ def _parameter_blocks(
             f"{one.label}({where}) — 문헌에서 받은 값입니다"
             + (f": {one.source_detail}" if one.source_detail else ".")
         )
-    block = {
+    block: dict[str, Any] = {
         "model_params": {
             "values": {
                 "sets": len(rows_found),
@@ -1819,6 +1979,38 @@ def _parameter_blocks(
             "rows": rows,
         }
     }
+    # **초탄성 벌이면 초탄성 블록도**(2026-10-08) — 덱 렌더러는 그 블록을 읽는다. 옮기는 규칙은
+    # 문헌 덱과 같다(`shared/hyperelastic_sets`). 사람이 고른 벌이라 고르지 않는다 — 둘이면
+    # 거절.
+    hyper = [
+        one for one in rows_found if one.property_key == hyperelastic_sets.COEFFICIENT_KEY
+    ]
+    moved = []
+    for one in hyper:
+        made = from_parameter_set(
+            one.model,
+            hyperelastic_sets.terms_of(db, hyperelastic_sets.COEFFICIENT_KEY, one.terms or []),
+        )
+        if isinstance(made, str):
+            notes.append(f"{one.label}({one.model}) 는 초탄성 덱으로 못 옮깁니다 — {made}")
+        else:
+            moved.append(made)
+    if len(moved) > 1:
+        raise AppError(
+            "MNX-FITTING-0046",
+            "초탄성 벌을 둘 이상 골랐습니다 — 카드의 초탄성은 한 식이라 하나만 고르세요.",
+            status=422,
+        )
+    if moved:
+        block[hyperelastic_sets.BLOCK] = hyperelastic_sets.block_of(
+            moved[0], origin="파라미터 벌"
+        )
+        if moved[0].note:
+            notes.append(moved[0].note)
+        # 사람이 고른 벌이라 바꾸지 않는다 — 큰 변형에서 깨지면 근거에 적는다(2026-10-23).
+        warned = hyperelastic_sets.unstable_note(moved[0])
+        if warned:
+            notes.append(warned)
     return block, notes
 
 
@@ -1854,8 +2046,10 @@ def create_declared_card(
     elastic, thermal, found = _declared_blocks(
         db, material, payload.poisson_ratio, payload.density
     )
-    elastic_rows = _declared_table(material, ELASTIC_COLUMNS, constants=_constants(elastic))
-    thermal_rows = _declared_table(material, THERMAL_COLUMNS)
+    elastic_rows = _declared_table(
+        material, _table_items("elastic"), constants=_constants(elastic)
+    )
+    thermal_rows = _declared_table(material, _table_items("thermal"))
 
     synthetic_rows: list[dict[str, Any]] = []
     synthetic_notes: list[str] = []
@@ -1873,7 +2067,9 @@ def create_declared_card(
         db, material.id, payload.parameter_set_ids
     )
 
-    if not elastic and not thermal and not parameter_blocks:
+    chosen = _chosen_blocks(db, material, payload.block_keys)
+
+    if not elastic and not thermal and not parameter_blocks and not chosen:
         raise AppError(
             "MNX-FITTING-0016",
             "이 재료에는 적어 둔 물성이 없습니다. 재료의 '물성' 탭에서 선언 물성을 "
@@ -1919,12 +2115,99 @@ def create_declared_card(
             **_temperature_aware("thermal", thermal, thermal_rows),
             **({"table": {"rows": synthetic_rows}} if synthetic_rows else {}),
             **parameter_blocks,
+            # **빈 채로 올려 두면 `_save_card` 가 채운다.** 여기서 값을 적으면
+            # 채우는 규칙이 두 벌이 되고, 둘이 어긋나는 날 카드가 조용히 달라진다.
+            **{key: {"values": {}} for key in chosen},
         },
         point_count=len(synthetic_rows),
         note=payload.note,
         created_by_id=user.id,
     )
     return _save_card(db, user, item)
+
+
+#: DMA 시험의 변형 모드 조건(`tests/definitions.py` 의 dma_sweep).
+DEFORMATION_MODE = "deformation_mode"
+
+
+@dataclass(frozen=True)
+class _ModulusBasis:
+    """잰 탄성률이 E 인가 G 인가 — 카드에 담기 전에 곱할 배수와 카드에 남길 말."""
+
+    factor: float
+    note: str
+    label: str = "E′ (인장 · 굽힘)"
+    """블록의 「잰 탄성률」 칸(2026-10-20) — 카드는 E 로 담지만 **무엇을 잰 것인지**는
+    남긴다."""
+
+
+#: 전단 채널(G′)로 재는 시험 종류를 부르는 이름 — 변형 모드 조건이 없는 레오미터 진동 등.
+SHEAR_CHANNEL_MODE = "전단 채널(G′)"
+
+
+def _modulus_basis(db: Session, runs: Sequence[TestRun], poisson: Inherited) -> _ModulusBasis:
+    """**카드는 E 로 담는다** — 덱이 카드의 E 와 같은 ν 로 G = E/2(1+ν) 를 만든다.
+
+    전단 모드로 잰 G′ 는 여기서 E = 2(1+ν)G 로 옮긴다. 안 옮기면 덱이 G′ 를 E 로 읽어
+    2(1+ν) 로 한 번 더 나눠, 고무가 약 3 배 무르게 나갔다(2026-09-30 가이드 대조).
+
+    모드가 안 적힌 시험은 지금까지처럼 E 로 보되 **그렇게 봤다고 적는다.** 전단과 다른
+    것이 섞이면 막는다 — E 와 G 의 평균은 어느 쪽도 아니다.
+
+    **시험 종류가 전단 채널(`shear_storage_modulus`)로 재면 모드를 안 적어도 G 다**
+    (2026-10-20). 레오미터 진동 시험은 변형 모드 조건이 없어 E 로 읽혔고, 덱이 2(1+ν) 로
+    한 번 더 나눠 이중 환산이 됐다(사용자 보고).
+    """
+    channel_shear = {run.id for run in runs if curvedata.measures_shear_channels(db, run)}
+    modes = sorted(
+        {
+            SHEAR_CHANNEL_MODE
+            if run.id in channel_shear
+            else str((run.conditions or {}).get(DEFORMATION_MODE) or "")
+            for run in runs
+        }
+    )
+    shear = {
+        True if mode == SHEAR_CHANNEL_MODE else viscoelastic.measures_shear(mode or None)
+        for mode in modes
+    }
+    named = ", ".join(mode for mode in modes if mode) or "없음"
+    if True in shear and len(shear) > 1:
+        raise AppError(
+            "MNX-FITTING-0013",
+            f"변형 모드가 섞여 있습니다({named}, 안 적힌 것 포함). 전단으로 잰 G′ 와 "
+            f"인장 · 굽힘으로 잰 E′ 를 한 카드에 담을 수 없습니다 — 시험 조건의 "
+            f"「변형 모드」 를 확인하세요.",
+            status=422,
+        )
+    if shear == {True}:
+        if poisson.value is None:
+            raise AppError(
+                "MNX-FITTING-0045",
+                f"전단 모드({named})로 잰 G′ 를 카드의 E 로 옮기려면 푸아송비가 필요합니다 — "
+                f"재료에 적거나 카드를 만들 때 넣으세요.",
+                status=422,
+            )
+        try:
+            factor = viscoelastic.youngs_from_shear(poisson.value)
+        except viscoelastic.ViscoelasticError as exc:
+            raise AppError("MNX-FITTING-0045", str(exc), status=422) from exc
+        return _ModulusBasis(
+            factor,
+            f"전단 모드({named})로 잰 G′ 입니다 — E = 2(1+ν)G, ν = {poisson.value:g} 로 "
+            f"옮겨 담았습니다. 덱이 같은 ν 로 G 를 다시 만들므로 전단 탄성률은 잰 값 "
+            f"그대로 실립니다.",
+            f"G′ (전단, {named}) → E = 2(1+ν)G, ν = {poisson.value:g}",
+        )
+    if None in shear:
+        return _ModulusBasis(
+            1.0,
+            "변형 모드가 안 적힌 시험이 있어 인장 · 굽힘으로 잰 E′ 로 봤습니다 — 전단으로 "
+            "잰 G′ 였다면 이 카드는 2(1+ν) 배(고무면 약 3 배) 무릅니다. 시험 조건의 "
+            "「변형 모드」 를 적고 다시 만드세요.",
+            "E′ 로 봄 (변형 모드 안 적힘)",
+        )
+    return _ModulusBasis(1.0, "", f"E′ (인장 · 굽힘, {named})" if named != "없음" else "E′")
 
 
 @dataclass(frozen=True)
@@ -1937,6 +2220,8 @@ class _ViscoelasticSource:
     series: prony.PronySeries
     material: Material
     samples: list[Sample]
+    runs: list[TestRun]
+    """쓴 시험들. 변형 모드(E 인가 G 인가)를 여기서 읽는다."""
     test_type_id: uuid.UUID
     orientation: str
     reference_temperature_k: float
@@ -1955,6 +2240,8 @@ def _from_prony_fit(db: Session, user: User, fit_id: uuid.UUID) -> _Viscoelastic
     if curve is None:
         raise NotFound("MNX-FITTING-0011", "마스터커브를 찾을 수 없습니다.")
     run = permissions.get_run(db, user, curve.test_run_id)  # 볼 권한이 있는가
+    # **보류 중인 시험으로는 카드를 못 만든다**(VOC 60) — 미리보기 · 저장이 같은 길을 탄다.
+    holds.require_usable(run, code="MNX-FITTING-0054")
     specimen = db.get(Specimen, run.specimen_id)
     sample = db.get(Sample, specimen.sample_id) if specimen else None
     material = db.get(Material, sample.material_id) if sample else None
@@ -1977,6 +2264,7 @@ def _from_prony_fit(db: Session, user: User, fit_id: uuid.UUID) -> _Viscoelastic
         ),
         material=material,
         samples=[sample],
+        runs=[run],
         test_type_id=run.test_type_id,
         orientation=specimen.orientation,
         reference_temperature_k=curve.reference_temperature_k,
@@ -1991,7 +2279,14 @@ def _from_prony_fit(db: Session, user: User, fit_id: uuid.UUID) -> _Viscoelastic
             f"시편 {specimen.record_name} 한 건의 마스터커브에서 만들었습니다 — "
             f"재료의 대푯값이 아니라 그 시편의 값입니다.",
         ],
-        extra_values={"shift_method": curve.method},
+        # **이동 상수도 카드로**(2026-10-07) — 전에는 방법 이름만 실려, 덱이 다른 온도의 이동을
+        # 적을 수 없었다. 상수 · 맞춘 온도 범위는 마스터커브 기록에서 온다.
+        extra_values={
+            "shift_method": curve.method,
+            **viscoelastic.shift_card_values(
+                curve.method, curve.parameters or {}, curve.shifts or []
+            ),
+        },
         curve_notes=list(curve.notes),
     )
 
@@ -2029,10 +2324,13 @@ def _from_group(db: Session, user: User, group_id: uuid.UUID) -> _ViscoelasticSo
     ]
     if not runs:
         raise NotFound("MNX-FITTING-0011", "묶음의 시험을 따라갈 수 없습니다.")
+    for run in runs:
+        holds.require_usable(run, code="MNX-FITTING-0054")
 
     specimens = [db.get(Specimen, run.specimen_id) for run in runs]
     if any(one is None for one in specimens):
         raise NotFound("MNX-FITTING-0011", "묶음의 시편을 따라갈 수 없습니다.")
+    _refuse_moved_members(db, row, runs, [one for one in specimens if one is not None])
     orientations = {one.orientation for one in specimens if one}
     if len(orientations) != 1:
         raise AppError(
@@ -2066,6 +2364,7 @@ def _from_group(db: Session, user: User, group_id: uuid.UUID) -> _ViscoelasticSo
         ),
         material=material,
         samples=samples,
+        runs=runs,
         test_type_id=next(iter(types)),
         orientation=next(iter(orientations)),
         reference_temperature_k=float(row.values["reference_temperature_k"]),
@@ -2080,7 +2379,21 @@ def _from_group(db: Session, user: User, group_id: uuid.UUID) -> _ViscoelasticSo
             f"시편 {len(runs)}건을 '{method}' 방법으로 묶어 만들었습니다.",
             *row.warnings,
         ],
-        extra_values={"group_method": method},
+        extra_values={
+            "group_method": method,
+            # 묶음이 시편들의 이동을 모아 다시 맞춘 것(`matcore.groups.prony._group_shift`).
+            # 옛 묶음 결과에는 없다 — 그 카드는 전처럼 기준 온도에서만 유효하다.
+            **(
+                {"shift_method": str(row.detail["shift_method"])}
+                if row.detail.get("shift_method")
+                else {}
+            ),
+            **{
+                key: float(row.values[key])
+                for key in viscoelastic.SHIFT_KEYS
+                if isinstance(row.values.get(key), int | float)
+            },
+        },
         curve_notes=[],
     )
 
@@ -2115,18 +2428,21 @@ def create_viscoelastic_card(
     else:
         assert payload.group_result_id is not None
         source = _from_group(db, user, payload.group_result_id)
-    series = source.series
+    poisson = _inherit_poisson(source.material, payload.poisson_ratio)
+    basis = _modulus_basis(db, source.runs, poisson)
+    # gᵢ · τᵢ 는 그대로고 탄성률만 옮긴다(ν 일정).
+    series = source.series.scaled(basis.factor)
     try:
         relative = series.relative_moduli
     except prony.PronyError as exc:
         raise AppError("MNX-FITTING-0012", str(exc), status=422) from exc
 
-    poisson = _inherit_poisson(source.material, payload.poisson_ratio)
     density = _inherit_density(source.material, source.samples, payload.density)
     notes = [
         # **표본 수가 덱까지 따라가야 한다.** 솔버 결과를 놓고 "이 물성 어디서
         # 났나" 를 묻는 자리에서 그 오해가 제일 비싸다.
         *source.notes,
+        basis.note,
         f"푸아송비: {poisson.detail}" if poisson.detail else "",
         f"밀도: {density.detail}" if density.detail else "",
     ]
@@ -2164,12 +2480,17 @@ def create_viscoelastic_card(
                         {
                             "poisson_ratio": poisson.value,
                             "poisson_ratio_source": poisson.source,
+                            **poisson.reference_of("poisson_ratio"),
                         }
                         if poisson.value is not None
                         else {}
                     ),
                     **(
-                        {"density": density.value, "density_source": density.source}
+                        {
+                            "density": density.value,
+                            "density_source": density.source,
+                            **density.reference_of("density"),
+                        }
                         if density.value is not None
                         else {}
                     ),
@@ -2180,6 +2501,8 @@ def create_viscoelastic_card(
                     "equilibrium_pa": series.equilibrium_pa,
                     "instantaneous_pa": series.instantaneous_pa,
                     "reference_temperature_k": source.reference_temperature_k,
+                    # 무엇을 잰 것인가(E′ · G′) — 카드는 E 로 담는다(ADR 0057).
+                    "modulus_basis": basis.label,
                     "normalized_rmse": series.normalized_rmse,
                     **({"bic": series.bic} if math.isfinite(series.bic) else {}),
                     **source.extra_values,
@@ -2202,6 +2525,252 @@ def create_viscoelastic_card(
     return _save_card(db, user, item)
 
 
+#: 온도별 카드의 근거 한 줄 — 표 · 시험 · 시편 · 시료.
+_DmaChain = tuple[ModulusTable, TestRun, Specimen, Sample]
+
+
+def _dma_tables_mixed(chain: Sequence[_DmaChain]) -> str | None:
+    """시편 평균이 될 수 있는 표들인가 — 아니면 그 까닭."""
+    if len({sample.material_id for *_, sample in chain}) > 1:
+        return "재료가 다른 표가 섞여 있습니다 — 카드는 재료 하나의 물성입니다."
+    if len({run.test_type_id for _, run, *_ in chain}) > 1:
+        return "시험 종류가 섞여 있습니다."
+    orientations = sorted({str(specimen.orientation) for _, _, specimen, _ in chain})
+    if len(orientations) > 1:
+        return (
+            f"방향이 {len(orientations)}가지 섞여 있습니다({', '.join(orientations)}). "
+            "카드는 방향 하나의 물성입니다."
+        )
+    frequencies = sorted({table.frequency_hz for table, *_ in chain})
+    if frequencies[-1] - frequencies[0] > 1e-6 * frequencies[-1]:
+        shown = ", ".join(f"{one:g}" for one in frequencies)
+        return f"주파수가 섞여 있습니다({shown} Hz) — 다른 주파수의 값은 평균하지 않습니다."
+    if len({table.modulus_basis for table, *_ in chain}) > 1:
+        return "인장 · 굽힘(E′)으로 잰 표와 전단(G′)으로 잰 표가 섞여 있습니다."
+    counted = Counter(run.id for _, run, *_ in chain)
+    twice = sorted({run.record_name for _, run, *_ in chain if counted[run.id] > 1})
+    if twice:
+        return (
+            f"한 시험의 표가 둘 이상입니다({', '.join(twice)}) — 한 시편을 두 번 세면 평균이 "
+            "그 시편 쪽으로 기웁니다. 시험마다 표 하나를 고르세요."
+        )
+    return None
+
+
+def _table_rows(table: ModulusTable) -> list[viscoelastic.TableRow]:
+    return [
+        viscoelastic.TableRow(
+            temperature_k=float(one["temperature_k"]),
+            storage_pa=float(one["storage_pa"]),
+            loss_pa=float(one["loss_pa"]) if one.get("loss_pa") is not None else None,
+            tan_delta=float(one["tan_delta"]) if one.get("tan_delta") is not None else None,
+        )
+        for one in table.rows
+    ]
+
+
+def _dma_temperature_card(
+    db: Session,
+    user: User,
+    payload: DmaTemperatureCardPreviewRequest,
+    *,
+    label: str,
+    note: str | None,
+) -> tuple[PropertyCard, list[_DmaChain], float]:
+    """온도별 저장 탄성률 카드를 **만들기만** 한다(저장은 부르는 쪽) — `(카드, 표들, E 배수)`.
+
+    만들기와 미리보기가 같은 계산을 쓴다(2026-11-15, VOC 48) — 미리 본 것이 곧 만들어질 카드다.
+
+    DMA 온도별 E′ 를 잰 물성으로 넘길 길이 없어, 재료에 적어 둔 값(출처 추정)으로만 넣고
+    있었다. **탄성 블록에 싣지 않는다** — 정적 탄성계수와 뜻이 다르다(사용자). 전단(G′)으로
+    잰 표는 점탄성 카드와 같은 규칙으로 E = 2(1+ν)G 로 옮긴다 — tan δ 는 그대로다.
+
+    표가 여럿이면 **시편 평균**이다 — `average` 로 방식을 고른다(`grid` 온도 격자 · `union`
+    온도 모으기 · `matched` 모든 시편에 있는 온도만). 줄마다 E′ 변동계수와 기여 시편 수를
+    단다. 같은 재료 · 시험 종류 · 방향 · 주파수 · 잰 것이어야 하고 시험 하나에 표 하나다.
+    """
+    cards.load_builtin()
+    chain: list[_DmaChain] = []
+    for table_id in dict.fromkeys(payload.modulus_table_ids):
+        table = db.get(ModulusTable, table_id)
+        if table is None:
+            raise NotFound("MNX-FITTING-0011", "온도별 탄성률 표를 찾을 수 없습니다.")
+        run = permissions.get_run(db, user, table.test_run_id)  # 볼 권한이 있는가
+        holds.require_usable(run, code="MNX-FITTING-0054")
+        specimen = db.get(Specimen, run.specimen_id)
+        sample = db.get(Sample, specimen.sample_id) if specimen else None
+        if specimen is None or sample is None:
+            raise NotFound(
+                "MNX-FITTING-0011", "이 표가 어느 재료의 것인지 따라갈 수 없습니다."
+            )
+        chain.append((table, run, specimen, sample))
+    mixed = _dma_tables_mixed(chain)
+    if mixed:
+        raise AppError("MNX-FITTING-0013", mixed, status=422)
+    first_table, first_run, first_specimen, first_sample = chain[0]
+    material = db.get(Material, first_sample.material_id)
+    if material is None:
+        raise NotFound("MNX-FITTING-0011", "이 표가 어느 재료의 것인지 따라갈 수 없습니다.")
+    poisson = _inherit_poisson(material, payload.poisson_ratio)
+    factor = 1.0
+    basis_note = "인장 · 굽힘으로 잰 E′ 입니다."
+    if first_table.modulus_basis == "G":
+        if poisson.value is None:
+            raise AppError(
+                "MNX-FITTING-0045",
+                "전단(G′)으로 잰 표를 E 로 옮기려면 푸아송비가 필요합니다 — 재료에 적거나 "
+                "카드를 만들 때 넣으세요.",
+                status=422,
+            )
+        factor = viscoelastic.youngs_from_shear(poisson.value)
+        basis_note = (
+            f"전단(G′)으로 잰 값을 E = 2(1+ν)G 로 옮겼습니다(ν = {poisson.value:g}, "
+            f"{poisson.detail or '입력'})."
+        )
+    tables = [_table_rows(table) for table, *_ in chain]
+    if payload.average == "grid" and len(chain) > 1:
+        averaged, average_notes = viscoelastic.average_grid(tables, step_k=payload.grid_step_k)
+    elif payload.average == "union" and len(chain) > 1:
+        averaged, average_notes = viscoelastic.average_union(tables)
+    else:
+        averaged, average_notes = viscoelastic.average_tables(tables)
+    # **로트가 섞이면 말한다**(2026-11-14, VOC 48) — 막지 않는다. 운영 메모: 「일부 시험이 다른
+    # 묶음일 수 있음」.
+    lots = {sample.id for *_, sample in chain}
+    if len(lots) > 1:
+        average_notes = [
+            *average_notes,
+            f"시료(로트) {len(lots)}개의 시편을 평균했습니다 — 로트가 섞였는지 확인하세요.",
+        ]
+    if not averaged:
+        raise AppError(
+            "MNX-FITTING-0053",
+            "평균할 온도가 하나도 없습니다. " + " ".join(average_notes),
+            status=422,
+        )
+    rows = [
+        {
+            "temperature": one.temperature_k,
+            "storage_modulus": one.storage_pa * factor,
+            **({"loss_modulus": one.loss_pa * factor} if one.loss_pa is not None else {}),
+            **({"tan_delta": one.tan_delta} if one.tan_delta is not None else {}),
+            # 변동계수는 배수에 무관하다 — G′ 를 E 로 옮겨도 그대로다.
+            **({"storage_cv": one.storage_cv} if one.storage_cv is not None else {}),
+            **({"sample_count": float(one.count)} if len(chain) > 1 else {}),
+        }
+        for one in averaged
+    ]
+    frequency = first_table.frequency_hz
+    if len(chain) == 1:
+        head = (
+            f"시편 {first_specimen.record_name} 한 건에서 {frequency:g} Hz 로 본 온도별 "
+            "값입니다 — 재료의 대푯값이 아니라 그 시편의 값입니다."
+        )
+        table_notes = list(first_table.notes)
+    else:
+        names = ", ".join(specimen.record_name for _, _, specimen, _ in chain[:5])
+        more = f" 외 {len(chain) - 5}개" if len(chain) > 5 else ""
+        head = (
+            f"시편 {len(chain)}개({names}{more})의 {frequency:g} Hz 표를 온도마다 "
+            "평균했습니다. 줄마다 E′ 변동계수를 함께 둡니다."
+        )
+        table_notes = [
+            f"{run.record_name}: {note}" for table, run, *_ in chain for note in table.notes
+        ]
+    item = PropertyCard(
+        material_id=material.id,
+        test_type_id=first_run.test_type_id,
+        orientation=first_specimen.orientation,
+        label=label,
+        status="draft",
+        # 표를 외래키로 잡지 않는다 — 카드는 자기 근거를 든 스냅샷이다(점탄성 카드와 같다).
+        source={
+            "sample_count": len(chain),
+            "test_run_ids": [str(run.id) for _, run, *_ in chain],
+            "record_names": [run.record_name for _, run, *_ in chain],
+            "modulus_table_ids": [str(table.id) for table, *_ in chain],
+            "notes": [head, basis_note, *average_notes, *table_notes],
+            "runtime": runtime.manifest(),
+        },
+        blocks={
+            "dma_temperature": {
+                "values": {
+                    "frequency_hz": frequency,
+                    "modulus_basis": first_table.modulus_basis,
+                    "point_count": len(rows),
+                },
+                "rows": rows,
+                "notes": [basis_note],
+            }
+        },
+        point_count=0,
+        note=note,
+        created_by_id=user.id,
+    )
+    return item, chain, factor
+
+
+@router.post("/cards/dma-temperature", response_model=PropertyCardOut, status_code=201)
+def create_dma_temperature_card(
+    payload: DmaTemperatureCardSaveRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> PropertyCardOut:
+    """**온도별 저장 탄성률 카드** — 점탄성 탭의 표에서(2026-10-22, v1.285.0 보고).
+
+    표가 여럿이면 **시편 평균**이다 — `average` 로 방식을 고른다(`grid` 온도 격자 · `union`
+    온도 모으기 · `matched` 모든 시편에 있는 온도만). 줄마다 E′ 변동계수와 기여 시편 수를
+    단다. 같은 재료 · 시험 종류 · 방향 · 주파수 · 잰 것이어야 하고 시험 하나에 표 하나다.
+    만들기 전에 `…/dma-temperature/preview` 로 같은 계산을 볼 수 있다.
+    """
+    item, _, _ = _dma_temperature_card(
+        db, user, payload, label=payload.label, note=payload.note
+    )
+    return _save_card(db, user, item)
+
+
+@router.post("/cards/dma-temperature/preview", response_model=DmaTemperaturePreviewOut)
+def preview_dma_temperature_card(
+    payload: DmaTemperatureCardPreviewRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> DmaTemperaturePreviewOut:
+    """온도별 저장 탄성률 카드를 **만들지 않고** 본다(2026-11-15, VOC 48).
+
+    전에는 카드를 만들어야(초안) 평균 결과가 보였다 — 초안마다 카드 번호가 쓰이고, 초안이 있는
+    동안 근거 표를 못 지웠다. 평균 방식을 시험 모양과 안 맞게 고르면 그럴듯하지만 틀린 줄이
+    생기는데(한 온도씩 잰 시험에 격자 → 보간 줄, 램프 시험에 모으기 → 한 시편뿐인 줄) 그것은
+    평균한 줄을 봐야만 안다. **만들기와 같은 함수**라 미리 본 것이 곧 만들어질 카드다.
+    """
+    item, chain, factor = _dma_temperature_card(db, user, payload, label="미리보기", note=None)
+    notes = [str(one) for one in (item.source or {}).get("notes", [])]
+    rows = item.blocks["dma_temperature"]["rows"]
+    counts: dict[str, int] = {}
+    for row in rows:
+        key = str(int(row.get("sample_count", 1)))
+        counts[key] = counts.get(key, 0) + 1
+    return DmaTemperaturePreviewOut(
+        rows=rows,
+        notes=notes,
+        cautions=card_notes.cautions(notes),
+        sample_count=len(chain),
+        lot_count=len({sample.id for *_, sample in chain}),
+        rows_by_sample_count=counts,
+        tables=[
+            DmaPreviewTableOut(
+                test_run_id=run.id,
+                record_name=run.record_name,
+                specimen_name=specimen.record_name,
+                points=[
+                    [float(one["temperature_k"]), float(one["storage_pa"]) * factor]
+                    for one in table.rows
+                ],
+            )
+            for table, run, specimen, _ in chain
+        ],
+    )
+
+
 @dataclass(frozen=True)
 class _Lineage:
     """묶음이 가리키는 시험들의 계보 — 재료·시편·시료·방향·종류. **하나여야 한다.**"""
@@ -2211,12 +2780,75 @@ class _Lineage:
     specimens: list[Specimen]
     samples: list[Sample]
     test_type_id: uuid.UUID
-    orientation: str
+    orientation: str | None
+    """방향을 가로지르는 묶음이면 **없다** — 이방성의 r̄ 가 그렇다."""
 
 
-def _lineage_of_group(db: Session, user: User, row: GroupResult) -> _Lineage:
+def _refuse_moved_members(
+    db: Session, row: GroupResult, runs: list[TestRun], specimens: list[Specimen]
+) -> None:
+    """**묶은 뒤에 다른 재료로 옮겨진 시험이 있으면 멈춘다**(2026-09-29).
+
+    시편을 다른 두께의 재료로 옮겨도 묶음은 원 재료에 그때의 기록으로 남는다. 묶음은 재료에
+    붙고 카드는 그 재료로 가므로, 그대로 만들면 **두께가 다른 근거가 조용히 섞인 카드**가 원
+    재료에 선다. 옮긴 뒤의 시험으로 다시 묶게 한다.
+    """
+    moved = []
+    for run, specimen in zip(runs, specimens, strict=True):
+        sample = db.get(Sample, specimen.sample_id)
+        if sample is None or sample.material_id != row.material_id:
+            moved.append(run.record_name)
+    if moved:
+        shown = ", ".join(moved[:3]) + (" …" if len(moved) > 3 else "")
+        raise AppError(
+            "MNX-FITTING-0044",
+            f"묶은 뒤에 다른 재료로 옮겨진 시험이 {len(moved)}건 있습니다({shown}). "
+            "이 재료에 남은 시험으로 다시 묶으세요.",
+            status=422,
+        )
+
+
+def _unadopted(row: GroupResult) -> list[str]:
+    """채택 대신 고른 결과를 쓴 구성원 이름(2026-11-14, VOC 49) — 없으면 빈 것."""
+    return [
+        str(one.get("label") or one.get("test_run_id"))
+        for one in (row.members or [])
+        if isinstance(one, dict) and one.get("unadopted")
+    ]
+
+
+def _unadopted_note(row: GroupResult) -> str:
+    """카드 근거 한 줄 — 「미채택 결과로 만든 카드」. 다 채택 결과면 빈 글자."""
+    names = _unadopted(row)
+    if not names:
+        return ""
+    return (
+        f"미채택 결과로 만든 카드 — 시험 {len(names)}건은 채택(공식 물성)이 아닌 처리 결과를 "
+        f"썼습니다({', '.join(names[:3])}{' 외' if len(names) > 3 else ''})."
+    )
+
+
+def _lineage_of_group(
+    db: Session,
+    user: User,
+    row: GroupResult,
+    *,
+    mixed_orientation: bool = False,
+    card_test_type: str | None = None,
+) -> _Lineage:
     """묶음의 구성원을 시험 → 시편 → 시료로 따라간다. 방향·종류가 섞이면 막는다 —
-    한 카드는 방향 하나·종류 하나의 물성이다."""
+    한 카드는 방향 하나·종류 하나의 물성이다.
+
+    **예외가 하나 있다**(`mixed_orientation`). 세 방향을 함께 써야 나오는 값(이방성의
+    r̄·Δr)은 애초에 방향이 없다. 그때는 섞인 것을 받고 방향을 **비운다** — 셋 중 하나를
+    골라 적으면 그 카드가 그 방향의 물성인 것처럼 보인다. 그 예외를 켜는 것은 부르는
+    쪽의 판단이 아니라 **블록의 선언**이다(`meta["cross_orientation"]`).
+
+    **시험 종류를 가로지르는 묶음**(`card_test_type`, 2026-11-15, VOC 52) — 응력완화와 DMA
+    마스터커브를 잇는 묶음은 두 종류를 함께 받는다. 그때 카드의 종류는 묶음이 선언한
+    것(응력완화)이고, 방향도 그 종류의 시험에서 본다 — DMA 는 짧은 시간을 메우는 근거다. 켜는
+    것은 **묶음의 선언**이다
+    (`meta["card_test_type"]`)."""
     material = db.scalar(
         permissions.visible_materials(db, user).where(Material.id == row.material_id)
     )
@@ -2230,19 +2862,41 @@ def _lineage_of_group(db: Session, user: User, row: GroupResult) -> _Lineage:
     ]
     if not runs:
         raise NotFound("MNX-FITTING-0011", "묶음의 시험을 따라갈 수 없습니다.")
+    for run in runs:
+        holds.require_usable(run, code="MNX-FITTING-0054")
     specimens = [db.get(Specimen, run.specimen_id) for run in runs]
     if any(one is None for one in specimens):
         raise NotFound("MNX-FITTING-0011", "묶음의 시편을 따라갈 수 없습니다.")
     found = [one for one in specimens if one is not None]
-    orientations = {one.orientation for one in found}
-    if len(orientations) != 1:
+    _refuse_moved_members(db, row, runs, found)
+    card_type_id: uuid.UUID | None = None
+    if card_test_type is not None:
+        card_type_id = db.scalar(
+            select(TestType.id).where(
+                TestType.key == card_test_type, TestType.deleted_at.is_(None)
+            )
+        )
+        if card_type_id is None or card_type_id not in {run.test_type_id for run in runs}:
+            raise AppError(
+                "MNX-FITTING-0013",
+                f"이 묶음은 카드를 「{card_test_type}」 시험으로 만드는데 그 시험이 묶음에 "
+                "없습니다.",
+                status=422,
+            )
+    owned = [
+        specimen
+        for run, specimen in zip(runs, found, strict=True)
+        if card_type_id is None or run.test_type_id == card_type_id
+    ]
+    orientations = {one.orientation for one in owned}
+    if len(orientations) != 1 and not mixed_orientation:
         raise AppError(
             "MNX-FITTING-0013",
             f"방향이 {len(orientations)}가지 섞여 있습니다"
             f"({', '.join(sorted(orientations))}). 카드는 방향 하나의 물성입니다.",
             status=422,
         )
-    types = {run.test_type_id for run in runs}
+    types = {run.test_type_id for run in runs} if card_type_id is None else {card_type_id}
     if len(types) != 1:
         raise AppError("MNX-FITTING-0013", "시험 종류가 섞여 있습니다.", status=422)
     samples = [
@@ -2254,26 +2908,181 @@ def _lineage_of_group(db: Session, user: User, row: GroupResult) -> _Lineage:
         specimens=found,
         samples=samples,
         test_type_id=types.pop(),
-        orientation=orientations.pop(),
+        # 섞여 있으면 **비운다.** 자리표시를 넣지 않는 이유는 카드 모델의 주석과
+        # 같다 — 목록이 그것을 방향 이름으로 줄 세우고, 거르는 코드가 생긴다.
+        orientation=orientations.pop() if len(orientations) == 1 else None,
     )
 
 
-def _mean_scalar_of_runs(
-    db: Session, runs: list[TestRun], key: str
+#: 묶음 카드 근거 경고의 이름 — 묶을 때의 결과와 지금이 다른 구성원.
+GROUP_BASIS_LABEL = "묶음 근거"
+
+
+def _member_results(
+    db: Session, row: GroupResult, runs: list[TestRun]
+) -> tuple[list[tuple[TestRun, ProcessingResult]], list[dict[str, str]]]:
+    """묶음이 시험마다 **쓴** 처리 결과와 근거 경고(2026-11-15).
+
+    구성원 기록의 `result_id` 가 그 결과다 — 묶을 때 남긴다(채택이든 고른 미채택이든). 기록이
+    없는 옛 묶음은 지금 채택으로 본다(전과 같다). **전에는 늘 지금 채택을 읽어**, 미채택 결과로
+    묶은 카드의 E 가 묶음 값과 다른 결과(채택)에서 나왔고, 묶은 뒤 채택을 옮기면 카드의 E 만
+    조용히 새 결과를 따랐다.
+
+    경고: 기록한 결과가 지금 채택과 다르면(미채택으로 고른 것은 빼고 — 그쪽은 `_unadopted_note`
+    가 말한다) · 기록한 결과가 없어졌으면.
+    """
+    recorded = {
+        str(one.get("test_run_id")): one for one in row.members or [] if isinstance(one, dict)
+    }
+    wanted: dict[uuid.UUID, uuid.UUID] = {}
+    notes: list[dict[str, str]] = []
+    for run in runs:
+        entry = recorded.get(str(run.id)) or {}
+        raw = entry.get("result_id")
+        if not raw:
+            if run.adopted_result_id:
+                wanted[run.id] = run.adopted_result_id
+            continue
+        result_id = uuid.UUID(str(raw))
+        wanted[run.id] = result_id
+        if not entry.get("unadopted") and result_id != run.adopted_result_id:
+            notes.append(
+                {
+                    "record_name": run.record_name,
+                    "label": GROUP_BASIS_LABEL,
+                    "message": "묶은 뒤 채택이 바뀌었습니다 — 이 카드의 값은 묶을 때 쓴 "
+                    "결과에서 나왔습니다(묶음 값 · 탄성계수 모두). 지금 채택으로 만들려면 "
+                    "다시 묶으세요.",
+                }
+            )
+    results = {
+        item.id: item
+        for item in db.scalars(
+            select(ProcessingResult).where(ProcessingResult.id.in_(list(wanted.values())))
+        )
+    }
+    used: list[tuple[TestRun, ProcessingResult]] = []
+    for run in runs:
+        chosen = wanted.get(run.id)
+        if chosen is None:
+            continue
+        found = results.get(chosen)
+        if found is None:
+            notes.append(
+                {
+                    "record_name": run.record_name,
+                    "label": GROUP_BASIS_LABEL,
+                    "message": "묶을 때 쓴 처리 결과가 없어졌습니다 — 탄성계수 평균에서 "
+                    "뺐습니다.",
+                }
+            )
+            continue
+        used.append((run, found))
+    return used, notes
+
+
+def _mean_scalar_of_results(
+    used: Sequence[tuple[TestRun, ProcessingResult]], key: str
 ) -> tuple[float | None, int]:
-    """구성원의 채택 결과에서 스칼라 하나의 평균과 그 수. **없는 시험은 센 수에서 뺀다.**"""
-    ids = [run.adopted_result_id for run in runs if run.adopted_result_id]
-    if not ids:
-        return None, 0
+    """묶음이 쓴 결과에서 스칼라 하나의 평균과 그 수. **없는 시험은 센 수에서 뺀다.**"""
     found: list[float] = []
-    for result in db.scalars(select(ProcessingResult).where(ProcessingResult.id.in_(ids))):
-        for scalar in result.scalars:
+    for _, result in used:
+        for scalar in result.scalars or []:
             if str(scalar.get("key")) == key and isinstance(scalar.get("value"), int | float):
                 found.append(float(scalar["value"]))
                 break
     if not found:
         return None, 0
     return float(np.mean(found)), len(found)
+
+
+#: 처리 결과의 `youngs_modulus` 를 내는 단계. **그 단계의 방법이 「잰 값인가」 를 말한다.**
+ELASTIC_MODULUS = "tensile.elastic_modulus"
+#: 재료에 적은 탄성계수를 가리키는 참조(`curvedata.declared_scalars`).
+DECLARED_MODULUS = "@declared_youngs_modulus"
+
+
+def _modulus_origin(result: ProcessingResult) -> str:
+    """이 결과의 `youngs_modulus` 가 어디서 왔나 — `measured` · `declared` · `manual`.
+
+    방법이 「직접 입력」 이면 그 값은 사람이 넣은 숫자다. 단계는 저장한 그때의 것
+    (`steps_snapshot`)을 본다 — 참조(`@declared_youngs_modulus`)가 글자 그대로 남는 자리다.
+    """
+    for step in reversed(result.steps_snapshot or []):
+        if str(step.get("plugin")) != ELASTIC_MODULUS:
+            continue
+        options = step.get("options") or {}
+        if options.get("method") != "manual":
+            return "measured"
+        given = str(options.get("manual_modulus") or "").strip()
+        return "declared" if given == DECLARED_MODULUS else "manual"
+    return "measured"
+
+
+@dataclass(frozen=True)
+class _ModulusSource:
+    """카드 탄성계수 칸의 출처 — 값은 결과들의 평균 그대로, 무엇의 평균인지만 가린다."""
+
+    source: str
+    extra: dict[str, Any]
+    """출처에 딸린 칸(`youngs_modulus_reference`)."""
+    note: str
+    """근거 한 줄. 잰 값이면 비어 있다 — 처리 결과가 근거를 든다."""
+
+
+def _modulus_source(
+    results: Sequence[ProcessingResult], material: Material, *, measured: str
+) -> _ModulusSource:
+    """결과들의 탄성계수가 **잰 값인지 사람이 넣은 값인지** — 카드 칸 `youngs_modulus_source`.
+
+    2026-11-28(C-000011 다시 처리, CompCore 요청): 18점 곡선이라 탄성계수를 「직접 입력」 의
+    `@declared_youngs_modulus`(재료에 적은 210.6 GPa)로 돌렸는데, 카드는 결과의 E 를 언제나
+    `measured`(묶음 카드는 `statistics`)로 적었다 — 적은 값을 잰 값이라고 말한다. `measured` 는
+    잰 값일 때 쓸 이름이다(경로마다 다르다).
+    """
+    origins = Counter(
+        _modulus_origin(result)
+        for result in results
+        if any(str(one.get("key")) == "youngs_modulus" for one in result.scalars or [])
+    )
+    if set(origins) <= {"measured"}:
+        return _ModulusSource(measured, {}, "")
+    if set(origins) == {"declared"}:
+        item = _item_of("elastic", "youngs_modulus")
+        stated = _declared(material, item)
+        row = _declared_row(material, item)
+        if stated.value is not None:
+            return _ModulusSource(
+                stated.source,
+                {"youngs_modulus_reference": str(row["reference"])}
+                if row and row.get("reference")
+                else {},
+                f"탄성계수: 처리에서 재료에 적은 값(`{DECLARED_MODULUS}`)을 넣었습니다 — "
+                f"잰 값이 아닙니다. {stated.detail}",
+            )
+        # 처리한 뒤 재료에서 그 값을 지웠다 — 어느 문서인지 더는 모르니 「직접 넣은 값」 이다.
+        return _ModulusSource(
+            "manual", {}, "탄성계수: 처리에서 재료에 적은 값을 넣었습니다 — 잰 값이 아닙니다."
+        )
+    if set(origins) == {"manual"}:
+        return _ModulusSource(
+            "manual", {}, "탄성계수: 처리에서 사람이 직접 넣은 값입니다 — 잰 값이 아닙니다."
+        )
+    counted = " · ".join(
+        f"{label} {origins[key]}건"
+        for key, label in (
+            ("measured", "잰 값"),
+            ("declared", "재료에 적은 값"),
+            ("manual", "직접 넣은 값"),
+        )
+        if origins[key]
+    )
+    return _ModulusSource(
+        "mixed",
+        {},
+        f"탄성계수: 결과 {sum(origins.values())}건 가운데 {counted}의 평균입니다 — 잰 값만의 "
+        "평균이 아닙니다.",
+    )
 
 
 @router.post("/cards/rate-dependent", response_model=PropertyCardOut, status_code=201)
@@ -2309,10 +3118,14 @@ def create_rate_card(
 
     lineage = _lineage_of_group(db, user, row)
     material = lineage.material
-    modulus, modulus_count = _mean_scalar_of_runs(db, lineage.runs, "youngs_modulus")
-    modulus_source = "statistics"
+    used, basis_warnings = _member_results(db, row, lineage.runs)
+    modulus, modulus_count = _mean_scalar_of_results(used, "youngs_modulus")
+    from_results = _modulus_source(
+        [result for _, result in used], material, measured="statistics"
+    )
+    modulus_source, modulus_extra = from_results.source, from_results.extra
     if modulus is None:
-        stated = _declared(material, "탄성계수")
+        stated = _declared(material, _item_of("elastic", "youngs_modulus"))
         modulus, modulus_source = stated.value, stated.source
     poisson = _inherit_poisson(material, payload.poisson_ratio)
     density = _inherit_density(material, lineage.samples, payload.density)
@@ -2338,9 +3151,9 @@ def create_rate_card(
         f"속도별 묶음 {len(bins)}개 · 시편 {len(lineage.runs)}건에서 만들었습니다. "
         f"`table` 은 기준 속도 {float(bins[0]['rate']):.3g} 1/s 의 곡선입니다.",
         (
-            f"탄성계수: 채택 결과 {modulus_count}건의 평균입니다."
+            f"탄성계수: 묶음이 쓴 결과 {modulus_count}건의 평균입니다."
             if modulus_source == "statistics"
-            else f"탄성계수: 재료에 적어 둔 값입니다({modulus_source})."
+            else from_results.note or f"탄성계수: 재료에 적어 둔 값입니다({modulus_source})."
         ),
         f"푸아송비: {poisson.detail}" if poisson.detail else "",
         f"밀도: {density.detail}" if density.detail else "",
@@ -2359,14 +3172,21 @@ def create_rate_card(
             "record_names": [run.record_name for run in lineage.runs],
             "group_result_id": str(row.id),
             "plugin_id": row.plugin_id,
-            "notes": [line for line in notes if line],
+            "notes": [line for line in [*notes, _unadopted_note(row)] if line],
+            "unadopted": _unadopted(row),
+            # 묶은 뒤 채택이 바뀐 구성원 · 낡은 결과(옛 치수 · 옛 원본) — 2026-11-15.
+            "warnings": [*basis_warnings, *_stale_warnings(db, used)],
             "runtime": runtime.manifest(),
         },
         blocks={
             "elastic": {
                 "values": {
                     **(
-                        {"youngs_modulus": modulus, "youngs_modulus_source": modulus_source}
+                        {
+                            "youngs_modulus": modulus,
+                            "youngs_modulus_source": modulus_source,
+                            **modulus_extra,
+                        }
                         if modulus is not None
                         else {}
                     ),
@@ -2374,12 +3194,17 @@ def create_rate_card(
                         {
                             "poisson_ratio": poisson.value,
                             "poisson_ratio_source": poisson.source,
+                            **poisson.reference_of("poisson_ratio"),
                         }
                         if poisson.value is not None
                         else {}
                     ),
                     **(
-                        {"density": density.value, "density_source": density.source}
+                        {
+                            "density": density.value,
+                            "density_source": density.source,
+                            **density.reference_of("density"),
+                        }
                         if density.value is not None
                         else {}
                     ),
@@ -2464,39 +3289,112 @@ def create_card_from_group(
             status=422,
         )
 
-    lineage = _lineage_of_group(db, user, row)
+    # **방향을 가로지르는 블록이 하나라도 있으면** 방향 검사를 면제한다. 위에서
+    # 이미 「등록된 블록인가」 를 확인했으므로 여기서는 그 선언만 읽는다.
+    crosses = any(bool(cards.block(key).meta.get("cross_orientation")) for key in blocks)
+    card_type = plugin.meta.get("card_test_type")
+    lineage = _lineage_of_group(
+        db,
+        user,
+        row,
+        mixed_orientation=crosses,
+        card_test_type=str(card_type) if card_type else None,
+    )
     material = lineage.material
-    modulus, modulus_count = _mean_scalar_of_runs(db, lineage.runs, "youngs_modulus")
-    modulus_source = "statistics"
+    used, basis_warnings = _member_results(db, row, lineage.runs)
+    modulus, modulus_count = _mean_scalar_of_results(used, "youngs_modulus")
+    from_results = _modulus_source(
+        [result for _, result in used], material, measured="statistics"
+    )
+    modulus_source, modulus_extra = from_results.source, from_results.extra
     if modulus is None:
-        stated = _declared(material, "탄성계수")
+        stated = _declared(material, _item_of("elastic", "youngs_modulus"))
         modulus, modulus_source = stated.value, stated.source
     poisson = _inherit_poisson(material, payload.poisson_ratio)
     density = _inherit_density(material, lineage.samples, payload.density)
+    # **방향을 가로지르는 카드는 탄성을 물려받지 않는다**(2026-11-15). 이방성(r값) 카드의 E 는
+    # 세 방향 시험의 평균이라 어느 방향의 물성도 아니고, Hill 덱은 탄성을 짝 카드(기준 방향 MD)
+    # 에서 받는다 — 전에는 이 블록이 있어 블록 단위 병합(`_paired`)에서 짝의 탄성이 안 쓰였고,
+    # 덱 각주는 「탄성은 짝 카드에서」 라고 적었다. 묶음이 스스로 탄성을 내면 그것은 싣는다.
+    borrow_elastic = crosses and "elastic" not in blocks
 
     notes = [
         f"「{plugin.label}」 묶음 · 시편 {len(lineage.runs)}건에서 만들었습니다.",
-        (
-            f"탄성계수: 채택 결과 {modulus_count}건의 평균입니다."
-            if modulus_source == "statistics"
-            else f"탄성계수: 재료에 적어 둔 값입니다({modulus_source})."
+        *(
+            [
+                "탄성: 방향을 가로지르는 카드라 탄성 블록을 싣지 않았습니다 — 덱을 낼 때 짝 "
+                "카드(기준 방향)의 탄성 · 경화 곡선이 쓰입니다."
+                + (
+                    " 넣은 푸아송비 · 밀도도 싣지 않았습니다(짝 카드의 값이 쓰입니다)."
+                    if payload.poisson_ratio is not None or payload.density is not None
+                    else ""
+                )
+            ]
+            if borrow_elastic
+            else [
+                (
+                    f"탄성계수: 묶음이 쓴 결과 {modulus_count}건의 평균입니다."
+                    if modulus_source == "statistics"
+                    else from_results.note
+                    or f"탄성계수: 재료에 적어 둔 값입니다({modulus_source})."
+                ),
+                f"푸아송비: {poisson.detail}" if poisson.detail else "",
+                f"밀도: {density.detail}" if density.detail else "",
+            ]
         ),
-        f"푸아송비: {poisson.detail}" if poisson.detail else "",
-        f"밀도: {density.detail}" if density.detail else "",
         *row.warnings,
     ]
     elastic_values: dict[str, Any] = {}
     if modulus is not None:
         elastic_values.update(
-            {"youngs_modulus": modulus, "youngs_modulus_source": modulus_source}
+            {
+                "youngs_modulus": modulus,
+                "youngs_modulus_source": modulus_source,
+                **modulus_extra,
+            }
         )
     if poisson.value is not None:
         elastic_values.update(
-            {"poisson_ratio": poisson.value, "poisson_ratio_source": poisson.source}
+            {
+                "poisson_ratio": poisson.value,
+                "poisson_ratio_source": poisson.source,
+                **poisson.reference_of("poisson_ratio"),
+            }
         )
     if density.value is not None:
-        elastic_values.update({"density": density.value, "density_source": density.source})
+        elastic_values.update(
+            {
+                "density": density.value,
+                "density_source": density.source,
+                **density.reference_of("density"),
+            }
+        )
 
+    # **묶음이 탄성을 내면 그 칸이 이기고, 안 낸 칸은 물려받는다**(2026-10-12). 응력완화 묶음이
+    # Prony 의 순간 탄성률을 E 로 낸다 — 점탄성 덱은 E 를 순간 값으로 읽고 gᵢ 를 그것에 곱해서,
+    # 다른 E(재료에 적어 둔 값)가 서면 장기 탄성률이 조용히 다른 배수가 된다. 전에는 블록째
+    # 갈아 끼워 푸아송비 · 밀도까지 사라졌다.
+    given_elastic = dict((blocks.get("elastic") or {}).get("values") or {})
+    if given_elastic:
+        elastic_values.update(given_elastic)
+        # **묶음이 낸 칸의 출처는 그 묶음이다**(2026-11-14, VOC 49 · 51 · 52). 전에는 값만
+        # 덮고 출처 · 근거는 앞에서 물려받은 재료 선언값의 것을 그대로 남겨, 굽힘 등가 E 가
+        # 「제품 데이터시트 등급 1」 로 찍혔다(응력완화 E0 · 폼 E 도 같은 길). 묶음이 스스로
+        # 출처를 내면 그것을 쓴다.
+        marks = ("_source", "_reference")
+        for key in [one for one in given_elastic if not one.endswith(marks)]:
+            if f"{key}_source" not in given_elastic:
+                elastic_values[f"{key}_source"] = f"group:{row.plugin_id}"
+            if f"{key}_reference" not in given_elastic:
+                elastic_values.pop(f"{key}_reference", None)
+        if "youngs_modulus" in given_elastic:
+            notes = [
+                f"탄성계수: 묶음이 낸 값입니다({plugin.label})."
+                if line.startswith("탄성계수:")
+                else line
+                for line in notes
+            ]
+        blocks = {**blocks, "elastic": {**blocks["elastic"], "values": elastic_values}}
     table_rows = list((blocks.get("table") or {}).get("rows") or [])
     item = PropertyCard(
         material_id=material.id,
@@ -2510,11 +3408,15 @@ def create_card_from_group(
             "record_names": [run.record_name for run in lineage.runs],
             "group_result_id": str(row.id),
             "plugin_id": row.plugin_id,
-            "notes": [line for line in notes if line],
+            "notes": [line for line in [*notes, _unadopted_note(row)] if line],
+            "unadopted": _unadopted(row),
+            # 묶은 뒤 채택이 바뀐 구성원 · 낡은 결과(옛 치수 · 옛 원본) — 2026-11-15.
+            "warnings": [*basis_warnings, *_stale_warnings(db, used)],
             "runtime": runtime.manifest(),
         },
-        # 확장이 낸 블록이 먼저, 탄성은 확장이 안 냈을 때만 물려받은 것으로 채운다.
-        blocks={"elastic": {"values": elastic_values}, **blocks},
+        # 확장이 낸 블록이 먼저, 탄성은 확장이 안 냈을 때만 물려받은 것으로 채운다 — 방향을
+        # 가로지르는 카드는 물려받지 않는다(짝 카드의 탄성이 쓰인다).
+        blocks=blocks if borrow_elastic else {"elastic": {"values": elastic_values}, **blocks},
         point_count=len(table_rows),
         note=payload.note,
         created_by_id=user.id,
@@ -2539,14 +3441,11 @@ def create_lve_card(
     """
     cards.load_builtin()
     _, groups = statistics_services.groups_for_material(db, user, payload.material_id)
-    group = next(
-        (
-            one
-            for one in groups
-            if one.test_type.key == payload.test_type_key
-            and one.orientation == payload.orientation
-        ),
-        None,
+    group = statistics_services.pick_group(
+        groups,
+        payload.test_type_key,
+        payload.orientation,
+        statistics_services.requested_temperature(payload),
     )
     if group is None or not group.members:
         raise NotFound(
@@ -2573,7 +3472,19 @@ def create_lve_card(
         for label, e, g in zip(labels, moduli, limits, strict=True)
         if e is None or g is None
     ]
-    modulus_values = [e for _, e, _ in kept]
+    # **값을 낸 시편만 근거다**(2026-11-17) — 전에는 카드의 시험 목록에 선형 구간을 못 내 뺀
+    # 시편까지
+    # 들어가, 덱에서 거꾸로 찾아간 사람이 쓰지 않은 시험을 근거로 읽었다(시편 수는 뺀 뒤의
+    # 수였다).
+    used = [
+        member
+        for member, e, g in zip(group.members, moduli, limits, strict=True)
+        if e is not None and g is not None
+    ]
+    material = group.material
+    poisson = _inherit_poisson(material, payload.poisson_ratio)
+    basis = _modulus_basis(db, [member.run for member in group.members], poisson)
+    modulus_values = [e * basis.factor for _, e, _ in kept]
     limit_values = [g for _, _, g in kept]
     modulus = float(np.mean(modulus_values))
     limit = float(np.mean(limit_values))
@@ -2595,14 +3506,12 @@ def create_lve_card(
         if "temperature" in raw:
             temperatures.extend(float(v) for v in raw["temperature"] if v is not None)
 
-    material = group.material
     samples = list({one.specimen.sample_id: one for one in group.members}.values())
     sample_rows = [
         one
         for one in (db.get(Sample, m.specimen.sample_id) for m in samples)
         if one is not None
     ]
-    poisson = _inherit_poisson(material, payload.poisson_ratio)
     density = _inherit_density(material, sample_rows, payload.density)
     notes = [
         (
@@ -2610,6 +3519,7 @@ def create_lve_card(
             if len(kept) > 1
             else f"시편 {kept[0][0]} 한 건의 값입니다 — 평균이 아니라 그 시편의 값입니다."
         ),
+        basis.note,
         f"{', '.join(skipped)} 은 선형 구간을 못 내 뺐습니다." if skipped else "",
         f"푸아송비: {poisson.detail}" if poisson.detail else "",
         f"밀도: {density.detail}" if density.detail else "",
@@ -2622,7 +3532,7 @@ def create_lve_card(
     thermal_rows: list[dict[str, Any]] = []
     if payload.include_declared:
         thermal_values = _thermal_block(material)
-        thermal_rows = _declared_table(material, THERMAL_COLUMNS)
+        thermal_rows = _declared_table(material, _table_items("thermal"))
         notes.append(
             "재료 기본 정보(열물성)를 함께 실었습니다."
             if thermal_values
@@ -2637,9 +3547,12 @@ def create_lve_card(
         status="draft",
         source={
             "sample_count": len(kept),
-            "test_run_ids": [str(m.run.id) for m in group.members],
-            "record_names": [m.run.record_name for m in group.members],
+            "test_run_ids": [str(m.run.id) for m in used],
+            "record_names": [m.run.record_name for m in used],
+            "temperature_k": group.temperature_k,
             "notes": [line for line in notes if line],
+            # 낡은 채택 결과(옛 치수 · 옛 원본)로 낸 값이면 그렇다고(2026-11-15).
+            "warnings": _stale_warnings(db, [(m.run, m.result) for m in used]),
             "runtime": runtime.manifest(),
             "include_declared": payload.include_declared,
         },
@@ -2653,12 +3566,17 @@ def create_lve_card(
                         {
                             "poisson_ratio": poisson.value,
                             "poisson_ratio_source": poisson.source,
+                            **poisson.reference_of("poisson_ratio"),
                         }
                         if poisson.value is not None
                         else {}
                     ),
                     **(
-                        {"density": density.value, "density_source": density.source}
+                        {
+                            "density": density.value,
+                            "density_source": density.source,
+                            **density.reference_of("density"),
+                        }
                         if density.value is not None
                         else {}
                     ),
@@ -2691,8 +3609,12 @@ def create_lve_card(
 #: 전부 푸는 사람만 볼 수 있다.
 NO_TEST = "none"
 
-#: 전역 재료(소유 부서 없음)를 가리키는 값. 같은 이유로 둔다.
-GLOBAL_OWNER = "global"
+#: 소속 부서가 없는 재료를 가리키는 값. 같은 이유로 둔다.
+#:
+#: 전에는 `global` 이었고 라벨이 「(전역)」 이었다 — 그 말을 다른 시스템이 「공식」 으로
+#: 읽어서 걷었다(ADR 0035). 낡은 북마크를 위해 `global` 도 같은 뜻으로 받는다.
+NO_OWNER = "none"
+_LEGACY_NO_OWNER = "global"
 
 
 def _cards_query(db: Session, user: User, material_id: uuid.UUID | None) -> Select[Any]:
@@ -2765,16 +3687,16 @@ def card_facets(
     for key, count in tally(base.c.owner_workspace_id):
         owners.append(
             CardFacetOut(
-                key=GLOBAL_OWNER if key is None else str(key),
-                label="(전역)" if key is None else names.get(key, "?"),
+                key=NO_OWNER if key is None else str(key),
+                label="(부서 없음)" if key is None else names.get(key, "?"),
                 count=count,
             )
         )
     return CardFacetsOut(
         statuses=sorted(statuses, key=lambda one: one.key),
         test_types=sorted(test_types, key=lambda one: (one.key == NO_TEST, one.label)),
-        # 전역이 먼저다 — 모든 부서가 쓰는 것이라 목록의 뿌리에 가깝다.
-        owners=sorted(owners, key=lambda one: (one.key != GLOBAL_OWNER, one.label)),
+        # 「부서 없음」 은 맨 뒤다 — 시험 없음과 같은 자리.
+        owners=sorted(owners, key=lambda one: (one.key == NO_OWNER, one.label)),
     )
 
 
@@ -2785,6 +3707,10 @@ def list_cards(
     test_type_key: str | None = Query(default=None),
     owner: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    asked: bool = Query(
+        default=False,
+        description="확정 요청이 와 있는 초안만(2026-10-16) — 큐가 아니라 거르기다",
+    ),
     limit: int | None = Query(default=None, le=pagination.MAX_LIMIT),
     offset: int = Query(default=0, ge=0),
     user: User = Depends(current_user),
@@ -2795,8 +3721,8 @@ def list_cards(
     **거르는 일은 서버가 한다.** 앞 50장만 받아 화면에서 거르면 뒤엣것이 없는
     카드가 된다 — 재료 목록 패널이 같은 이유로 그렇게 되어 있다.
 
-    `test_type_key=none` 은 **시험 없이 만든 카드**다(ADR 0016). `owner=global`
-    은 전역 재료의 카드다.
+    `test_type_key=none` 은 **시험 없이 만든 카드**다(ADR 0016). `owner=none`
+    은 소속 부서가 없는 재료의 카드다.
     """
     query = _cards_query(db, user, material_id)
     if status:
@@ -2804,14 +3730,18 @@ def list_cards(
     if test_type_key == NO_TEST:
         query = query.where(PropertyCard.test_type_id.is_(None))
     elif test_type_key:
-        found = db.scalar(select(TestType).where(TestType.key == test_type_key))
+        found = db.scalar(
+            select(TestType).where(
+                TestType.key == test_type_key, TestType.deleted_at.is_(None)
+            )
+        )
         # **없는 종류를 물으면 0건이다.** 필터를 무시하고 전부 주면 화면이
         # 「이 종류에 이만큼 있다」고 말하게 된다.
         query = query.where(
             PropertyCard.test_type_id == (found.id if found else None),
             PropertyCard.test_type_id.is_not(None),
         )
-    if owner == GLOBAL_OWNER:
+    if owner in (NO_OWNER, _LEGACY_NO_OWNER):
         query = query.where(Material.owner_workspace_id.is_(None))
     elif owner:
         # **손으로 고친 URL 이 500 을 내면 안 된다.** `uuid.UUID` 는 아무 문자열에나
@@ -2822,14 +3752,36 @@ def list_cards(
         except ValueError as caught:
             raise AppError(
                 "MNX-FITTING-0018",
-                f"부서 값이 '{owner}' 입니다 — 부서 id 이거나 '{GLOBAL_OWNER}' 여야 합니다.",
+                f"부서 값이 '{owner}' 입니다 — 부서 id 이거나 '{NO_OWNER}' 여야 합니다.",
                 status=422,
             ) from caught
         query = query.where(Material.owner_workspace_id == owner_id)
+    if asked:
+        # **부탁받은 초안을 모아 본다**(2026-10-16) — 자료 관리자가 알림을 하나씩 열지 않게.
+        # 상태가 아니라 거르기다(D8): 카드에 「확정 요청」 이 붙은 초안. 확정하지 않기로 했으면
+        # 코멘트로 사유를 남기고 사용 중지하면 여기서 빠진다.
+        query = query.where(
+            PropertyCard.status == "draft",
+            select(PropertyCardRemark.id)
+            .where(
+                PropertyCardRemark.card_id == PropertyCard.id,
+                PropertyCardRemark.kind == PUBLISH_REQUESTED,
+            )
+            .exists(),
+        )
     if q and (text := q.strip()):
         like = f"%{text}%"
+        # **번호로도 찾는다**(2026-10-16) — 카드 번호는 그 카드, 재료 번호는 그 재료의 카드.
+        # `C-38` · `c38` 도 같은 번호다(`codes`).
+        card_code = codes.of_kind(text, "property_card")
+        material_code = codes.of_kind(text, "material")
         query = query.where(
-            or_(Material.record_name.ilike(like), PropertyCard.label.ilike(like))
+            or_(
+                Material.record_name.ilike(like),
+                PropertyCard.label.ilike(like),
+                *([PropertyCard.code == card_code] if card_code else []),
+                *([Material.code == material_code] if material_code else []),
+            )
         )
 
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
@@ -2837,10 +3789,21 @@ def list_cards(
     rows = db.execute(
         query.order_by(PropertyCard.created_at.desc()).limit(size).offset(offset)
     ).all()
-    targets = renderers.all_renderers(db, user.home_workspace_id)
+    targets = renderers.all_renderers(db)
+    book = AccessBook(db, user).prime([card for card, _ in rows])
+    remarks = _remarks_of(db, [card.id for card, _ in rows])
     return Page(
         items=[
-            _card_out(db, card, material=material, targets=targets) for card, material in rows
+            _card_out(
+                db,
+                card,
+                material=material,
+                targets=targets,
+                access=book.of(card),
+                remarks=remarks.get(card.id, []),
+                live_origin=False,
+            )
+            for card, material in rows
         ],
         total=total,
         limit=size,
@@ -2855,7 +3818,7 @@ def get_card(
     db: Session = Depends(get_db),
 ) -> PropertyCardOut:
     item = _visible_card(db, user, card_id)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
 
 
 def _card_workspace(db: Session, item: PropertyCard) -> uuid.UUID | None:
@@ -2891,9 +3854,10 @@ def _system_out(item: UnitSystem) -> UnitSystemOut:
         label=item.label,
         declaration=item.declaration,
         # **기본은 CAE 계(mm·N·tonne)다**(2026-09-05). 화면이 그 계로 보여 주는데
-        # 덱만 SI 로 나가니 「단위가 이상하다」 가 됐다. API 인자를 안 준 옛 호출은
-        # 여전히 SI 다 — 스크립트가 전과 다른 것을 받으면 안 된다.
-        is_default=item is export.systems.MM_N_TONNE,
+        # 덱만 SI 로 나가니 「단위가 이상하다」 가 됐다. 그때는 API 인자를 안 준 옛 호출을
+        # SI 로 남겼는데, 해석 연동이 인자 없이 받아 SI 를 mm 모델에 넣을 뻔해서
+        # (2026-09-24) API 도 같은 기본이 됐다 — ADR 0036, `shared/unit_systems.DEFAULT`.
+        is_default=item.key == unit_systems.DEFAULT,
         builtin=item.builtin,
         mass=item.mass,
         length=item.length,
@@ -2902,35 +3866,14 @@ def _system_out(item: UnitSystem) -> UnitSystemOut:
     )
 
 
-def _custom_systems(db: Session) -> list[UnitSystem]:
-    """사용자가 만든 계. 읽을 때마다 유도한다 — 인수를 저장하지 않는다."""
-    return [
-        export.systems.derive(
-            row.key, row.label, mass=row.mass, length=row.length, time=row.time
-        )
-        for row in db.scalars(select(UnitSystemDef).order_by(UnitSystemDef.key))
-    ]
-
-
 def _all_systems(db: Session) -> list[UnitSystem]:
-    return [*export.SYSTEMS, *_custom_systems(db)]
+    return unit_systems.available(db)
 
 
 def _unit_system(db: Session, key: str | None) -> UnitSystem:
-    """붙박이 먼저, 그다음 사용자 계. 모르면 422 — 쓸 수 있는 것을 함께 말한다."""
-    try:
-        return export.systems.get(key)
-    except KeyError:
-        pass
-    for item in _custom_systems(db):
-        if item.key == key:
-            return item
-    known = ", ".join(one.key for one in _all_systems(db))
-    raise AppError(
-        "MNX-FITTING-0023",
-        f"모르는 단위계입니다: {key!r}. 쓸 수 있는 것: {known}",
-        status=422,
-    )
+    """붙박이 먼저, 그다음 사용자 계. **비우면 mm·N·tonne**(ADR 0036) — 계를 고르는 자리는
+    `shared/unit_systems` 하나다. 모르면 422 — 쓸 수 있는 것을 함께 말한다."""
+    return unit_systems.resolve(db, key, code="MNX-FITTING-0023")
 
 
 @router.get("/unit-systems/base-units", response_model=UnitSystemBaseUnitsOut)
@@ -3016,6 +3959,116 @@ def delete_unit_system(
     db.commit()
 
 
+def _builtin(key: str) -> export.Renderer:
+    for item in export.list_renderers():
+        if item.key == key:
+            return item
+    raise NotFound(
+        "MNX-FITTING-0041",
+        f"기본 제공 형식이 아닙니다: {key}. 해석용 물성 정의는 그 화면에서 멈추거나 지웁니다.",
+    )
+
+
+def _hold_out(db: Session, row: ExportFormatHold) -> FormatHoldOut:
+    person = db.get(User, row.held_by_id) if row.held_by_id else None
+    return FormatHoldOut(
+        reason=row.reason,
+        held_by_name=person.display_name if person else None,
+        held_at=row.held_at,
+    )
+
+
+def _builtin_out(
+    db: Session, item: export.Renderer, row: ExportFormatHold | None
+) -> BuiltinFormatOut:
+    return BuiltinFormatOut(
+        key=item.key,
+        label=item.label,
+        extension=item.extension,
+        describe=item.describe,
+        hold=_hold_out(db, row) if row is not None else None,
+    )
+
+
+@router.get("/builtin-formats", response_model=list[BuiltinFormatOut])
+def list_builtin_formats(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[BuiltinFormatOut]:
+    """기본 제공 형식 전부 — **멈춘 것도** 사연과 함께(ADR 0037).
+
+    내보내기 형식 목록(`/formats`)은 멈춘 것을 뺀다. 다시 쓰게 하려면 멈춘 것이 보이는
+    자리가 있어야 하고, 쓰는 사람도 「어제 있던 형식이 왜 없나」 를 여기서 본다.
+    """
+    del user
+    stopped = deckmap.holds(db)
+    return [_builtin_out(db, item, stopped.get(item.key)) for item in export.list_renderers()]
+
+
+@router.put("/builtin-formats/{key}/hold", response_model=BuiltinFormatOut)
+def hold_builtin_format(
+    key: str,
+    payload: FormatHoldIn,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> BuiltinFormatOut:
+    """기본 형식을 **내린다** — 시스템 관리자. 고쳐 배포할 때까지 메뉴·카드·내려받기에서
+    빠진다.
+
+    코드로 만든 형식은 화면에서 못 고친다. 틀린 것이 발견되면 배포까지 공백이 생기고, 그
+    사이 사람들은 틀린 덱을 계속 받는다 — 그 공백을 막는 자리다. 이미 내려져 있으면 사유를
+    고친다. 걸고 푼 일은 감사 기록에 남는다: 언제부터 언제까지 내려져 있었는지가 「그때 받은
+    덱을 다시 받아야 하나」 를 가른다.
+    """
+    item = _builtin(key)
+    reason = payload.reason.strip()
+    row = db.get(ExportFormatHold, key)
+    if row is None:
+        row = ExportFormatHold(key=key, reason=reason, held_by_id=user.id)
+        db.add(row)
+    else:
+        row.reason = reason
+        row.held_by_id = user.id
+        row.held_at = datetime.now(UTC)
+    audit.record(
+        db,
+        action=audit.FORMAT_HELD,
+        actor=user,
+        target_table="export_format_holds",
+        target_id=None,
+        target_label=f"{item.label} ({key})",
+        reason=reason,
+    )
+    db.commit()
+    db.refresh(row)
+    return _builtin_out(db, item, row)
+
+
+@router.delete("/builtin-formats/{key}/hold", status_code=204)
+def release_builtin_format(
+    key: str,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    """다시 쓴다 — 시스템 관리자. 고친 판이 배포된 뒤에 푼다."""
+    item = _builtin(key)
+    row = db.get(ExportFormatHold, key)
+    if row is None:
+        raise NotFound("MNX-FITTING-0042", f"사용 중단된 형식이 아닙니다: {key}")
+    audit.record(
+        db,
+        action=audit.FORMAT_RELEASED,
+        actor=user,
+        target_table="export_format_holds",
+        target_id=None,
+        target_label=f"{item.label} ({key})",
+        changes={"reason": {"before": row.reason, "after": None}},
+    )
+    db.delete(row)
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.get("/formats", response_model=list[ExportFormatOut])
 def list_formats(
     user: User = Depends(current_user),
@@ -3037,21 +4090,20 @@ def list_formats(
             extension=item.extension,
             describe=item.describe,
             requires=list(export.requires_labels(item)),
+            fixed_units=item.fixed_units.key if item.fixed_units else None,
+            verify_kit=verify.kit_for(item.key) is not None,
         )
-        for item in renderers.all_renderers(db, user.home_workspace_id)
+        for item in renderers.all_renderers(db)
     ]
 
 
-def _visible_profiles(db: Session, user: User) -> Any:
-    """내 부서 것 + 전역. **지운 것은 여기서 빠진다.**
+def _visible_profiles(db: Session) -> Any:
+    """살아 있는 정의 전부 — **전원이 전부 본다**(ADR 0035). **지운 것은 여기서 빠진다.**
 
     이 한 곳을 안 거르면 지운 정의가 내보내기 형식 목록에 그대로 뜬다 — 인풋
     프로파일이 같은 규칙, 같은 코드다.
     """
-    return select(ExportProfile).where(
-        visible_owner_clause(db, user, ExportProfile.owner_workspace_id),
-        ExportProfile.deleted_at.is_(None),
-    )
+    return select(ExportProfile).where(ExportProfile.deleted_at.is_(None))
 
 
 def _checked(definition: dict[str, Any], key: str, label: str) -> None:
@@ -3075,8 +4127,17 @@ def _checked(definition: dict[str, Any], key: str, label: str) -> None:
         raise AppError("MNX-FITTING-0025", str(exc), status=422) from exc
 
 
-def _profile_out(db: Session, item: ExportProfile) -> ExportProfileOut:
+def _profile_out(
+    db: Session,
+    item: ExportProfile,
+    access: EditAccessOut | None = None,
+    held: set[str] | None = None,
+) -> ExportProfileOut:
+    """`held` 는 사용 중단된 기본 형식 key — 목록은 한 번 읽어 넘긴다(줄마다 묻지 않게)."""
     owner = db.get(Workspace, item.owner_workspace_id) if item.owner_workspace_id else None
+    twin = deckmap.twin_of(item.key)
+    if twin is not None and held is None:
+        held = set(deckmap.holds(db))
     return ExportProfileOut(
         id=item.id,
         key=item.key,
@@ -3084,9 +4145,11 @@ def _profile_out(db: Session, item: ExportProfile) -> ExportProfileOut:
         description=item.description,
         owner_workspace_slug=owner.slug if owner else None,
         owner_workspace_name=owner.name if owner else None,
-        is_global=item.owner_workspace_id is None,
+        access=access,
         definition=item.definition,
         is_active=item.is_active,
+        twin_of=twin,
+        twin_held=twin is not None and twin in (held or set()),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -3097,9 +4160,30 @@ def list_export_profiles(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> list[ExportProfileOut]:
-    """내 부서 것 + 전역. 시스템 관리자는 전부."""
-    query = _visible_profiles(db, user).order_by(ExportProfile.key)
-    return [_profile_out(db, item) for item in db.scalars(query)]
+    """모든 부서의 것 — **전원이 전부 본다**(ADR 0035). 줄마다 고칠 수 있는지를 싣는다."""
+    query = _visible_profiles(db).order_by(ExportProfile.key)
+    items = list(db.scalars(query))
+    book = AccessBook(db, user).prime(items)
+    held = set(deckmap.holds(db))
+    return [_profile_out(db, item, book.of(item), held) for item in items]
+
+
+def _audit_export_profile(db: Session, user: User, item: ExportProfile, *, made: bool) -> None:
+    """해석용 물성 정의를 **사람이 아닌 것이** 저장했으면 남긴다(장비 파일 정의와 같은 자리).
+
+    정의는 전 부서가 쓰는 해석 파일의 모양이다. 틀리면 값이 안 나가는 게 아니라 **다른 칸에
+    나가고**, 솔버는 그것을 오류로 알려 주지 않는다 — 누가 저장했는지가 남아야 한다.
+    """
+    audit.record_by_client(
+        db,
+        action=audit.EXPORT_PROFILE_SAVED_BY_CLIENT,
+        actor=user,
+        target_table="export_profiles",
+        target_id=item.id,
+        target_label=f"{item.label} ({item.key})",
+        workspace_id=item.owner_workspace_id,
+        changes={"created": made, "is_active": item.is_active},
+    )
 
 
 @router.post("/export-profiles", response_model=ExportProfileOut, status_code=201)
@@ -3108,35 +4192,36 @@ def create_export_profile(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> ExportProfileOut:
-    """부서 관리자가 자기 부서의 해석용 물성 정의를 만든다.
+    """누구나 만든다 — 등록자가 고치고, 필요하면 부서에 편집을 준다(ADR 0035).
 
     **부서마다 쓰는 솔버가 다르다.** 그리고 같은 솔버라도 사업부마다 덱 관례가
     다르다 — 어느 키워드를 쓰는지, 표를 몇 줄로 자르는지. 그 지식은 해석을
     돌리는 사람에게 있지 시스템 관리자에게 없다.
+
+    등록 부서는 **안 보내면 내 소속**이다. 화면은 이 칸을 안 보낸다 — 전에는 그것을
+    「전역」 으로 읽어서, 부서 관리자가 만들기를 누르면 403 이 났다.
     """
-    owner_id = resolve_owner_workspace(
+    owner_id = permissions.registering_workspace(
         db,
         user,
         payload.owner_workspace_slug,
+        given="owner_workspace_slug" in payload.model_fields_set,
         what="해석용 물성 정의",
         code="MNX-FITTING-0027",
     )
-    duplicate = db.scalar(
-        select(ExportProfile).where(
-            ExportProfile.key == payload.key,
-            # **지운 것은 안 센다.** 안 거르면 지운 정의의 key 로 다시 만들 수
-            # 없으면서 화면 어디에도 그것이 없다 — 되살리는 길은 휴지통이다.
-            ExportProfile.deleted_at.is_(None),
-            ExportProfile.owner_workspace_id.is_(None)
-            if owner_id is None
-            else ExportProfile.owner_workspace_id == owner_id,
-        )
+    # **지운 것은 안 센다.** 안 거르면 지운 정의의 key 로 다시 만들 수 없으면서
+    # 화면 어디에도 그것이 없다 — 되살리는 길은 휴지통이다.
+    key = definition_keys.resolve(
+        db,
+        ExportProfile,
+        payload.key,
+        prefix="deck",
+        what="해석용 물성 정의",
+        code="MNX-FITTING-0024",
     )
-    if duplicate:
-        raise Conflict("MNX-FITTING-0024", f"이미 있는 해석용 물성 정의입니다: {payload.key}")
-    _checked(payload.definition, payload.key, payload.label)
+    _checked(payload.definition, key, payload.label)
     item = ExportProfile(
-        key=payload.key,
+        key=key,
         label=payload.label,
         description=payload.description,
         owner_workspace_id=owner_id,
@@ -3145,9 +4230,11 @@ def create_export_profile(
         created_by_id=user.id,
     )
     db.add(item)
+    db.flush()
+    _audit_export_profile(db, user, item, made=True)
     db.commit()
     db.refresh(item)
-    return _profile_out(db, item)
+    return _profile_out(db, item, access_of(db, user, item))
 
 
 @router.put("/export-profiles/{key}", response_model=ExportProfileOut)
@@ -3162,20 +4249,69 @@ def update_export_profile(
     그래서 잠그지 않는다. 정의가 틀렸다는 것을 나중에 아는 것이 정상이고, 그때
     고쳐서 다시 내보내면 된다.
     """
-    item = db.scalar(_visible_profiles(db, user).where(ExportProfile.key == key))
+    item = db.scalar(_visible_profiles(db).where(ExportProfile.key == key))
     if item is None:
         raise NotFound("MNX-FITTING-0025", f"해석용 물성 정의를 찾을 수 없습니다: {key}")
-    require_owner_edit(
-        db, user, item.owner_workspace_id, what="해석용 물성 정의", code="MNX-FITTING-0027"
-    )
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0027")
     _checked(payload.definition, key, payload.label)
     item.label = payload.label
     item.description = payload.description
     item.definition = payload.definition
-    item.is_active = payload.is_active
+    # **안 보냈으면 그대로.** 켜고 끄기는 `/active` 의 일이다 — 고치러 온 저장이 꺼 둔 정의판을
+    # 켜면 내보내기 메뉴에 같은 형식이 두 줄 선다.
+    if payload.is_active is not None:
+        item.is_active = payload.is_active
+    _audit_export_profile(db, user, item, made=False)
     db.commit()
     db.refresh(item)
-    return _profile_out(db, item)
+    return _profile_out(db, item, access_of(db, user, item))
+
+
+@router.post("/export-profiles/{key}/active", response_model=ExportProfileOut)
+def set_export_profile_active(
+    key: str,
+    payload: ExportProfileActiveRequest,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> ExportProfileOut:
+    """켜거나 끈다 — **정의는 안 건드린다.** 고칠 수 있는 사람만(ADR 0035; 정의판은 등록자가
+    없어 자료 관리자 · 시스템 관리자).
+
+    정의판은 코드판을 사용 중단했을 때 대신 켜는 것이다. 코드판이 살아 있는데 켜도 막지는
+    않는다(같은 형식을 고쳐 견줘 보려는 일이 있다) — 대신 응답의 `twin_held` 가 그것을 말하고,
+    화면이 켜기 전에 경고한다. 메뉴 전체에 걸리는 일이라 사람이 해도 남긴다.
+    """
+    item = db.scalar(_visible_profiles(db).where(ExportProfile.key == key))
+    if item is None:
+        raise NotFound("MNX-FITTING-0025", f"해석용 물성 정의를 찾을 수 없습니다: {key}")
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0027")
+    if item.is_active != payload.is_active:
+        item.is_active = payload.is_active
+        if payload.is_active:
+            audit.record(
+                db,
+                action=audit.EXPORT_PROFILE_ACTIVATED,
+                actor=user,
+                target_table="export_profiles",
+                target_id=item.id,
+                target_label=f"{item.label} ({item.key})",
+                workspace_id=item.owner_workspace_id,
+                changes={"is_active": {"before": False, "after": True}},
+            )
+        else:
+            audit.record(
+                db,
+                action=audit.EXPORT_PROFILE_DEACTIVATED,
+                actor=user,
+                target_table="export_profiles",
+                target_id=item.id,
+                target_label=f"{item.label} ({item.key})",
+                workspace_id=item.owner_workspace_id,
+                changes={"is_active": {"before": True, "after": False}},
+            )
+    db.commit()
+    db.refresh(item)
+    return _profile_out(db, item, access_of(db, user, item))
 
 
 @router.delete("/export-profiles/{key}", status_code=204)
@@ -3189,15 +4325,26 @@ def delete_export_profile(
     매달린 것을 검사하지 않는다: 해석용 물성 정의에 딸린 데이터가 없다. 지우면 그 솔버로
     못 낼 뿐이고, 이미 나간 덱은 파일이라 그대로다.
     """
-    item = db.scalar(_visible_profiles(db, user).where(ExportProfile.key == key))
+    item = db.scalar(_visible_profiles(db).where(ExportProfile.key == key))
     if item is None:
         raise NotFound("MNX-FITTING-0025", f"해석용 물성 정의를 찾을 수 없습니다: {key}")
-    require_owner_edit(
-        db, user, item.owner_workspace_id, what="해석용 물성 정의", code="MNX-FITTING-0027"
-    )
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0027")
     item.deleted_at = datetime.now(UTC)
     db.commit()
     return Response(status_code=204)
+
+
+@router.get("/export-profiles/grammar", response_model=DeckGrammarOut)
+def deck_grammar(user: User = Depends(current_user)) -> DeckGrammarOut:
+    """해석용 물성 정의의 **문법.** 정본은 `matcore/export/template.py` 의 설명이다 — 그것을
+    그대로 낸다(여기 따로 적으면 문법을 넓힐 때 한쪽만 고쳐진다). AI 가 정의를 지을 때
+    읽는다."""
+    doc = template.__doc__ or ""
+    start = doc.find("## 문법")
+    return DeckGrammarOut(
+        grammar=doc[start:].strip() if start >= 0 else doc.strip(),
+        formats=sorted(template.FORMATS),
+    )
 
 
 @router.post("/export-profiles/scan", response_model=DeckScanOut)
@@ -3269,7 +4416,9 @@ def preview_deck(
     )
 
 
-def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
+def _deck_for_card(
+    db: Session, user: User, card_id: uuid.UUID, with_card: uuid.UUID | None = None
+) -> export.Deck:
     """카드 하나를 덱으로 — 이름·근거 줄까지 붙여서.
 
     **내려받기와 미리보기가 같은 덱을 봐야 한다.** 다르면 미리보기가 「이렇게
@@ -3279,6 +4428,16 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
     item = _visible_card(db, user, card_id)
     material = db.get(Material, item.material_id)
     test_type = db.get(TestType, item.test_type_id) if item.test_type_id else None
+    cards.load_builtin()
+    # **짝과 낼 때 방향을 가로지르는 카드의 탄성은 안 싣는다**(2026-11-15). 이방성(r값) 카드에
+    # 묶음이 물려준 탄성은 세 방향 시험의 평균이다 — 블록 단위 병합에서 그것이 이겨 짝 카드
+    # (MD)의 탄성이 안 쓰였다. 그 전에 만든 카드(탄성이 실린 것)도 여기서 바로잡힌다.
+    blocks = dict(item.blocks or {})
+    dropped_elastic = (
+        with_card is not None and _crosses_orientation(blocks) and "elastic" in blocks
+    )
+    if dropped_elastic:
+        blocks.pop("elastic")
 
     # 솔버 덱의 이름은 재료 이름에서 만든다. 카드 이름은 한국어일 때가 많고,
     # 그러면 이름이 통째로 사라진다.
@@ -3290,8 +4449,7 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
         for part in (material.record_name if material else item.label, item.orientation)
         if part
     )
-    cards.load_builtin()
-    elastic = cards.values_of(item.blocks.get("elastic"))
+    elastic = cards.values_of(blocks.get("elastic"))
     hardening = cards.values_of(item.blocks.get("hardening"))
     hyper = cards.values_of(item.blocks.get("hyperelastic"))
     table = cards.values_of(item.blocks.get("table"))
@@ -3318,7 +4476,12 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
             if item.source.get("sample_count") == 1
             else f"시편 {item.source.get('sample_count', '?')}개의 대표 곡선에서 만들었습니다."
         ),
-        f"카드 {item.id} ({STATUS_NOTES.get(item.status, item.status)})",
+        # 번호를 앞에 — 덱을 받은 사람이 「C-000038 카드」 라고 되물을 수 있게(2026-10-16).
+        f"카드 {item.code} · {item.id} ({STATUS_NOTES.get(item.status, item.status)})",
+        # **재료 번호와 근거 시험 코드**(2026-11-17) — 「이 시험들에서 잰 값」 의 「이
+        # 시험들」 이 덱 안에 있어야 덱만 받은 사람이 되짚는다(HWAX 연결: 덱 값의 출처를
+        # 거꾸로 못 찾았다).
+        lineage.header_line(lineage.card_origin(db, item)),
     ]
     # **네킹을 안 잘랐다는 사실은 덱까지 따라가야 한다.** 소성 표만 봐서는
     # 구별할 방법이 없다 — 점이 나란히 있을 뿐이다.
@@ -3326,8 +4489,16 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
         line
         for line in item.source.get("notes", [])
         # 합성 소성 표라는 사실도 덱까지 따라가야 한다 — 표만 봐서는 실측과
-        # 구별이 안 된다(점이 나란히 있을 뿐이다).
-        if str(line).startswith(("네킹을 안 자른", "합성"))
+        # 구별이 안 된다(점이 나란히 있을 뿐이다). 미채택 결과로 만든 카드도 그렇다(VOC 49).
+        if str(line).startswith(("네킹을 안 자른", "합성", "미채택 결과로"))
+    )
+    # **실측이 아닌 곡선의 시험**(2026-11-17, ADR 0096) — 덱만 받은 사람이
+    # 「이 시험들에서 잰 값」 을 실측으로 읽는다. **지금의 시험 출처로** 짓는다(2026-11-28) —
+    # 카드에 찍어 둔 경고는 만들 때의 것이라, 곡선 점검을 보고 출처를 고친 뒤에도 덱에 안 섰고
+    # DMA 온도 카드는 찍어 둔 경고 자체가 없었다.
+    provenance.extend(
+        f"{curve_origins.LABEL}: {run.record_name} — {curve_origins.warning(run.curve_origin)}"
+        for run in _unmeasured_runs(db, item)
     )
     # 값마다 어디서 왔는지 한 줄씩. 없는 값은 애초에 카드에 없다.
     thermal = cards.values_of(item.blocks.get("thermal"))
@@ -3345,8 +4516,46 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
         # **근거 문서까지 낸다.** 「사람이 적은 값」 만으로는 어느 핸드북 몇
         # 판인지 알 수 없고, 값이 의심스러울 때 확인할 길이 없다.
         reference = values.get(f"{key}_reference")
-        provenance.append(f"{label}: {origin}{f' — {reference}' if reference else ''}")
+        # 상온이 아닌 한 점의 E 면 **몇 도의 값인지** 덱 머리말에도(2026-11-15) — 각주는 점검 ·
+        # 미리보기에만 나가서, 덱만 받은 사람은 그 E 를 상온 값으로 읽었다.
+        kelvin = values.get(f"{key}_temperature") if key == "youngs_modulus" else None
+        at = (
+            f" · {kelvin - 273.15:.0f} °C 의 값(상온 아님)"
+            if isinstance(kelvin, int | float) and not isinstance(kelvin, bool)
+            else ""
+        )
+        provenance.append(f"{label}: {origin}{at}{f' — {reference}' if reference else ''}")
+    # 전기 · 광학 블록(ADR 0052) — 칸 이름은 블록 선언에서 읽는다. **어느 주파수 · 파장의
+    # 값인지**도 함께 — 1 MHz 의 Dk 를 10 GHz 해석에 쓰는지 덱만 보고 알 수 있어야 한다.
+    for block_key in ("electrical", "optical"):
+        found = cards.values_of(item.blocks.get(block_key))
+        for slot in cards.block(block_key).produces:
+            origin = _origin(str(found.get(f"{slot.key}_source", "")))
+            if found.get(slot.key) is None or not origin:
+                continue
+            reference = found.get(f"{slot.key}_reference")
+            at = _condition_text(found, slot.key)
+            provenance.append(
+                f"{slot.label}: {origin}{at}{f' — {reference}' if reference else ''}"
+            )
 
+    # **점탄성의 잰 시간 범위 · 순간 탄성률 외삽**(2026-11-14, VOC 52) — 응력완화 Prony 의 E₀
+    # 는 첫 측정 앞을 외삽한 값이다. 덱의 순간 탄성률로 그대로 들어가므로 덱에 적는다.
+    viscous = cards.values_of(item.blocks.get("viscoelastic"))
+    earliest, latest = viscous.get("time_min_s"), viscous.get("time_max_s")
+    if isinstance(earliest, int | float) and isinstance(latest, int | float):
+        provenance.append(
+            f"점탄성: 시간 {earliest:.3g} ~ {latest:.3g} s 에서 잰 값 — 그 밖은 외삽"
+        )
+        ratio = viscous.get("instantaneous_ratio")
+        if (
+            isinstance(ratio, int | float)
+            and ratio > card_viscoelastic.INSTANTANEOUS_RATIO_WARN
+        ):
+            provenance.append(
+                f"순간 탄성률: t = {earliest:.3g} s 까지만 측정 — 그 앞은 외삽"
+                f"(E0 / E(t_min) = x{ratio:.2f})"
+            )
     if table.get("source") == "외삽":
         # **덱만 받은 사람이 알아야 한다.** 어디까지가 시험이고 어디부터가 식인지
         # 표만 봐서는 구별이 안 된다 — 점이 나란히 있을 뿐이다.
@@ -3366,7 +4575,8 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
             f"{float(hyper.get('strain_max', 0.0)):.5g} "
             f"(그 밖은 검증되지 않았습니다)"
         )
-        provenance.append(hyperelastic.UNIAXIAL_ONLY)
+        # 어느 모드 하나로 맞췄는지(인장 · 압축) — 그 밖의 모드는 이 계수가 보장하지 않는다.
+        provenance.append(hyperelastic.only_note(hyper.get("mode")))
     if hardening.get("label"):
         # **경화식은 덱에 안 들어간다.** 표로 나간다. 그래도 어떤 식으로 봤는지는
         # 적어 둔다 — 이 표가 어디까지 검증된 것인지가 거기에 있다.
@@ -3381,7 +4591,105 @@ def _deck_for_card(db: Session, user: User, card_id: uuid.UUID) -> export.Deck:
     # 문헌과 같은 1~4 척도, 카드가 자기 근거에서 산출한다.
     provenance.extend(card_tiers.summary_lines(item))
 
-    return _deck(item, name=export.sanitize_name(base), provenance=tuple(provenance))
+    # **한글만 있는 이름은 재료 번호로, 원래 이름은 머리말에**(2026-11-14, VOC 47) — 전에는
+    # 모두 「MATERIAL」 이 되어 원래 이름이 사라지고 파일 이름이 겹쳤다.
+    name = export.sanitize_name(base, fallback=material.code if material else "MATERIAL")
+    note = export.renamed_note(base, name)
+    if note:
+        provenance.insert(0, note)
+    if dropped_elastic:
+        provenance.append(
+            "탄성: 이 카드의 탄성(방향을 가로지른 시험들의 값)은 싣지 않았습니다 — 짝 카드의 "
+            "탄성을 씁니다."
+        )
+    deck = _deck(item, name=name, provenance=tuple(provenance), blocks=blocks)
+    return deck if with_card is None else _paired(db, user, item, deck, with_card)
+
+
+def _crosses_orientation(blocks: dict[str, Any]) -> bool:
+    """방향을 가로지르는 블록(`meta["cross_orientation"]`)이 있는 카드인가 — 이방성(r값) 등."""
+    known = {spec.key: spec for spec in cards.list_blocks()}
+    return any(
+        bool(known[key].meta.get("cross_orientation")) for key in blocks if key in known
+    )
+
+
+def _paired(
+    db: Session, user: User, item: PropertyCard, deck: export.Deck, with_card: uuid.UUID
+) -> export.Deck:
+    """**짝 카드**의 블록으로 이 카드에 없는 자리를 채운다(ADR 0037, 2026-09-27).
+
+    이방성(r값) 카드에는 방향이 없고 r 셋만 있다(ADR 0034). Hill 재료는 거기에 **기준
+    방향의 경화 곡선과 탄성**이 한 재료 카드에 함께 들어가야 한다(*MAT_036 · LAW43) —
+    그것은 MD 카드에 있다. 카드를 합쳐 새 카드를 만들면 같은 곡선이 두 카드에 생기므로,
+    내보낼 때만 합친다.
+
+    **이 카드의 블록이 이긴다** — 짝은 빈자리만 채운다. **같은 재료만** — 다른 재료의
+    곡선에 이 재료의 r 을 얹으면 덱은 돌고 재료는 어느 쪽도 아니다.
+    """
+    if with_card == item.id:
+        raise AppError(
+            "MNX-FITTING-0040",
+            "짝 카드로 자기 자신을 골랐습니다 — 다른 카드를 고르세요.",
+            status=422,
+        )
+    other = _visible_card(db, user, with_card)
+    if other.material_id != item.material_id:
+        raise AppError(
+            "MNX-FITTING-0040",
+            "짝 카드는 같은 재료의 카드여야 합니다 — 다른 재료의 곡선에 이 재료의 값을 "
+            "얹으면 덱은 돌고 재료는 어느 쪽도 아니게 됩니다.",
+            status=422,
+        )
+    companion = _deck_for_card(db, user, with_card)
+    borrowed = sorted(set(companion.blocks) - set(deck.blocks))
+    label = other.label + (f" ({other.orientation})" if other.orientation else "")
+    return replace(
+        deck,
+        blocks={**companion.blocks, **deck.blocks},
+        provenance=(
+            *deck.provenance,
+            f"짝 카드 {label} — 이 카드에 없는 {', '.join(borrowed) or '(없음)'} 을 "
+            f"거기서 가져왔습니다:",
+            *(f"  {line}" for line in companion.provenance),
+        ),
+    )
+
+
+def _with_choices(deck: export.Deck, fail_from_elongation: bool) -> export.Deck:
+    """내보낼 때 고른 것을 덱에 싣는다(`Deck.options`). **내려받기와 미리보기가 같은 함수를
+    지난다** — 미리 본 덱과 받은 덱이 갈리면 사람은 미리 본 것을 믿는다."""
+    if not fail_from_elongation:
+        return deck
+    return replace(deck, options={**deck.options, export.FAIL_FROM_ELONGATION: True})
+
+
+@router.get("/cards/{card_id}/paired-formats", response_model=PairedFormatsOut)
+def paired_formats(
+    card_id: uuid.UUID,
+    with_card: uuid.UUID = Query(description="짝 카드. 같은 재료의 카드만."),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> PairedFormatsOut:
+    """짝 카드와 합치면 **새로 낼 수 있게 되는 형식** — 내려받기를 누르기 전에 말한다.
+
+    카드 목록의 `available_formats` 는 카드 혼자의 판정이다. 이방성 카드는 혼자서는 Hill
+    형식을 못 내므로, 짝을 고른 뒤의 판정을 따로 준다 — 판정은 렌더와 같은 규칙
+    (`missing_for`)이다.
+    """
+    cards.load_builtin()
+    alone = _deck_for_card(db, user, card_id)
+    paired = _deck_for_card(db, user, card_id, with_card)
+    targets = renderers.all_renderers(db)
+    before = {one.key for one in targets if not export.missing_for(alone, one)}
+    return PairedFormatsOut(
+        available_formats=[
+            one.key
+            for one in targets
+            if one.key not in before and not export.missing_for(paired, one)
+        ],
+        borrowed_blocks=sorted(set(paired.blocks) - set(alone.blocks)),
+    )
 
 
 @router.post("/cards/bundle")
@@ -3405,7 +4713,7 @@ def export_bundle(
     적는다** — 덱 안 주석은 파일을 열어야 보이고, 안 여는 사람이 있다.
     """
     try:
-        target = renderers.renderer_for(db, user.home_workspace_id, payload.format)
+        target = renderers.renderer_for(db, payload.format)
     except export.ExportError as exc:
         raise AppError("MNX-FITTING-0009", str(exc), status=422) from exc
     system = _unit_system(db, payload.units)
@@ -3417,6 +4725,7 @@ def export_bundle(
         items.append(
             bundle.BundleCard(
                 card_id=str(card.id),
+                code=card.code,
                 label=card.label,
                 material=material.record_name if material else "?",
                 status=card.status,
@@ -3452,12 +4761,30 @@ def export_bundle(
 def export_card(
     card_id: uuid.UUID,
     format: str = Query(default="json"),
-    units: str = Query(default="si", description="덱의 단위계. 기본은 SI."),
+    units: str = Query(
+        default=unit_systems.DEFAULT,
+        description="덱의 단위계. 기본은 mm·N·tonne(ADR 0036) — SI 는 `si`.",
+    ),
     mid: int | None = Query(
         default=None,
         ge=1,
         le=export.MAX_SOLVER_ID,
         description="덱 안의 재료 번호. 비우면 카드 id 에서 만든 수.",
+    ),
+    with_card: uuid.UUID | None = Query(
+        default=None,
+        description=(
+            "짝 카드 — 이 카드에 없는 블록을 채운다. 같은 재료의 카드만. 이방성(r값) "
+            "카드에 MD 카드의 경화 곡선·탄성을 붙여 Hill 재료를 낼 때 쓴다."
+        ),
+    ),
+    fail_from_elongation: bool = Query(
+        default=False,
+        description=(
+            "파단 연신율로 추정한 파단 변형률 ln(1+A) 를 파단 칸(LS-DYNA FAIL · Radioss "
+            "Eps_p_max)에 넣는다(ADR 0059 후속). 기본은 덱 주석으로만 적는다 — 켜면 그 "
+            "변형률에서 요소가 지워진다."
+        ),
     ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
@@ -3484,12 +4811,14 @@ def export_card(
     어느 쪽이 어느 계인지 파일을 열어야 알게 되고, 그때 안 열어 보는 사람이
     생긴다.
     """
-    deck = _deck_for_card(db, user, card_id)
+    deck = _with_choices(_deck_for_card(db, user, card_id, with_card), fail_from_elongation)
     if mid is not None:
         deck = replace(deck, solver_id=mid)
     system = _unit_system(db, units)
     try:
-        target = renderers.renderer_for(db, user.home_workspace_id, format)
+        target = renderers.renderer_for(db, format)
+        # **형식이 단위를 정했으면 그 계다** — 파일 이름이 내용과 같은 계를 말해야 한다.
+        system = export.effective_system(target, system)
         rendered = export.render(target, deck, system)
     except export.ExportError as exc:
         raise AppError("MNX-FITTING-0009", str(exc), status=422) from exc
@@ -3509,41 +4838,180 @@ def export_card(
     )
 
 
-#: 덱 안에서 숫자로 읽힐 수 있는 글자. 붙어 있는 고정폭 필드를 갈라 보려고
-#: 덩어리째 잡은 다음 안에서 다시 잘라 본다.
-_TOKEN_RUN = re.compile(r"[0-9.eEdD+-]+")
-_NUMBER_ONLY = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][-+]?\d+)?$")
+#: 계보에 싣는 블록 — 값마다 출처(`*_source`)를 드는 것들.
+_LINEAGE_BLOCKS = ("elastic", "thermal", "electrical", "optical")
 
 
-def _appears(text: str, value: float) -> bool:
-    """이 숫자가 덱에 **그대로 적혀 있나.**
+def _card_lineage(db: Session, user: User, card: PropertyCard) -> CardLineageOut:
+    """카드 하나의 계보 — 덱 머리 각주와 같은 출처 문구(`_origin`)를 값마다."""
+    cards.load_builtin()
+    made = lineage.describe(db, card)
+    origin = made["origin"]
+    test_type = db.get(TestType, card.test_type_id) if card.test_type_id else None
+    values: list[LineageValueOut] = []
+    for block_key in _LINEAGE_BLOCKS:
+        found = cards.values_of((card.blocks or {}).get(block_key))
+        if not found:
+            continue
+        for slot in cards.block(block_key).produces:
+            number = found.get(slot.key)
+            source = str(found.get(f"{slot.key}_source") or "")
+            if not isinstance(number, int | float) or isinstance(number, bool) or not source:
+                continue
+            reference = found.get(f"{slot.key}_reference")
+            values.append(
+                LineageValueOut(
+                    block=block_key,
+                    key=slot.key,
+                    label=slot.label,
+                    value_si=float(number),
+                    si_unit=slot.si_unit,
+                    origin=_origin(source) or source,
+                    source=source,
+                    reference=str(reference) if reference else None,
+                )
+            )
+    return CardLineageOut(
+        card_id=card.id,
+        card_code=card.code,
+        card_status=card.status,
+        label=card.label,
+        test_type=test_type.key if test_type else None,
+        orientation=card.orientation,
+        default_mid=export.solver_id_from(str(card.id)),
+        material_id=origin.material_id,
+        material_code=origin.material_code,
+        material_name=origin.material_name,
+        test_runs=[LineageRunOut(**one) for one in made["runs"]],
+        sample_count=made["sample_count"],
+        declared_only=made["declared_only"],
+        basis=made["basis"],
+        values=values,
+    )
 
-    ## 왜 `scan` 을 안 쓰나 (실측 2026-09-10)
 
-    `export.scan` 은 **예제 덱을 보고 칸 폭을 추측하는** 도구다. 우리 LS-DYNA
-    MAT 줄처럼 숫자가 구분자 없이 붙어 있고 그 모양의 줄이 하나뿐이면 폭을 못
-    정하고, 그러면 `17.8500E-092.0500E+05` 를 `1.785e-91` · `5e+50` 로 쪼갠다 —
-    **읽기는 읽었는데 값이 전부 엉터리**가 된다. 그 추측 위에서 검사하면 검사가
-    거짓말을 한다.
+@router.get("/cards/{card_id}/lineage", response_model=CardLineageOut)
+def card_lineage(
+    card_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CardLineageOut:
+    """카드의 **계보** — 재료 · 근거 시험(채택 결과) · 그 밖의 근거 · 값마다 출처(2026-11-17).
 
-    그래서 여기서는 구조를 읽지 않는다. 숫자 덩어리를 잡아 **그 안의 모든
-    조각**을 그대로 숫자로 읽어 보고, 찾는 값과 같은 것이 하나라도 있으면 있는
-    것으로 본다. 칸이 어디서 갈리는지 몰라도 되고, 형식이 늘어도 안 고친다.
+    덱의 MID 는 카드 id 를 줄인 해시라 거꾸로 셀 수 없다. 덱 머리에 「카드 C-… · <id>」 가
+    있으니 그 카드로 여기를 부르거나, 덱 글자를 통째로 `POST /fitting/decks/lineage` 에 준다.
     """
-    for run in _TOKEN_RUN.finditer(text):
-        chunk = run.group()
-        for start in range(len(chunk)):
-            for end in range(start + 1, len(chunk) + 1):
-                piece = chunk[start:end]
-                if not _NUMBER_ONLY.match(piece):
-                    continue
-                try:
-                    got = float(piece.replace("d", "e").replace("D", "e"))
-                except ValueError:
-                    continue
-                if abs(got - value) <= abs(value) * scan.TOLERANCE:
-                    return True
-    return False
+    return _card_lineage(db, user, _visible_card(db, user, card_id))
+
+
+@router.post("/decks/lineage", response_model=DeckLineageOut)
+def deck_lineage(
+    payload: DeckLineageIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> DeckLineageOut:
+    """덱 글자 → 재료마다 계보. **읽기만 한다** — 덱을 저장하지 않는다.
+
+    MatNexus 가 낸 덱은 재료마다 머리 주석에 카드(`카드 C-… · <id>`) · 문헌 재료(`문헌
+    카탈로그: … · <id>`)를 적는다. LS-DYNA 면 그 주석을 바로 뒤 `*MAT` 카드의 MID 에 묶는다.
+    손으로 고쳐 주석이 빠진 재료는 MID 만 오고 `note` 가 그렇다고 말한다.
+    """
+    items: list[DeckLineageItemOut] = []
+    for found in lineage.deck_sources(payload.deck):
+        if payload.mid is not None and found.mid != payload.mid:
+            continue
+        item = DeckLineageItemOut(
+            mid=found.mid,
+            keyword=found.keyword,
+            catalog_material_id=found.catalog_material_id,
+            catalog_material_name=found.catalog_material_name,
+        )
+        if found.card_id is not None:
+            try:
+                item.card = _card_lineage(db, user, _visible_card(db, user, found.card_id))
+            except AppError:
+                item.note = (
+                    f"카드 {found.card_code} 를 볼 수 없습니다 — "
+                    "지워졌거나 볼 권한이 없습니다."
+                )
+        elif found.catalog_material_id is None:
+            item.note = (
+                "머리 주석에 출처가 없습니다 — MatNexus 가 낸 덱이 아니거나 주석이 "
+                "지워졌습니다."
+            )
+        items.append(item)
+    return DeckLineageOut(materials=items)
+
+
+@router.get("/cards/{card_id}/export/verify")
+def export_card_verify(
+    card_id: uuid.UUID,
+    format: str = Query(..., description="키트가 있는 형식 — `GET /formats` 의 `verify_kit`."),
+    with_card: uuid.UUID | None = Query(
+        default=None, description="짝 카드 — 내보내기와 같다."
+    ),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """1요소 검증 모델(ZIP) — 이 카드의 재료 덱을 1요소 인장 모델에 끼우고 기대 응답을 함께
+    낸다(`matcore.export.verify`, 2026-10-12).
+
+    **늘 mm·N·tonne · 재료 번호 1** — 틀의 모델이 그 계의 1 mm 정육면체다(명시 솔버가 준정적인
+    시간 척도). 내보내기에서 고른 계 · 번호와 상관없이 같은 모델이 나오고, README 가 그렇게
+    말한다. 파단 칸은 켜지 않는다 — 요소 하나로 파단은 검증되지 않는다.
+    """
+    deck = _with_choices(_deck_for_card(db, user, card_id, with_card), False)
+    try:
+        target = renderers.renderer_for(db, format)
+        if verify.kit_for(target.key) is None:
+            raise export.ExportError(
+                f"'{target.label}' 은 검증 모델이 아직 없습니다 — 탄소성 · 초탄성 인장 형식"
+                "(여섯 솔버)만 있습니다."
+            )
+        rendered = export.render(target, replace(deck, solver_id=1), MM_N_TONNE)
+        kit = verify.build(target.key, target.label, deck, rendered.text, rendered.notes)
+    except export.ExportError as exc:
+        raise AppError("MNX-FITTING-0009", str(exc), status=422) from exc
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in kit.files.items():
+            archive.writestr(name, data)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{deck.name}{target.suffix}_verify_mm_n_tonne.zip"'
+            )
+        },
+    )
+
+
+def _last_point_written(
+    draw: Callable[[export.Deck], export.Rendered],
+    deck: export.Deck,
+    text: str,
+    unstable: set[int],
+) -> bool:
+    """표의 **마지막 점**을 1 % 올려 다시 그렸을 때 덱이 바뀌나(2026-11-14, VOC 46).
+
+    올리는 쪽이라 단조 증가 검사를 안 건드린다. 그릴 때마다 바뀌는 줄(`unstable`)은 빼고 본다.
+    """
+    payload = dict(deck.blocks["table"])
+    rows = [dict(one) for one in payload.get("rows") or []]
+    for key in ("plastic_strain", "true_stress"):
+        value = rows[-1].get(key)
+        if isinstance(value, int | float) and value:
+            rows[-1][key] = float(value) * 1.01
+    try:
+        moved = draw(replace(deck, blocks={**deck.blocks, "table": {**payload, "rows": rows}}))
+    except export.ExportError:
+        return False
+    before = [line for index, line in enumerate(text.splitlines()) if index not in unstable]
+    after = [
+        line for index, line in enumerate(moved.text.splitlines()) if index not in unstable
+    ]
+    return before != after
 
 
 def _deck_known(moved: export.Deck) -> dict[str, float]:
@@ -3558,6 +5026,150 @@ def _deck_known(moved: export.Deck) -> dict[str, float]:
             if isinstance(value, int | float) and not isinstance(value, bool):
                 known[f"{block}.{name}"] = float(value)
     return known
+
+
+#: 칸 배치 미리보기에 싣는 덱의 줄 수 — 속도별 · 온도별 표가 수천 줄이 될 수 있다.
+LAYOUT_LINES = 1500
+
+
+@router.get("/cards/{card_id}/export/layout", response_model=DeckLayoutOut)
+def card_deck_layout(
+    card_id: uuid.UUID,
+    format: str = Query(),
+    units: str = Query(default=unit_systems.DEFAULT),
+    with_card: uuid.UUID | None = Query(default=None),
+    fail_from_elongation: bool = Query(
+        default=False,
+        description=(
+            "파단 연신율로 추정한 파단 변형률 ln(1+A) 를 파단 칸(LS-DYNA FAIL · Radioss "
+            "Eps_p_max)에 넣는다(ADR 0059 후속). 기본은 덱 주석으로만 적는다 — 켜면 그 "
+            "변형률에서 요소가 지워진다."
+        ),
+    ),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> DeckLayoutOut:
+    """덱을 **내려받기 전에** 보인다 — 어느 줄 몇째 칸에 카드의 어느 값이 가나(2026-10-04).
+
+    「내보내기」 가 누르자마자 파일을 받던 것을, 형식을 고르면 이 배치와 덱 미리보기가 서고
+    그 뒤에 받게 바꿨다. 고정폭 칸이 하나 밀리면 솔버는 다른 값을 **조용히** 읽는다 — 사람이
+    받기 전에 「탄성계수가 저 칸으로 가는구나」 를 볼 수 있어야 한다.
+
+    자리는 값을 하나씩 흔들어 다시 그려서 짚는다(`matcore.export.layout`) — 코드판이든
+    정의판이든 **실제로 내려받을 덱 그대로**다. 덱 · 그리기는 내려받기(`export_card`)와 한 벌.
+    """
+    plain = _deck_for_card(db, user, card_id, with_card)
+    deck = _with_choices(plain, fail_from_elongation)
+    system = _unit_system(db, units)
+    try:
+        target = renderers.renderer_for(db, format)
+        system = export.effective_system(target, system)
+        base = export.render(target, deck, system)
+        # 흔들어 다시 그리는 것은 자리만 본다 — 각주(접은 표 점검)는 위 `base` 가 든다.
+        located = export_layout.locate(
+            lambda one: export.render(target, one, system, check_folds=False), deck
+        )
+    except export.ExportError as exc:
+        return DeckLayoutOut(ok=False, format=format, units=system.key, error=str(exc))
+    # **고를 수 있나는 그려 보고 정한다** — 켜고 끈 덱의 글자가 다르면 그 형식에 파단 칸이 있고
+    # 카드에 연신율이 있다. 형식 이름을 적어 두면 정의판 · 새 형식이 빠진다.
+    try:
+        other = export.render(
+            target,
+            _with_choices(plain, not fail_from_elongation),
+            system,
+            check_folds=False,
+        )
+        fail_option = other.text != base.text
+    except export.ExportError:
+        fail_option = False
+
+    lines = base.text.splitlines()
+    shown = lines[:LAYOUT_LINES]
+    moved = export.to_system(deck, system)
+
+    by_line: dict[int, list[tuple[int, int, str]]] = {}
+    for one in located.placed:
+        for span in one.spans:
+            by_line.setdefault(span.line, []).append(
+                (span.start, span.end, f"{one.block}.{one.key}")
+            )
+
+    def label_of(block: str, key: str, column: bool) -> tuple[str, str, str | None]:
+        rows = moved.rows(block)
+        return export_layout.describe(block, key, rows[0] if column and rows else None)
+
+    values: list[DeckLayoutValueOut] = []
+    for one in located.placed:
+        name = f"{one.block}.{one.key}"
+        block_label, label, si_unit = label_of(one.block, one.key, one.column)
+        unit: str | None = None
+        if si_unit:
+            try:
+                unit = system.symbol(si_unit)
+            except KeyError:
+                unit = si_unit
+        rows = moved.rows(one.block) if one.column else []
+        raw = (
+            next((row.get(one.key) for row in rows if row.get(one.key) is not None), None)
+            if one.column
+            else moved.values(one.block).get(one.key)
+        )
+        values.append(
+            DeckLayoutValueOut(
+                name=name,
+                block=one.block,
+                key=one.key,
+                block_label=block_label,
+                label=label,
+                column=one.column,
+                unit=unit,
+                value=float(raw) if isinstance(raw, int | float) else None,
+                rows=len(rows),
+                spans=[
+                    DeckLayoutSpanOut(
+                        line=span.line,
+                        start=span.start,
+                        end=span.end,
+                        shared_with=sorted(
+                            {
+                                other
+                                for start, end, other in by_line.get(span.line, [])
+                                if other != name and start < span.end and span.start < end
+                            }
+                        ),
+                    )
+                    for span in one.spans
+                    if span.line < LAYOUT_LINES
+                ],
+            )
+        )
+
+    def skipped(block: str, key: str, column: bool, reason: str | None = None) -> Any:
+        block_label, label, _ = label_of(block, key, column)
+        return DeckLayoutSkippedOut(
+            name=f"{block}.{key}",
+            block_label=block_label,
+            label=label,
+            column=column,
+            reason=reason,
+        )
+
+    return DeckLayoutOut(
+        ok=True,
+        format=format,
+        units=system.key,
+        filename=f"{deck.name}{target.suffix}_{system.key}.{target.extension}",
+        text="\n".join(shown),
+        line_count=len(lines),
+        truncated=len(lines) > LAYOUT_LINES,
+        values=values,
+        unused=[skipped(*one) for one in located.unused],
+        failed=[skipped(*one) for one in located.failed],
+        notes=list(base.notes),
+        fail_option=fail_option,
+        fail_from_elongation=fail_from_elongation,
+    )
 
 
 @router.post("/cards/{card_id}/export/check", response_model=DeckCheckOut)
@@ -3583,19 +5195,26 @@ def check_card_deck(
         표          점 수가 카드 표와 같나
         기대값       `expect` 를 주면 사람이 아는 값과 카드를 대조한다
 
-    값 대조는 덱을 **다시 읽어서** 한다(`scan`). 렌더러가 쓴 글자를 도로 파싱하므로,
-    고정폭 칸이 넘쳐 이웃과 붙었으면 그 숫자가 카드 값과 안 맞아 여기서 걸린다 —
-    눈으로는 거의 못 잡는 자리다.
+    값 대조는 **값을 흔들어** 한다(2026-11-14) — 카드 값을 조금 바꿔 다시 그렸을 때 덱이
+    바뀌면 그 값이 실린 것이다. 글자를 숫자로 되읽던 때는 부분 문자열이 우연히 맞아 실리지 않은
+    값이 「찾음」 이 됐다(VOC 46 · 47).
 
     ## 각주를 함께 낸다
 
     네킹·첫 점·합성 같은 경고는 **검사 결과와 함께 읽어야 한다.** 검사가 다
     통과해도 그 덱을 그대로 쓰면 안 되는 경우가 있다.
     """
-    deck = _deck_for_card(db, user, card_id)
+    # **내려받기와 같은 덱을 점검한다**(2026-11-14, VOC 42) — 짝 카드 · 파단 칸 선택까지.
+    # 전에는 고를 칸이 없어 짝으로 합쳐 낸 덱은 점검할 길이 없었다.
+    deck = _with_choices(
+        _deck_for_card(db, user, card_id, payload.with_card), payload.fail_from_elongation
+    )
     system = _unit_system(db, payload.units)
     try:
-        target = renderers.renderer_for(db, user.home_workspace_id, payload.format)
+        target = renderers.renderer_for(db, payload.format)
+        # 값 대조(`to_system` 아래)도 덱과 같은 계로 해야 한다 — SI 로 나간 덱을 mm 숫자로
+        # 찾으면 하나도 못 찾는다.
+        system = export.effective_system(target, system)
         rendered = export.render(target, deck, system)
     except export.ExportError as exc:
         # **못 나온 것도 검사 결과다.** 예외로 끝내면 무엇을 보려 했는지가 사라지고,
@@ -3615,42 +5234,53 @@ def check_card_deck(
 
     moved = export.to_system(deck, system)
     known = _deck_known(moved)
-    named = {name: value for name, value in known.items() if _appears(rendered.text, value)}
+
+    # **값을 흔들어 판정한다**(2026-11-14, VOC 46 · 47). 전에는 숫자 덩어리의 **모든 부분
+    # 문자열**을 숫자로 읽어 찾는 값과 같으면 「있음」 으로 봤다 — 0.5 가 「1.52E-03」 의
+    # 「.5」 로도 잡혀 실리지 않은 값 76건이 「찾음」 이 됐고, 표에 총변형률을 쓰는 Nastran ·
+    # OptiStruct 는 소성변형률을 못 찾아 「잘렸다」 고 했다. 카드 값을 조금 흔들어 덱을 다시
+    # 그리고 글자가 바뀌면 실린 것이다 — 칸 배치 미리보기와 같은
+    # 판정(`export_layout.locate`)이라 형식이 어떤 축 · 단위 · 칸 폭으로 쓰든 맞고, 형식이
+    # 늘어도 고칠 데가 없다.
+    def draw(one: export.Deck) -> export.Rendered:
+        return export.render(target, one, system, check_folds=False)
+
+    located = export_layout.locate(draw, deck)
+    loaded = [one for one in located.placed if not one.column]
+    columns = [f"{one.block}.{one.key}" for one in located.placed if one.column]
+    named = {
+        name: known[name]
+        for name in (f"{one.block}.{one.key}" for one in loaded)
+        if name in known
+    }
+    listed = sorted({*named, *columns})
 
     # **덱에 안 실리는 값도 있다.** 카드는 열물성까지 들고 있는데 *MAT_024 는 그것을
     # 안 쓴다 — 안 실린 것을 「빠졌다」 고 하면 이 검사가 늘 실패하고, 그러면 아무도
-    # 안 본다. 그래서 **몇 개가 그대로 있었나**를 말하고, 하나도 없으면 실패로 본다.
+    # 안 본다. 그래서 **몇 개가 실렸나**를 말하고, 하나도 없으면 실패로 본다 — 빈 파일이
+    # 「통과」 로 나가던 자리다(VOC 47, ADS · PowerSI).
     checks.append(
         DeckCheckItemOut(
             name="값",
-            ok=bool(named),
+            ok=bool(listed),
             detail=(
-                f"카드 값 {len(named)}개가 이 계({system.key})의 숫자로 덱에 "
-                f"그대로 있습니다({', '.join(sorted(named)[:5])}"
-                f"{' 외' if len(named) > 5 else ''})."
-                if named
+                f"카드 값 {len(listed)}개가 덱에 실렸습니다 — 흔들면 덱이 바뀝니다"
+                f"({', '.join(listed[:5])}{' 외' if len(listed) > 5 else ''})."
+                if listed
                 else (
-                    f"덱에서 카드 값을 하나도 못 찾았습니다. 이 계({system.key})로 "
-                    f"환산한 수가 덱에 없습니다 — 환산이 어긋났거나 엉뚱한 카드입니다."
+                    "카드 값이 하나도 덱에 안 실렸습니다 — 어느 값을 흔들어도 덱이 "
+                    "그대로입니다. 이 형식이 이 카드의 블록을 읽지 않거나 엉뚱한 카드입니다."
                 )
             ),
         )
     )
 
-    # **잘렸는지는 끝점으로 본다.** 줄 수를 세면 형식마다 규칙을 알아야 하는데,
-    # 표의 마지막 점이 덱에 있으면 끝까지 실린 것이다.
+    # **잘렸는지는 끝점으로 본다.** 표의 마지막 점을 흔들어 덱이 바뀌면 끝까지 실린 것이다 —
+    # 형식이 그 점을 소성변형률로 적든 총변형률로 적든 같다. 표를 안 싣는 형식(탄성만)은
+    # 묻지 않는다.
     rows = moved.rows("table")
-    if rows:
-        last = rows[-1]
-        # **카드 표의 열 이름을 쓴다.** 처리 프레임의 이름(`strain_true_plastic`)이
-        # 아니다 — 카드는 블록 규약의 이름으로 담는다(ADR 0012). 섞으면 조용히
-        # 아무것도 못 찾고 「잘렸다」 고 말한다.
-        pair = [
-            value
-            for value in (last.get("plastic_strain"), last.get("true_stress"))
-            if isinstance(value, int | float)
-        ]
-        whole = bool(pair) and all(_appears(rendered.text, float(one)) for one in pair)
+    if rows and any(one.block == "table" and one.column for one in located.placed):
+        whole = _last_point_written(draw, deck, rendered.text, set(located.unstable))
         checks.append(
             DeckCheckItemOut(
                 name="표",
@@ -3714,10 +5344,22 @@ def check_card_deck(
         # **경고는 두 군데서 온다.** 내보내며 한 말(`rendered.notes` — 첫 점·표
         # 정리)과 카드가 이미 들고 있던 것(네킹·합성)이다. 검사만 보고 「다
         # 통과했으니 쓰면 된다」 로 읽지 않도록 함께 낸다.
-        notes=[
-            *(one for one in deck.provenance if one.startswith(("네킹을 안 자른", "합성"))),
-            *rendered.notes,
-        ],
+        # **짝 카드의 경고도** — 짝 덱의 근거 줄은 두 칸 들여 쓰여(`_paired`) 그대로는
+        # 거르기에 안 걸렸다(2026-11-14 검토). 이방성 카드에 MD 카드의 경화 표를 붙이면 정작 그
+        # 표의 네킹 · 합성 경고가 점검에서 빠졌다. 미채택 결과로 만든 카드(VOC 49)도 같이
+        # 알린다. 두 카드가 같은 경고를 들면 한 줄로(`dict.fromkeys` — 차례는 그대로).
+        notes=list(
+            dict.fromkeys(
+                [
+                    *(
+                        one.strip()
+                        for one in deck.provenance
+                        if one.lstrip().startswith(("네킹을 안 자른", "합성", "미채택 결과로"))
+                    ),
+                    *rendered.notes,
+                ]
+            )
+        ),
     )
 
 
@@ -3751,13 +5393,14 @@ def update_card(
             status=409,
         )
 
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0039")
     data = payload.model_dump(exclude_unset=True)
     for field in ("label", "note"):
         if field in data:
             setattr(item, field, data[field])
     db.commit()
     db.refresh(item)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
 
 
 @router.get("/resample-methods", response_model=list[ResampleMethodOut])
@@ -3776,13 +5419,14 @@ def publish(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> PropertyCardOut:
-    """초안을 확정한다. **부서 관리자만**(D12).
+    """초안을 확정한다. **자료 관리자만**(ADR 0035 — D12 의 「부서 관리자」 를 사람 역할로).
 
     올린 뒤에는 값을 바꿀 수 없다 — 그 값으로 해석이 돌았을 수 있다. 고치려면
     사용 중지하고(`deprecated`) 새 카드를 만든다.
 
     **리뷰 큐는 없다**(D8). 상태만 두고, 절차는 운영 규칙이 보인 뒤에 만든다 —
-    절차를 먼저 만들면 그 절차가 일을 정의해 버린다.
+    절차를 먼저 만들면 그 절차가 일을 정의해 버린다. 부탁하는 길(`request_publish`)은
+    알림과 코멘트일 뿐 큐가 아니다 — 부탁이 없어도 확정할 수 있다.
     """
     item = _visible_card(db, user, card_id)
     _require_publisher(db, user, item)
@@ -3804,31 +5448,292 @@ def publish(
         workspace_id=_card_workspace(db, item),
         changes={"status": {"before": "draft", "after": "published"}},
     )
+    _notify_ai_card(db, user, item, "확정했습니다")
+    _notify_answer(db, user, item, "확정됐습니다")
     db.commit()
     db.refresh(item)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
+
+
+def _notify_ai_card(db: Session, user: User, item: PropertyCard, verb: str) -> None:
+    """**AI · 외부 프로그램이 카드 상태를 바꿨으면 자료 관리자에게 알린다**(2026-10-15).
+
+    ADR 0061 의 남은 위험 — AI 가 확인 없이 확정해도 서버는 못 막는다. 막지 못하면 적어도
+    **바로 안다**. 토큰 주인에게도 간다(제 AI 가 한 일이다). 화면에서 한 것은 알리지 않는다.
+    """
+    client = get_client()
+    if not client:
+        return
+    material = db.get(Material, item.material_id)
+    steward_notice.notify_stewards(
+        db,
+        event_kind=steward_notice.AI_CONFIRMED,
+        key=f"ai-card:{item.id}:{verb}:{datetime.now(UTC).isoformat()}",
+        title=f"{steward_notice.client_label(client)} 가 카드를 {verb} — {_named(item)}",
+        body=(
+            f"{user.display_name} 님의 토큰으로 · 재료 "
+            f"{material.record_name if material else '(알 수 없음)'}"
+        ),
+        link=f"/materials/{item.material_id}?tab=cards",
+    )
 
 
 def _require_publisher(db: Session, user: User, item: PropertyCard) -> None:
-    """**확정은 부서 관리자만**(D12). 전역 재료는 시스템 관리자만.
+    """**확정은 자료 관리자만**(ADR 0035 D4 — D12 의 「부서 관리자」 를 사람 역할로).
 
     카드를 만드는 것은 누구나 할 수 있다 — 만드는 것은 초안이고, 초안은 아직
-    아무 해석에도 안 들어간다. 확정만 막는다.
+    아무 해석에도 안 들어간다. 확정만 막는다. 확정된 카드는 **다른 시스템으로 넘어가는
+    공식 물성**이라(ADR 0035 D3) 검토의 뜻이 있고, 그래서 등록자가 스스로 하지 않는다.
+
+    전에는 재료 소속 부서의 관리자였다 — 누가 확정할 수 있는지가 재료의 소속에 숨어
+    있어서, 막힌 사람은 누구에게 부탁해야 할지 몰랐다.
     """
-    if user.is_system_admin:
-        return
-    material = db.get(Material, item.material_id)
-    if material is None:
-        raise NotFound("MNX-MATERIALS-0001", "재료를 찾을 수 없습니다.")
-    if material.owner_workspace_id is None:
-        raise Forbidden(
-            "MNX-FITTING-0006",
-            "전역 재료의 물성은 시스템 관리자만 확정할 수 있습니다.",
+    permissions.require_steward(
+        user, code="MNX-FITTING-0006", what="카드 확정·내리기·되살리기"
+    )
+
+
+#: 카드 코멘트의 종류 — 확정 요청.
+PUBLISH_REQUESTED = REMARK_PUBLISH_REQUESTED
+
+#: 같은 카드의 확정 요청을 다시 받기까지. 거듭 누르면 자료 관리자의 수신함이 같은 말로 찬다.
+PUBLISH_ASK_COOLDOWN = timedelta(hours=24)
+
+
+@router.post("/cards/{card_id}/request-publish", response_model=PublishAskOut)
+def request_publish(
+    card_id: uuid.UUID,
+    payload: PublishAskIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> PublishAskOut:
+    """초안의 확정을 자료 관리자에게 **부탁한다**(2026-10-15).
+
+    확정은 자료 관리자만 한다(ADR 0035). 그런데 부탁할 길이 없어서 초안을 만든 사람은
+    누구에게 말해야 할지 몰랐고, 자료 관리자는 홈의 숫자로만 대기 카드를 봤다.
+
+    **큐는 여전히 두지 않는다**(D8). 부탁은 상태가 아니라 자료 관리자에게 가는 알림과 카드에
+    붙는 코멘트 한 줄(`publish_requested`)이다 — 카드는 초안 그대로이고 확정하는 길도 그대로다.
+    코멘트로 남기는 이유: 누가 언제 부탁했는지가 카드를 보는 사람에게 보여야 하고, 같은 부탁을
+    하루 안에 다시 받지 않는 근거가 된다(알림의 중복 막기는 마지막 키 하나만 본다 — 사이에 다른
+    요청이 끼면 다시 간다).
+
+    고칠 수 있는 사람만 부탁한다 — 남의 초안을 아무나 「확정해 달라」 고 올리면 자료 관리자는
+    누구의 뜻인지 모른다.
+    """
+    item = _visible_card(db, user, card_id)
+    if item.status != "draft":
+        raise AppError("MNX-FITTING-0047", "초안만 확정을 요청할 수 있습니다.", status=409)
+    # 부탁은 카드를 고치는 일이 아니다 — 「남의 자료를 고쳤다」 기록을 안 남긴다.
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0039", note=False)
+    last = db.scalar(
+        select(PropertyCardRemark.created_at)
+        .where(
+            PropertyCardRemark.card_id == item.id,
+            PropertyCardRemark.kind == PUBLISH_REQUESTED,
         )
-    workspace = db.get(Workspace, material.owner_workspace_id)
-    if workspace is None:
-        raise NotFound("MNX-FITTING-0006", "재료의 소속 부서를 찾을 수 없습니다.")
-    permissions.require_manager(db, workspace=workspace, user=user)
+        .order_by(PropertyCardRemark.created_at.desc())
+        .limit(1)
+    )
+    if last is not None and datetime.now(UTC) - last < PUBLISH_ASK_COOLDOWN:
+        raise AppError(
+            "MNX-FITTING-0048",
+            "이 카드는 하루 안에 이미 확정을 요청했습니다 — 카드 코멘트에서 확인하세요.",
+            status=409,
+        )
+
+    note = (payload.note or "").strip() or None
+    client = get_client()
+    db.add(
+        PropertyCardRemark(
+            card_id=item.id,
+            kind=PUBLISH_REQUESTED,
+            message="자료 관리자에게 확정을 요청했습니다",
+            comment=note,
+            created_by_id=user.id,
+            payload=_via(client),
+        )
+    )
+    audit.record_by_client(
+        db,
+        action=audit.CARD_PUBLISH_REQUESTED_BY_CLIENT,
+        actor=user,
+        target_table="property_cards",
+        target_id=item.id,
+        target_label=_named(item),
+        workspace_id=_card_workspace(db, item),
+        changes={"note": note},
+    )
+    about = _about(db, user, item) + (
+        f" · {steward_notice.client_label(client)} 경유" if client else ""
+    )
+    notified = steward_notice.notify_stewards(
+        db,
+        event_kind=steward_notice.REVIEW_REQUESTED,
+        key=f"publish-request:{item.id}:{datetime.now(UTC).date().isoformat()}",
+        title=f"카드 확정 요청 — {_named(item)}",
+        body=f"{about}\n{note}" if note else about,
+        link=f"/materials/{item.material_id}?tab=cards",
+        exclude=user.id,
+    )
+    db.commit()
+    db.refresh(item)
+    return PublishAskOut(
+        notified=notified, card=_card_out(db, item, access=access_of(db, user, item))
+    )
+
+
+#: 카드 코멘트의 종류 — 사람이 남긴 말(2026-10-16).
+COMMENT = REMARK_COMMENT
+
+
+def _named(item: PropertyCard) -> str:
+    """알림 제목의 카드 — 번호와 이름. 같은 재료에 「인장 MD」 가 여러 장이라 이름만으로는
+    어느 카드인지 모른다."""
+    return f"{item.code} {item.label}"
+
+
+def _requesters(db: Session, item: PropertyCard) -> list[uuid.UUID]:
+    """이 카드의 확정을 부탁한 사람들(오래된 부탁부터, 겹치면 한 번)."""
+    rows = db.scalars(
+        select(PropertyCardRemark.created_by_id)
+        .where(
+            PropertyCardRemark.card_id == item.id,
+            PropertyCardRemark.kind == PUBLISH_REQUESTED,
+            PropertyCardRemark.created_by_id.is_not(None),
+        )
+        .order_by(PropertyCardRemark.created_at)
+    )
+    return [one for one in dict.fromkeys(rows) if one is not None]
+
+
+def _about(db: Session, user: User, item: PropertyCard) -> str:
+    material = db.get(Material, item.material_id)
+    return (
+        f"{user.display_name} 님 · 재료 {material.record_name if material else '(알 수 없음)'}"
+    )
+
+
+def _notify_answer(db: Session, user: User, item: PropertyCard, verb: str) -> None:
+    """**확정을 부탁한 사람에게 답을 알린다**(2026-10-16).
+
+    부탁은 한 방향이었다 — 부탁한 사람은 확정됐는지 알려면 카드를 다시 열어 봐야 했다.
+    한 사람이 여러 번 부탁했어도 한 통이다. 답한 사람 자신에게는 안 보낸다. 되살린 뒤 다시
+    확정하면 앞서 부탁한 사람도 받는다 — 같은 카드를 부탁했던 사람이다.
+    """
+    people = [one for one in _requesters(db, item) if one != user.id]
+    if not people:
+        return
+    steward_notice.notify(
+        db,
+        people,
+        event_kind=steward_notice.REVIEW_ANSWERED,
+        key=f"card-answer:{item.id}:{verb}:{datetime.now(UTC).isoformat()}",
+        title=f"요청한 카드가 {verb} — {_named(item)}",
+        body=_about(db, user, item),
+        link=f"/materials/{item.material_id}?tab=cards",
+    )
+
+
+@router.post("/cards/{card_id}/remarks", response_model=CardRemarkOut, status_code=201)
+def add_card_remark(
+    card_id: uuid.UUID,
+    payload: CardRemarkIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CardRemarkOut:
+    """카드에 **코멘트를 남긴다**(2026-10-16) — 볼 수 있는 사람 누구나, 확정 카드에도.
+
+    전에는 코멘트를 서버만 적었다(근거 시험이 옮겨졌을 때 · 확정 요청). 카드에는 「반려」
+    상태가 없어서(D8) 자료 관리자가 확정하지 않을 때 **그 사유를 남길 자리가 없었다** —
+    부탁한 사람은 왜 초안으로 남아 있는지 몰랐다. 검토 의견 · 보완 요청도 같은 자리다.
+
+    카드를 고치는 일이 아니다 — 값 · 근거는 그대로이고 말만 붙는다(불변과 가변을 섞지 않는다).
+    그래서 고칠 권한을 묻지 않는다. 카드를 만든 사람과 확정을 부탁한 사람에게 알린다.
+    """
+    item = _visible_card(db, user, card_id)
+    text = payload.comment.strip()
+    if not text:
+        raise AppError("MNX-FITTING-0049", "코멘트가 비었습니다.", status=422)
+    remark = PropertyCardRemark(
+        card_id=item.id,
+        kind=COMMENT,
+        message="코멘트",
+        comment=text,
+        created_by_id=user.id,
+        payload=_via(get_client()),
+    )
+    db.add(remark)
+    db.flush()
+    audit.record_by_client(
+        db,
+        action=audit.CARD_REMARKED_BY_CLIENT,
+        actor=user,
+        target_table="property_cards",
+        target_id=item.id,
+        target_label=_named(item),
+        workspace_id=_card_workspace(db, item),
+        changes={"remark_id": str(remark.id), "comment": text},
+    )
+    people = [
+        one
+        for one in [item.created_by_id, *_requesters(db, item)]
+        if one is not None and one != user.id
+    ]
+    if people:
+        steward_notice.notify(
+            db,
+            people,
+            event_kind=steward_notice.REVIEW_ANSWERED,
+            key=f"card-remark:{remark.id}",
+            title=f"{user.display_name} 님이 카드에 코멘트를 남겼습니다 — {_named(item)}",
+            body=(f"({_via_label(remark.payload)} 경유) " if remark.payload else "")
+            + (text if len(text) <= 300 else text[:299] + "…"),
+            link=f"/materials/{item.material_id}?tab=cards",
+        )
+    db.commit()
+    db.refresh(remark)
+    return CardRemarkOut(
+        id=remark.id,
+        kind=remark.kind,
+        message=remark.message,
+        comment=remark.comment,
+        created_by_id=remark.created_by_id,
+        created_by_name=user.display_name,
+        via=_via_label(remark.payload),
+        created_at=remark.created_at,
+    )
+
+
+@router.delete("/cards/{card_id}/remarks/{remark_id}", status_code=204)
+def remove_card_remark(
+    card_id: uuid.UUID,
+    remark_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """**사람이 남긴 코멘트만** 지운다 — 남긴 사람이나 자료 관리자가(2026-10-16).
+
+    서버가 적은 것(근거 시험이 옮겨짐 · 확정 요청)은 지우지 않는다 — 카드를 보는 사람이 알아야
+    하는 사실이고, 확정 요청은 하루 한 번을 막는 근거다.
+    """
+    item = _visible_card(db, user, card_id)
+    remark = db.get(PropertyCardRemark, remark_id)
+    if remark is None or remark.card_id != item.id:
+        raise NotFound("MNX-FITTING-0050", "코멘트를 찾을 수 없습니다.")
+    if remark.kind != COMMENT:
+        raise AppError(
+            "MNX-FITTING-0051",
+            "서버가 남긴 기록(근거 이동 · 확정 요청)은 지울 수 없습니다.",
+            status=409,
+        )
+    if remark.created_by_id != user.id and not permissions.is_data_steward(user):
+        raise Forbidden(
+            "MNX-FITTING-0052", "남긴 사람이나 자료 관리자만 코멘트를 지울 수 있습니다."
+        )
+    db.delete(remark)
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.post("/cards/{card_id}/restore", response_model=PropertyCardOut)
@@ -3837,7 +5742,7 @@ def restore(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> PropertyCardOut:
-    """사용 중지한 카드를 **초안으로** 되살린다. 부서 관리자만.
+    """사용 중지한 카드를 **초안으로** 되살린다. 자료 관리자만(ADR 0035).
 
     ## 왜 초안까지만인가
 
@@ -3873,9 +5778,10 @@ def restore(
         workspace_id=_card_workspace(db, item),
         changes={"status": {"before": "deprecated", "after": "draft"}},
     )
+    _notify_ai_card(db, user, item, "초안으로 되살렸습니다")
     db.commit()
     db.refresh(item)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
 
 
 @router.post("/cards/{card_id}/deprecate", response_model=PropertyCardOut)
@@ -3895,6 +5801,9 @@ def deprecate(
         # 올린 사람과 같은 권한으로만 내린다. 확정된 값을 아무나 무를 수 있으면
         # 확정에 권한을 둔 뜻이 없다.
         _require_publisher(db, user, item)
+    else:
+        # 초안을 내리는 것은 초안을 고치는 일이다.
+        permissions.require_edit(db, user, item, code="MNX-FITTING-0039")
     before = item.status
     item.status = "deprecated"
     audit.record(
@@ -3907,9 +5816,11 @@ def deprecate(
         workspace_id=_card_workspace(db, item),
         changes={"status": {"before": before, "after": "deprecated"}},
     )
+    _notify_ai_card(db, user, item, "사용 중지했습니다")
+    _notify_answer(db, user, item, "사용 중지됐습니다")
     db.commit()
     db.refresh(item)
-    return _card_out(db, item, workspace_id=user.home_workspace_id)
+    return _card_out(db, item, access=access_of(db, user, item))
 
 
 @router.delete("/cards/{card_id}", status_code=204)
@@ -3927,6 +5838,7 @@ def remove_card(
             "이 값으로 해석이 돌았을 수 있습니다.",
             status=409,
         )
+    permissions.require_edit(db, user, item, code="MNX-FITTING-0039")
     # **지워도 기록은 남는다.** 대상에 외래키를 안 건 이유가 이것이다 — 카드가
     # 사라져도 "그 카드가 있었고 누가 지웠다" 는 남아야 한다.
     audit.record(
@@ -3970,24 +5882,79 @@ def _cards_for_material(db: Session, user: User, material_id: uuid.UUID) -> list
     return rows
 
 
+@dataclass(frozen=True)
+class _Picked:
+    card: PropertyCard
+    deck: export.Deck
+    target: export.Renderer
+    fallback: deck_fallback.Kind | None
+
+
 def _pick_card_deck(
     db: Session,
     user: User,
     cards_: list[PropertyCard],
     targets: Sequence[export.Renderer],
     mid: int,
-) -> tuple[export.Deck, export.Renderer] | tuple[None, str]:
-    """카드 중 **그 형식으로 나오는 첫 것**. 없으면 첫 카드에 무엇이 빠졌는지."""
+    *,
+    adjust: Callable[[export.Deck], export.Deck] = lambda deck: deck,
+    server_chose: bool = False,
+    reject_fallback: bool = False,
+) -> _Picked | str:
+    """카드 중 **그 형식으로 나오는 첫 것**. 없으면 첫 카드에 무엇이 빠졌는지(글자).
+
+    `adjust` 는 판정 전에 덱을 고치는 손이다(받은 덱의 ro · e · pr — 밀도가 없던 카드가 그
+    값으로 선다). `reject_fallback` 이면 소성 없이 나가는 짝은 건너뛴다 — 다른 카드에 소성 표가
+    있으면 그것을 고른다.
+    """
+    fallen: _Picked | None = None
     for item in cards_:
-        deck = replace(_deck_for_card(db, user, item.id), solver_id=mid)
+        deck = adjust(replace(_deck_for_card(db, user, item.id), solver_id=mid))
         for target in targets:
-            if not export.missing_for(deck, target):
-                return deck, target
+            if export.missing_for(deck, target):
+                continue
+            kind = deck_fallback.kind(target, deck, server_chose=server_chose)
+            if kind is not None and reject_fallback:
+                fallen = fallen or _Picked(item, deck, target, kind)
+                continue
+            return _Picked(item, deck, target, kind)
     if not cards_:
-        return None, "카드가 없는 재료입니다 — 문헌 재료면 catalog_material_id 로 주세요."
-    first = replace(_deck_for_card(db, user, cards_[0].id), solver_id=mid)
-    return None, "카드로 낼 수 있는 형식이 없습니다 — " + "; ".join(
+        return "카드가 없는 재료입니다 — 문헌 재료면 catalog_material_id 로 주세요."
+    if fallen is not None:
+        return (
+            f"소성 표가 없어 뺐습니다(on_missing_yield=reject) — 카드 {fallen.card.code} 는 "
+            f"{fallen.target.label} 로만 나옵니다"
+            + (
+                "(항복 없이 인장강도를 평탄부로 지은 합성 표)"
+                if fallen.fallback == "yield_from_uts"
+                else ""
+            )
+            + ". 그대로 받으려면 on_missing_yield=elastic."
+        )
+    first = adjust(replace(_deck_for_card(db, user, cards_[0].id), solver_id=mid))
+    return "카드로 낼 수 있는 형식이 없습니다 — " + "; ".join(
         export.missing_for(first, targets[0])
+    )
+
+
+def _fallback_why(
+    kind: deck_fallback.Kind, target: export.Renderer, *, literature: bool, missing: str = ""
+) -> str:
+    """대체 보고 한 줄 — 무엇 대신 무엇으로 나갔고, 어떻게 하면 소성까지 나오나."""
+    if kind == "yield_from_uts":
+        return (
+            "항복강도가 없어 인장강도를 소성 평탄부로 둔 완전소성 합성 표로 냈습니다"
+            f"({target.label}) — 소성 개시를 과대평가합니다."
+        )
+    if literature:
+        return (
+            f"문헌 줄이라 탄성 형식({target.label})으로 냈습니다 — 소성 표가 없습니다. "
+            "문헌 곡선 · 스칼라로 소성까지 내려면 「곡선 합성」(synthesize)을 켜세요."
+        )
+    return (
+        f"소성 표가 없어 탄성 형식({target.label})으로 냈습니다"
+        + (f" — 소성 형식에 빠진 것: {missing}" if missing else "")
+        + "."
     )
 
 
@@ -4010,7 +5977,7 @@ def deck_readiness(
         db,
         material_id=material_id,
         decks=decks,
-        renderers=renderers.all_renderers(db, user.home_workspace_id),
+        renderers=renderers.all_renderers(db),
     )
     return DeckReadinessOut.model_validate(made, from_attributes=True)
 
@@ -4027,36 +5994,35 @@ def build_bom_deck(
     부품은 해석에서 갑자기 없는 재료다. MID 는 파일 안에서 유일해야 한다.
     """
     cards.load_builtin()  # 블록 단위 선언 — 없으면 mm 계가 SI 숫자로 나간다(실측)
-    if payload.lit_format not in litdeck.FORMATS:
-        raise AppError(
-            "MNX-FITTING-0031",
-            f"문헌 재료에 쓸 수 없는 형식입니다: {payload.lit_format}. "
-            f"있는 것: {', '.join(litdeck.FORMATS)}",
-            status=422,
-        )
-    try:
-        system = export.systems.get(payload.units)
-    except KeyError:
-        raise AppError(
-            "MNX-FITTING-0032", f"모르는 단위계입니다: {payload.units}", status=422
-        ) from None
+    # 사용자 계도 받는다 — 전에는 붙박이만 찾아서 사용자 계면 「모르는 단위계」 였다.
+    system = unit_systems.resolve(db, payload.units, code="MNX-FITTING-0032")
 
     # 솔버 — 한 파일은 한 솔버다. 요청이 형식을 주면 그것, 아니면 LS-DYNA 안에서 카드마다.
+    # 형식은 **카드 내보내기와 같은 목록**(코드판 + 해석용 물성 정의)에서 찾는다 — 멈춘
+    # 형식은 그 목록에 없다.
     if payload.format is not None:
-        if payload.format == "json":
-            raise AppError("MNX-FITTING-0038", "json 은 합칠 수 없는 형식입니다.", status=422)
         try:
-            chosen = renderers.renderer_for(db, user.home_workspace_id, payload.format)
+            chosen = renderers.renderer_for(db, payload.format)
         except export.ExportError as exc:
             raise AppError("MNX-FITTING-0038", str(exc), status=422) from exc
+        if "json" in chosen.media_type:
+            raise AppError("MNX-FITTING-0038", "json 은 합칠 수 없는 형식입니다.", status=422)
         card_targets: list[export.Renderer] = [chosen]
     else:
-        card_targets = [
-            renderers.renderer_for(db, user.home_workspace_id, key)
-            for key in _BOM_CARD_FORMATS
-        ]
-    family = litdeck.format_family(card_targets[0].key)
+        try:
+            card_targets = [renderers.renderer_for(db, key) for key in _BOM_CARD_FORMATS]
+        except export.ExportError as exc:
+            raise AppError("MNX-FITTING-0038", str(exc), status=422) from exc
+    family = litdeck.solver_of(card_targets[0])
     extension = card_targets[0].extension
+    # **한 파일은 한 계다.** 형식이 단위를 정해 두었으면(AEDT · ANSYS 전기 …) 그 계로 —
+    # 파일 이름도 그 계를 말한다.
+    system = export.effective_system(card_targets[0], system)
+
+    # 문헌 줄의 형식 — 주면 그것(문헌이 채울 수 있고 같은 솔버), 안 주면 이 솔버의 기본.
+    # 문헌 값은 사내 물성 매핑을 거쳐 실린다(`shared/literature_material`).
+    lit_target = _bom_literature_format(db, payload.lit_format, family)
+    curve_target = _bom_curve_format(db, card_targets, family)
 
     seen: set[int] = set()
     for row in payload.rows:
@@ -4077,28 +6043,80 @@ def build_bom_deck(
     rendered: list[str] = []
     skipped: list[BomDeckSkippedOut] = []
     notes: list[str] = []
+    out_rows: list[BomDeckRowOut] = []
+    fallbacks: list[BomDeckFallbackOut] = []
     card_count = 0
     literature_count = 0
     synthetic_count = 0
+    measured_curve_count = 0
+    digitized_curve_count = 0
+    reject = payload.on_missing_yield == "reject"
+
+    # **받은 덱의 값을 지킨다**(keep_deck_values, 2026-11-17) — 같은 MID 의 ro · e · pr 은 그
+    # 덱의 것.
+    base: dyna_base.BaseDeck | None = None
+    if payload.keep_deck_values:
+        if family != "dyna":
+            raise AppError(
+                "MNX-FITTING-0055",
+                f"받은 덱의 값을 지키는 것은 LS-DYNA 덱만 됩니다 — 이 파일은 {family} 입니다.",
+                status=422,
+            )
+        if not payload.base_deck:
+            raise AppError(
+                "MNX-FITTING-0055",
+                "keep_deck_values 를 켰으면 base_deck 에 받는 쪽 덱(재료 카드)을 주세요.",
+                status=422,
+            )
+        base = dyna_base.read(payload.base_deck)
+        if base.skipped:
+            notes.append(
+                "받은 덱에서 칸 차례를 몰라 값을 안 읽은 재료 카드: " + ", ".join(base.skipped)
+            )
+    kept_by_mid: dict[int, dyna_base.Kept] = {}
+
+    def adjust_for(mid: int) -> Callable[[export.Deck], export.Deck]:
+        """그 MID 의 받은 덱 값을 넣는 손 — 없으면 그대로."""
+        found = base.materials.get(mid) if base is not None else None
+        if found is None:
+            return lambda deck: deck
+
+        def apply(deck: export.Deck) -> export.Deck:
+            made = dyna_base.keep(deck, found, system)
+            kept_by_mid[mid] = made
+            return made.deck
+
+        return apply
+
+    def skip(row: BomDeckRowIn, why: str, **known: Any) -> None:
+        skipped.append(BomDeckSkippedOut(mid=row.mid, name=row.name, why=why))
+        out_rows.append(
+            BomDeckRowOut(mid=row.mid, name=row.name, status="skipped", why=why, **known)
+        )
+
     for row in payload.rows:
         # 줄마다 다른 형식 — 같은 솔버 안에서만.
         row_targets = card_targets
         if row.format is not None:
             try:
-                override = renderers.renderer_for(db, user.home_workspace_id, row.format)
+                override = renderers.renderer_for(db, row.format)
             except export.ExportError as refused:
-                skipped.append(BomDeckSkippedOut(mid=row.mid, name=row.name, why=str(refused)))
+                skip(row, str(refused))
                 continue
-            if litdeck.format_family(override.key) != family:
-                skipped.append(
-                    BomDeckSkippedOut(
-                        mid=row.mid,
-                        name=row.name,
-                        why=(
-                            f"{override.key} 는 다른 솔버의 형식입니다 — "
-                            f"이 파일은 {family} 입니다."
-                        ),
-                    )
+            fixed = export.effective_system(override, system)
+            if fixed.key != system.key:
+                # 같은 솔버라도 단위가 정해진 형식(ANSYS 전기 — SI)을 다른 계의 파일에 섞으면
+                # 한 파일 안에서 숫자의 계가 갈린다. 솔버는 그것을 오류로 알려 주지 않는다.
+                skip(
+                    row,
+                    f"{override.label} 은 단위가 {fixed.label} 로 정해진 형식이라 "
+                    f"이 파일의 계({system.label})와 섞을 수 없습니다.",
+                )
+                continue
+            if litdeck.solver_of(override) != family:
+                skip(
+                    row,
+                    f"{override.key} 는 다른 솔버의 형식입니다 — 이 파일은 {family} 입니다.",
                 )
                 continue
             row_targets = [override]
@@ -4109,91 +6127,183 @@ def build_bom_deck(
             else:
                 assert row.material_id is not None
                 cards_ = _cards_for_material(db, user, row.material_id)
-            picked = _pick_card_deck(db, user, cards_, row_targets, row.mid)
-            if picked[0] is None:
-                skipped.append(
-                    BomDeckSkippedOut(mid=row.mid, name=row.name, why=str(picked[1]))
-                )
+            # 서버가 형식을 골랐는가 — 사람이 탄성 형식을 직접 고른 줄은 대체가 아니다.
+            server_chose = payload.format is None and row.format is None
+            picked = _pick_card_deck(
+                db,
+                user,
+                cards_,
+                row_targets,
+                row.mid,
+                adjust=adjust_for(row.mid),
+                server_chose=server_chose,
+                reject_fallback=reject,
+            )
+            if isinstance(picked, str):
+                skip(row, picked, source="card", material_id=row.material_id)
                 continue
-            deck, target = picked
+            origin = lineage.card_origin(db, picked.card)
+            known: dict[str, Any] = {
+                "source": "card",
+                "card_id": origin.card_id,
+                "card_code": origin.card_code,
+                "card_status": origin.card_status,
+                "material_id": origin.material_id,
+                "material_code": origin.material_code,
+                "material_name": origin.material_name,
+                "test_run_ids": origin.test_run_ids,
+                "test_run_codes": origin.test_run_codes,
+            }
             try:
-                made = export.render(target, deck, system)
+                made = export.render(picked.target, picked.deck, system)
             except export.ExportError as refused:
-                skipped.append(BomDeckSkippedOut(mid=row.mid, name=row.name, why=str(refused)))
+                skip(row, str(refused), **known)
                 continue
             rendered.append(made.text)
             notes.extend(made.notes)
             card_count += 1
-            continue
-
-        if row.catalog_material_id is not None:
-            if family != "dyna":
-                skipped.append(
-                    BomDeckSkippedOut(
+            kept = kept_by_mid.get(row.mid)
+            if kept is not None:
+                notes.extend(kept.notes)
+            if picked.fallback is not None:
+                plastic = next(
+                    (one for one in row_targets if deck_fallback.is_plastic(one)), None
+                )
+                fallbacks.append(
+                    BomDeckFallbackOut(
                         mid=row.mid,
                         name=row.name,
-                        why=(
-                            "문헌 재료는 LS-DYNA 형식으로만 낼 수 있습니다 — "
-                            f"이 파일은 {family} 입니다."
+                        kind=picked.fallback,
+                        format=picked.target.key,
+                        why=_fallback_why(
+                            picked.fallback,
+                            picked.target,
+                            literature=False,
+                            missing=", ".join(export.missing_for(picked.deck, plastic))
+                            if plastic is not None
+                            else "",
                         ),
                     )
                 )
-                continue
-            material = db.get(CatalogMaterial, row.catalog_material_id)
-            if material is None:
-                skipped.append(
-                    BomDeckSkippedOut(
-                        mid=row.mid, name=row.name, why="카탈로그에 없는 재료입니다."
-                    )
+            out_rows.append(
+                BomDeckRowOut(
+                    mid=row.mid,
+                    name=row.name,
+                    status="rendered",
+                    format=picked.target.key,
+                    fallback=picked.fallback,
+                    kept=kept.values if kept is not None else {},
+                    **known,
                 )
-                continue
-            made_blocks = litdeck.assemble(db, material)
-            blocks = dict(made_blocks.blocks)
-            provenance = list(made_blocks.provenance)
-            target_format = payload.lit_format
-            if row.synthesize:
-                # 문헌 스칼라로 곡선을 짓는다 — 소성 표가 나와야 뜻이 있다.
-                made_synth = litdeck.synthetic_assembly(db, material)
-                if made_synth is None or not made_synth.curve.table_rows:
-                    why = (
-                        "곡선을 합성할 스칼라가 모자랍니다 — 탄성계수와 항복강도"
-                        "(또는 인장강도)가 있어야 합니다."
-                        if made_synth is None
-                        else f"소성 표가 안 나오는 재료입니다({made_synth.curve.model})."
-                    )
-                    skipped.append(BomDeckSkippedOut(mid=row.mid, name=row.name, why=why))
-                    continue
-                blocks["table"] = {"rows": [dict(one) for one in made_synth.curve.table_rows]}
-                provenance.extend(made_synth.provenance)
-                target_format = "dyna"  # 곡선 덱(*MAT_024)
-            deck = export.Deck(
-                name=export.sanitize_name(material.grade or material.name, fallback="MAT"),
-                solver_id=row.mid,
-                blocks=blocks,
-                provenance=tuple(provenance),
             )
-            missing = export.missing_for(deck, target_format)
-            if missing:
-                skipped.append(
-                    BomDeckSkippedOut(
-                        mid=row.mid,
-                        name=row.name,
-                        why="문헌값이 모자랍니다: " + ", ".join(missing),
-                    )
-                )
-                continue
-            made = export.render(target_format, deck, system)
-            rendered.append(made.text)
-            notes.extend(made.notes)
-            if row.synthesize:
-                synthetic_count += 1
-            else:
-                literature_count += 1
             continue
 
-        skipped.append(
-            BomDeckSkippedOut(mid=row.mid, name=row.name, why="매칭이 확정되지 않았습니다.")
-        )
+        if row.catalog_material_id is not None:
+            material = db.get(CatalogMaterial, row.catalog_material_id)
+            if material is None:
+                skip(row, "카탈로그에 없는 재료입니다.", source="literature")
+                continue
+            lit_known: dict[str, Any] = {
+                "source": "literature",
+                "catalog_material_id": material.id,
+                "catalog_material_name": material.name,
+            }
+            lit_row_target = curve_target if row.synthesize else lit_target
+            # **고무는 곡선 대신 초탄성**(2026-10-13) — 항복 = 인장강도의 탄소성 곡선은 고무의
+            # 물리가 아니다. 문헌 초탄성 벌이 있으면 그것, 없으면 E 에서 Neo-Hookean
+            # (`litdeck`).
+            if row.synthesize and litdeck.is_rubber(material):
+                rubber_target = litdeck.default_hyperelastic_format(db, family)
+                if rubber_target is not None:
+                    lit_row_target = rubber_target
+                    notes.append(
+                        f"{row.name}: 고무라 곡선 대신 초탄성 형식({rubber_target.label})으로 "
+                        "냈습니다."
+                    )
+            if lit_row_target is None:
+                skip(
+                    row,
+                    f"이 파일의 솔버({family})에는 "
+                    + ("곡선을 합성해 낼 " if row.synthesize else "문헌 재료를 낼 ")
+                    + "형식이 없습니다 — 문헌 값이 채울 수 있는 물성만 요구하는 "
+                    "형식이 있어야 합니다(사용 중단된 형식은 안 씁니다).",
+                    **lit_known,
+                )
+                continue
+            # **사내 물성 매핑을 거친다** — 반영했다면 적혔을 선언 물성을 선언 카드의
+            # 조립기로 짓는다(저장은 안 한다). 곡선 합성도 그 조립기의 것이다.
+            deck_or_why = litdeck.literature_deck(
+                db, material, row.mid, synthesize=row.synthesize, target=lit_row_target
+            )
+            if isinstance(deck_or_why, str):
+                skip(row, deck_or_why, **lit_known)
+                continue
+            lit_deck = adjust_for(row.mid)(deck_or_why)
+            missing = export.missing_for(lit_deck, lit_row_target)
+            if missing:
+                skip(row, "문헌값이 모자랍니다: " + ", ".join(missing), **lit_known)
+                continue
+            # 문헌 줄의 형식은 사람이 `lit_format` 으로 주지 않았으면 서버가 고른 것이다.
+            lit_fallback = deck_fallback.kind(
+                lit_row_target,
+                lit_deck,
+                server_chose=payload.lit_format is None and not row.synthesize,
+            )
+            if lit_fallback is not None and reject:
+                skip(
+                    row,
+                    "소성 표가 없어 뺐습니다(on_missing_yield=reject) — "
+                    + _fallback_why(lit_fallback, lit_row_target, literature=True)
+                    + " 그대로 받으려면 on_missing_yield=elastic.",
+                    **lit_known,
+                )
+                continue
+            try:
+                made = export.render(lit_row_target, lit_deck, system)
+            except export.ExportError as refused:
+                skip(row, str(refused), **lit_known)
+                continue
+            rendered.append(made.text)
+            notes.extend(made.notes)
+            kept = kept_by_mid.get(row.mid)
+            if kept is not None:
+                notes.extend(kept.notes)
+            # 곡선이 어디서 왔는지로 센다 — 「곡선 합성」 을 켠 줄이라도 문헌의 잰 곡선을
+            # 썼으면 합성이 아니다(2026-11-08).
+            curve = litdeck.curve_origin(lit_deck)
+            if curve == "synthetic":
+                synthetic_count += 1
+            elif curve == "digitized":
+                digitized_curve_count += 1
+            elif curve in ("measured", "fitted"):
+                measured_curve_count += 1
+            else:
+                literature_count += 1
+            if lit_fallback is not None:
+                fallbacks.append(
+                    BomDeckFallbackOut(
+                        mid=row.mid,
+                        name=row.name,
+                        kind=lit_fallback,
+                        format=lit_row_target.key,
+                        why=_fallback_why(lit_fallback, lit_row_target, literature=True),
+                    )
+                )
+            out_rows.append(
+                BomDeckRowOut(
+                    mid=row.mid,
+                    name=row.name,
+                    status="rendered",
+                    format=lit_row_target.key,
+                    curve_origin=curve,
+                    fallback=lit_fallback,
+                    kept=kept.values if kept is not None else {},
+                    **lit_known,
+                )
+            )
+            continue
+
+        skip(row, "매칭이 확정되지 않았습니다.")
 
     if not rendered:
         # **이유를 함께 싣는다.** 「건너뛴 이유를 보세요」 라고 말하면서 그 이유를
@@ -4203,8 +6313,19 @@ def build_bom_deck(
             "MNX-FITTING-0034",
             "덱에 실을 수 있는 부품이 없습니다 — 건너뛴 이유를 보세요.",
             status=422,
-            details={"skipped": [one.model_dump(mode="json") for one in skipped]},
+            details={
+                "skipped": [one.model_dump(mode="json") for one in skipped],
+                "rows": [one.model_dump(mode="json") for one in out_rows],
+            },
         )
+    if base is not None:
+        # 받은 덱에 없는 MID — 그 줄은 MatNexus 값으로 나갔다. 말없이 두면 지켰다고 믿는다.
+        absent = [one.mid for one in out_rows if one.status == "rendered" and not one.kept]
+        if absent:
+            notes.append(
+                "받은 덱에 없거나 값을 못 읽은 MID 라 MatNexus 의 ro · e · pr 로 냈습니다: "
+                + ", ".join(str(one) for one in absent)
+            )
     return BomDeckOut(
         text=litdeck.combine_family(rendered, family),
         filename=f"bom_deck_{system.key}.{extension}",
@@ -4214,4 +6335,167 @@ def build_bom_deck(
         card_count=card_count,
         literature_count=literature_count,
         synthetic_count=synthetic_count,
+        measured_curve_count=measured_curve_count,
+        digitized_curve_count=digitized_curve_count,
+        literature_format=lit_target.key if lit_target else None,
+        rows=out_rows,
+        fallbacks=fallbacks,
     )
+
+
+def _bom_literature_format(
+    db: Session, requested: str | None, family: str
+) -> export.Renderer | None:
+    """BOM 의 문헌 줄에 쓸 형식. 주면 그것 — 문헌이 채울 수 있고 같은 솔버여야 한다."""
+    if requested is None:
+        return litdeck.default_literature_format(db, family)
+    try:
+        target = litdeck.find_format(db, requested)
+    except export.ExportError as exc:
+        raise AppError("MNX-FITTING-0038", str(exc), status=422) from exc
+    if not litdeck.takes_literature(target):
+        known = ", ".join(one.key for one in litdeck.literature_formats(db))
+        raise AppError(
+            "MNX-FITTING-0031",
+            f"문헌 재료에 쓸 수 없는 형식입니다: {requested} — 문헌이 채우지 못하는 물성"
+            f"(곡선 등)을 요구합니다. 있는 것: {known}",
+            status=422,
+        )
+    if litdeck.solver_of(target) != family:
+        raise AppError(
+            "MNX-FITTING-0031",
+            f"{requested} 는 다른 솔버의 형식입니다 — 이 파일은 {family} 입니다.",
+            status=422,
+        )
+    return target
+
+
+def _bom_curve_format(
+    db: Session, card_targets: list[export.Renderer], family: str
+) -> export.Renderer | None:
+    """합성 곡선 줄에 쓸 형식 — 카드 형식이 곡선 형식이면 그것, 아니면 이 솔버의 곡선 기본.
+
+    전에는 `dyna`(*MAT_024)로 박혀 있어서 다른 솔버 파일에서는 합성 줄이 못 섰다.
+    """
+    for one in card_targets:
+        if litdeck.takes_literature(one, synthesize=True) and any(
+            need.block == litdeck.SYNTHETIC_BLOCK for need in one.needs
+        ):
+            return one
+    return litdeck.default_literature_format(db, family, curve=True)
+
+
+# ── 카드 항목란을 화면에서 정의한다 (ADR 0033) ────────────────────────────────
+
+
+def _block_out(db: Session, row: CardBlock) -> CardBlockOut:
+    return CardBlockOut(
+        id=row.id,
+        key=row.key,
+        label=row.label,
+        help=row.help or "",
+        produces=[CardSlotIn(**one) for one in row.produces or []],
+        rows=[CardSlotIn(**one) for one in row.rows or []],
+        sort_order=row.sort_order,
+        kind_priority=row.kind_priority,
+        curve_x=row.curve_x,
+        curve_y=row.curve_y,
+        from_tests=list(row.from_tests or []),
+        measured=row.measured,
+        cross_orientation=row.cross_orientation,
+        version=row.version,
+        enabled=row.enabled,
+        installed=row.key in cards.installed(),
+        card_count=blocks.cards_using(db, row),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("/block-definitions", response_model=list[CardBlockOut])
+def list_block_definitions(
+    user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> list[CardBlockOut]:
+    """**표에서 만든** 항목란만. 내장 12개는 여기 없다 — `/fitting/blocks` 가 둘을
+    합쳐 보여 준다(화면이 카드를 그리는 쪽은 그것을 본다).
+
+    보는 것은 누구나. 만들고 고치는 것은 시스템 관리자다(ADR 0033 D3).
+    """
+    rows = db.scalars(select(CardBlock).order_by(CardBlock.sort_order, CardBlock.key)).all()
+    return [_block_out(db, row) for row in rows]
+
+
+def _audit_block(db: Session, user: User, row: CardBlock, *, made: bool) -> None:
+    """카드 항목란을 **사람이 아닌 것이** 저장했으면 남긴다(2026-09-30).
+
+    항목란은 전 부서 카드의 모양이고, 한 번 값이 담기면 키를 못 바꾼다 — 누가(무엇이)
+    만들었는지가 남아야 한다."""
+    audit.record_by_client(
+        db,
+        action=audit.CARD_BLOCK_SAVED_BY_CLIENT,
+        actor=user,
+        target_table="card_blocks",
+        target_id=row.id,
+        target_label=f"{row.label} ({row.key})",
+        changes={"created": made, "version": row.version},
+    )
+
+
+@router.post("/block-definitions", response_model=CardBlockOut, status_code=201)
+def create_block_definition(
+    payload: CardBlockCreate,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> CardBlockOut:
+    """새 항목란. **시스템 관리자만** — 덱 구조까지 흘러가고 전 부서가 공유한다.
+
+    만든 즉시 레지스트리에 얹혀, 계산식 편집기의 「넣을 블록」 목록과 카드 화면에
+    바로 나온다. 배포를 안 기다린다.
+    """
+    row = blocks.create(db, payload.model_dump(), user)
+    _audit_block(db, user, row, made=True)
+    db.commit()
+    db.refresh(row)
+    # **저장과 얹기를 같은 요청에서 한다.** 기동 때만 얹으면 만든 사람이 재시작을
+    # 기다려야 하고, 그러면 「배포 없이」 라고 말할 수 없다(계산식과 같은 자리).
+    blocks.sync(db)
+    return _block_out(db, row)
+
+
+@router.patch("/block-definitions/{block_id}", response_model=CardBlockOut)
+def update_block_definition(
+    block_id: uuid.UUID,
+    payload: CardBlockUpdate,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> CardBlockOut:
+    """고친다. **담기는 모양이 달라지면 판이 오른다** — 이름·설명은 안 올린다.
+
+    **옛 카드의 값은 안 바뀐다.** 슬롯을 지워도 이미 저장된 카드는 그 값을 그대로
+    들고 있고, 선언이 사라진 값은 화면에 안 뜰 뿐이다.
+    """
+    row = blocks.get(db, block_id)
+    blocks.update(db, row, payload.model_dump(exclude_unset=True))
+    _audit_block(db, user, row, made=False)
+    db.commit()
+    db.refresh(row)
+    blocks.sync(db)
+    return _block_out(db, row)
+
+
+@router.delete("/block-definitions/{block_id}", status_code=204)
+def delete_block_definition(
+    block_id: uuid.UUID,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> Response:
+    """지운다. **카드가 담고 있으면 못 지운다** — 대신 끈다.
+
+    지우면 그 카드의 값이 「모르는 블록」이 되어 덱에서 조용히 빠진다. 끄면 선언만
+    빠지고 값은 남는다.
+    """
+    row = blocks.get(db, block_id)
+    blocks.delete(db, row)
+    db.commit()
+    blocks.sync(db)
+    return Response(status_code=204)

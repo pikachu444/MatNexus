@@ -20,12 +20,15 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.modules.catalog import descriptions
+from app.modules.catalog.local_definitions import axis_extensions, extended_axes
 from app.modules.catalog.models import (
     QUALITY_TIERS,
     CatalogDefinition,
@@ -45,6 +48,7 @@ from app.shared.mt_import import (
 from app.shared.mt_import import (
     check_schema,
     existing,
+    mark_missing,
     parse_dt,
     parse_json,
     upsert,
@@ -120,6 +124,35 @@ EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
     ),
 }
 
+#: 원본의 **알려진 오기** — 원본(MaterialTwin)이 고쳐지기 전까지 이관이 바로잡는다(2026-11-15).
+#:
+#: `{mt_id: (원본의 틀린 value_num, 바른 value_num, 까닭)}`. **원본 값이 적힌 틀린 값과 같을
+#: 때만** 바꾼다 — 원본이 고쳐졌거나 다른 값이 되면 저절로 비켜선다. 바꾼 줄은 노트에 그 사실을
+#: 붙인다. 씨앗 파일을 직접 고치지 않는 까닭: 씨앗은 원본에서 다시
+#: 깎으므로(`make_catalog_seed.py`) 다음에 깎는 날 고친 것이 사라진다.
+KNOWN_ERRATA: dict[int, tuple[float, float, str]] = {
+    # 1Cr-1Mo-1/4V 터빈 로터강 538 °C(Leven 1973) 탄성률 — 노트가 「21.0e3 ksi * 6.894757 =
+    # 144.79 GPa」 인데 값은 1.448e8 Pa(0.145 GPa, 1000배 작게)였다. 탄성률 범위 조사 중 발견.
+    35339: (
+        144789897.0,
+        144789897000.0,
+        "노트의 21.0e3 ksi = 144.79 GPa 와 1000배 달랐다",
+    ),
+}
+
+
+def _corrected(
+    mt_id: int, value: float | None, notes: str | None
+) -> tuple[float | None, str | None]:
+    """알려진 오기면 바른 값과, 그 사실을 붙인 노트. 아니면 그대로."""
+    known = KNOWN_ERRATA.get(mt_id)
+    if known is None or value is None or value != known[0]:
+        return value, notes
+    wrong, right, why = known
+    said = f"[MatNexus 이관에서 바로잡음] 원본 값 {wrong:g} → {right:g} — {why}."
+    return right, "\n".join(one for one in (notes, said) if one)
+
+
 #: attributes 에서 검색용으로 발췌하는 키. 정본은 attributes 쪽이다.
 FACET_KEYS = ("subsystem", "role", "manufacturer", "material_class", "grade")
 
@@ -136,6 +169,29 @@ def _check_schema(con: sqlite3.Connection) -> None:
         )
 
 
+def _fill_description(item: CatalogDefinition, text: str | None) -> None:
+    """원본 정의문을 정의문 칸에 — **사람이 안 고친 동안만**(ADR 0050 결정 4, 2026-10-04).
+
+    - 원본이 비었으면 아무것도 안 한다. 빈 값으로 덮으면 사내 정의문이 배포마다 지워진다.
+    - 정의문이 비었거나 **기계가 마지막으로 쓴 글 그대로**(씨앗이든 원본이든, 지문이
+      같다)면 원본 글로 바꾼다 — 원본이 정본이다.
+    - 사람이 고친 글(지문이 다르다)은 안 덮는다. 전에는 원본에 정의문이 생기는 순간 자료
+      관리자가 고친 글이 배포마다 원본 글로 되돌아갔을 것이다 — 정의문 고치기 경로는
+      「배포가 안 덮는다」 고 약속한다.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return
+    current = (item.description or "").strip()
+    if current == raw:
+        if item.description_seed_digest != descriptions.digest(raw):
+            item.description_seed_digest = descriptions.digest(raw)
+        return
+    if not current or item.description_seed_digest == descriptions.digest(current):
+        item.description = raw
+        item.description_seed_digest = descriptions.digest(raw)
+
+
 def run(db: Session, sqlite_path: str | Path) -> Report:
     """이관 본체. **커밋하지 않는다** — 드라이런/적용은 부르는 쪽이 정한다.
 
@@ -150,10 +206,17 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
         _check_schema(con)
         report = Report()
 
+        # 한 번의 이관은 한 시각이다 — 「언제 사라졌나」 를 줄마다 다르게 적지 않는다.
+        now = datetime.now(UTC)
+
         defs = report.tables.setdefault("정의", TableReport())
         def_cache = existing(db, CatalogDefinition)
+        # 원본 축 뒤에 MatNexus 가 덧붙인 축(ADR 0071) — 덮어 쓰면 배포마다 사라진다.
+        extra = axis_extensions()
+        seen: set[int] = set()
         for row in con.execute("select * from property_definition"):
-            upsert(
+            seen.add(row["id"])
+            item = upsert(
                 db,
                 def_cache,
                 CatalogDefinition,
@@ -165,13 +228,18 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                     "symbol": row["symbol"],
                     "si_unit": row["si_unit"],
                     "value_type": row["value_type"],
-                    "description": row["description"],
+                    # 원본 정의문은 **따로 든다** — 정의문 칸은 `_fill_description` 이 정한다.
+                    "source_description": (row["description"] or "").strip() or None,
                     "test_standard": row["test_standard"],
-                    "condition_axes": parse_json(row["condition_axes"]),
+                    "condition_axes": extended_axes(
+                        row["key"], parse_json(row["condition_axes"]), extra
+                    ),
                     "source_created_at": parse_dt(row["created_at"]),
                 },
                 defs,
             )
+            _fill_description(item, row["description"])
+        mark_missing(def_cache, seen, defs, "정의", now)
         db.flush()
 
         sources = report.tables.setdefault("출처", TableReport())
@@ -201,6 +269,7 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                 sources,
             )
             source_ids[row["id"]] = item
+        mark_missing(source_cache, set(source_ids), sources, "출처", now)
         db.flush()
 
         materials = report.tables.setdefault("재료", TableReport())
@@ -227,6 +296,7 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                 materials,
             )
             material_ids[row["id"]] = item
+        mark_missing(material_cache, set(material_ids), materials, "재료", now)
         db.flush()
 
         values = report.tables.setdefault("값", TableReport())
@@ -242,6 +312,7 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                     f"물성값 #{row['id']} 의 quality_tier={row['quality_tier']!r} 는 "
                     "아는 등급(1~4)이 아닙니다."
                 )
+            value_num, value_notes = _corrected(row["id"], row["value_num"], row["notes"])
             upsert(
                 db,
                 value_cache,
@@ -250,7 +321,7 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                 {
                     "material_id": material_ids[row["material_id"]].id,
                     "property_key": row["property_key"],
-                    "value_num": row["value_num"],
+                    "value_num": value_num,
                     "value_text": row["value_text"],
                     "unit": row["unit"],
                     "uncertainty": row["uncertainty"],
@@ -263,11 +334,18 @@ def run(db: Session, sqlite_path: str | Path) -> Report:
                         else None
                     ),
                     "source_detail": row["source_detail"],
-                    "notes": row["notes"],
+                    "notes": value_notes,
                     "source_created_at": parse_dt(row["created_at"]),
                 },
                 values,
             )
+        mark_missing(
+            value_cache,
+            {one[0] for one in con.execute("select id from property_value")},
+            values,
+            "값",
+            now,
+        )
         db.flush()
 
         report.problems = verify(db, con)
@@ -286,10 +364,15 @@ def verify(db: Session, con: sqlite3.Connection) -> list[str]:
         ("material", CatalogMaterial.mt_id, "재료"),
         ("property_value", CatalogValue.mt_id, "값"),
     ]
-    # 여기서 직접 넣은 줄(`mt_id IS NULL`)은 원본에 없다 — 세면 늘 불일치다.
+    # 여기서 직접 넣은 줄(`mt_id IS NULL`)은 원본에 없다 — 세면 늘 불일치다. **원본에서
+    # 빠져 표시만 해 둔 줄도 안 센다**(2026-10-04) — 세면 원본이 한 줄이라도 지우는 순간
+    # 행 수가 어긋나 적재가 통째로 거부되고, 배포는 계속되므로 그 뒤로 문헌 데이터가 조용히
+    # 영영 안 바뀐다.
     for src_table, mt_id, label in counts:
         src = con.execute(f"select count(*) from {src_table}").fetchone()[0]
-        dst = db.scalar(select(func.count(mt_id)))
+        dst = db.scalar(
+            select(func.count(mt_id)).where(mt_id.class_.source_missing_at.is_(None))
+        )
         if src != dst:
             problems.append(f"{label} 행수 불일치 — 원본 {src} vs 이관 {dst}")
 
@@ -300,7 +383,11 @@ def verify(db: Session, con: sqlite3.Connection) -> list[str]:
     dst_null = db.scalar(
         select(func.count())
         .select_from(CatalogValue)
-        .where(CatalogValue.source_id.is_(None), CatalogValue.mt_id.is_not(None))
+        .where(
+            CatalogValue.source_id.is_(None),
+            CatalogValue.mt_id.is_not(None),
+            CatalogValue.source_missing_at.is_(None),
+        )
     )
     if src_null != dst_null:
         problems.append(f"출처 없는 값 불일치 — 원본 {src_null} vs 이관 {dst_null}")
@@ -312,7 +399,11 @@ def verify(db: Session, con: sqlite3.Connection) -> list[str]:
     dst_t4 = db.scalar(
         select(func.count())
         .select_from(CatalogValue)
-        .where(CatalogValue.quality_tier == 4, CatalogValue.mt_id.is_not(None))
+        .where(
+            CatalogValue.quality_tier == 4,
+            CatalogValue.mt_id.is_not(None),
+            CatalogValue.source_missing_at.is_(None),
+        )
     )
     if src_t4 != dst_t4:
         problems.append(f"tier4 개수 불일치 — 원본 {src_t4} vs 이관 {dst_t4}")

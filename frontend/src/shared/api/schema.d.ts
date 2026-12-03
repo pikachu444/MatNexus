@@ -11,7 +11,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Accounts */
+        /**
+         * List Accounts
+         * @description 계정 목록 — **쪽과 전체 수**(2026-11-10). 상한은 다른 목록과 같다(`clamp_limit`, 200).
+         *
+         *     전에는 50명짜리 배열만 주고 몇 명인지 말하지 않아, 계정 관리 화면이 첫 쪽만 그렸다 —
+         *     사용자가 늘자 51번째부터 목록 끝까지 안 보였다. 화면은 `total` 을 보고 쪽을 이어 받는다
+         *     (`fetchAll`).
+         */
         get: operations["list_accounts_api_accounts_get"];
         put?: never;
         /** Create Account */
@@ -159,6 +166,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/{account_id}/data-manager": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set Data Manager
+         * @description 자료 관리자를 주거나 뺀다 — **시스템 관리자만**(ADR 0035).
+         */
+        post: operations["set_data_manager_api_accounts__account_id__data_manager_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/{account_id}/dependents": {
         parameters: {
             query?: never;
@@ -297,6 +324,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/audit/mine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * My Data Entries
+         * @description **내 자료에 일어난 일** — 등록자가 묻는 자리(ADR 0035 남은 것). 최근 것부터.
+         *
+         *     기록마다 「누구의 자료였나」(`subject_id`)가 적혀 있고, 그것이 나인 것만 준다. 남이 고친 것
+         *     (「남의 자료 고침」 — 근거와 함께) · 지운 것 · 확정하거나 내린 것 · 넘긴 것이 여기 선다.
+         *
+         *     **내가 손으로 한 일은 뺀다** — 내가 한 일은 내가 안다. 다만 **내 토큰으로 AI 가 한 일은
+         *     남긴다**(`client`) — 그것은 내가 손으로 한 일이 아니다.
+         */
+        get: operations["my_data_entries_api_audit_mine_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/change-password": {
         parameters: {
             query?: never;
@@ -348,6 +401,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/mcp-connection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Mcp Connection
+         * @description 사람에게 줄 MCP 연결 주소 — **서버가 준다**(RA `/api/me/mcp-connection` 과 같은 판단).
+         *
+         *     화면이 「지금 보는 호스트:8012」 로 짐작하면, 서버를 옮기거나 앞에 프록시를 둔 날 그 짐작이
+         *     틀린 주소를 준다 — RA 는 포털 아래로 옮긴 뒤 그 주소로 등록한 사람들의 MCP 가 끊겼다.
+         *     설정이 없으면 모른다고 답한다(화면이 그때만 짐작하고, 짐작이라고 말한다).
+         */
+        get: operations["mcp_connection_api_auth_mcp_connection_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/me": {
         parameters: {
             query?: never;
@@ -383,6 +460,67 @@ export interface paths {
         put?: never;
         /** Refresh */
         post: operations["refresh_api_auth_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/sso": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gateway Issue
+         * @description HWAX 게이트웨이가 **그 사람의 읽기 전용 토큰**을 받아 간다. 꺼져 있으면 404, 비밀이
+         *     틀리면 401, 그 사람을 들여보낼 수 없으면 403 — 404 는 「창구 꺼짐」 전용이다.
+         */
+        post: operations["gateway_issue_api_auth_sso_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/sso/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gateway Revoke
+         * @description 그 사람 · 그 client 의 위임 토큰을 폐기한다. 폐기할 것이 없어도 200 이다.
+         */
+        post: operations["gateway_revoke_api_auth_sso_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/sso/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gateway Verify
+         * @description 비밀만 확인한다(204 / 401) — 설정이 맞는지 볼 때. 아무것도 만들지 않는다.
+         */
+        post: operations["gateway_verify_api_auth_sso_verify_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -466,6 +604,72 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Catalog Batches
+         * @description 반입 묶음 목록 — 최근 것부터. 줄 수 · 라이선스 · 사내가 받아 간 값 수.
+         */
+        get: operations["list_catalog_batches_api_catalog_batches_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/batches/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Catalog Batch
+         * @description **묶음 파일 하나를 한 번에 들인다**(자료 관리자) — 전부 되거나 전부 안 된다.
+         *
+         *     같은 외부 키 · 같은 내용이면 그대로 두고(`existing`), 내용이 다르면 문제로 낸다. 적용에서
+         *     문제가 하나라도 있으면 422 와 함께 보고서(`details`)를 돌려주고 아무것도 적지 않는다.
+         *     감사는 `batches.import_bundle` 이 남긴다.
+         */
+        post: operations["import_catalog_batch_api_catalog_batches_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/batches/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Catalog Batch */
+        get: operations["get_catalog_batch_api_catalog_batches__key__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Catalog Batch
+         * @description 묶음째 지운다(자료 관리자). 사내가 받아 간 값 · 사내와 이은 재료가 있으면 막는다(409).
+         *     감사는 `batches.delete_batch` 가 남긴다.
+         */
+        delete: operations["delete_catalog_batch_api_catalog_batches__key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/compare": {
         parameters: {
             query?: never;
@@ -481,6 +685,29 @@ export interface paths {
          *     알아야 할 정보다(상세 화면과 같은 원칙).
          */
         get: operations["compare_api_catalog_compare_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/condition-fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Condition Fields
+         * @description **문헌 조건 칸 목록** — 낱값 · 반입 묶음의 조건에 쓰는 이름(ADR 0071).
+         *
+         *     정의의 조건축 밖이어도 이 이름이면 반입 미리보기가 경고하지 않는다. 같은 뜻을 같은 이름으로
+         *     적어야 검색 · 비교에서 서로를 찾는다.
+         */
+        get: operations["list_condition_fields_api_catalog_condition_fields_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -509,6 +736,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/criteria": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Criteria
+         * @description **허용치** — 문헌 값을 재질 · 고장모드 · 지표 · 시험법으로 묶어 대표 · 하한 · 상한으로.
+         *
+         *     한 줄은 한 재료 · 한 물성 · 한 조건(범위 표지를 뺀 조건)이다. 하한 · 상한은 이관이 두 줄로
+         *     나눈 범위의 끝이고 (`value_bounds`), 대표는 범위의 끝이 아닌 값 중 대표값 순위가 가장 앞선
+         *     것이다. tier 4 도 뺀다고 하지 않으면 싣는다 — 줄마다 등급 · 출처 · 주의가 붙는다.
+         */
+        get: operations["get_criteria_api_catalog_criteria_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/criteria/modes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Criteria Modes
+         * @description 허용치로 읽는 물성과 고장모드 · 지표 · 하중 — `GET /catalog/criteria` 의 거르개 어휘.
+         */
+        get: operations["criteria_modes_api_catalog_criteria_modes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/deck/build": {
         parameters: {
             query?: never;
@@ -520,10 +791,35 @@ export interface paths {
         put?: never;
         /**
          * Deck Build
-         * @description 확정된 목록 → LS-DYNA 덱 한 파일. 쓰인 값마다 출처 각주가 $ 주석으로
-         *     들어간다. 모자란 재료는 거르지 않고 알린다.
+         * @description 확정된 목록 → 솔버 덱 한 파일. 문헌 값은 사내 물성 매핑을 거쳐 실리고, 쓰인 값마다
+         *     출처 각주가 덱 머리에 들어간다. 모자란 재료는 거르지 않고 알린다.
          */
         post: operations["deck_build_api_catalog_deck_build_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/deck/formats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Deck Formats
+         * @description 문헌 재료로 낼 수 있는 형식 — **카드 내보내기와 같은 목록**(코드판 + 해석용 물성
+         *     정의, 사용 중단 제외)에서 문헌이 채울 수 있는 물성만 요구하는 것.
+         *
+         *     전에는 `dyna_elastic`·`dyna_thermal` 둘이 화면과 서버에 따로 박혀 있었다. 지금은
+         *     판정이라 새 형식·새 정의가 저절로 따라온다. 곡선이 필요한 형식은 여기 없다 — 문헌
+         *     값에는 곡선이 없다(BOM 덱의 「곡선 합성」 은 따로).
+         */
+        get: operations["deck_formats_api_catalog_deck_formats_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -576,9 +872,99 @@ export interface paths {
          *
          *     전부 담으면 값 4만여 건에 20MB 안팎이다. 나눠 받게 하지 않는다 — 이어 붙이는
          *     일을 사람에게 시키면 그 자리에서 빠뜨린다. 좁혀 받고 싶으면 목록과 같은
-         *     조건(`q`·`category`·`subsystem`)을 준다.
+         *     조건(`q`·`category`·`subsystem`·`manufacturer`·`domain`·`value_*`)을 준다.
+         *
+         *     ## 값은 고른 단위계로 — 기본 mm·N·tonne (ADR 0036)
+         *
+         *     `value_num`·`unit` 이 그 계이고, 저장된 값은 `value_si`·`si_unit` 으로 곁에 둔다. 문헌에는
+         *     그 계가 기호를 정해 두지 않은 물리량(저항률·에너지·경도 …)이 많다 — 그것은 받은 그대로
+         *     두고 `kept_units` 에 적는다.
          */
         get: operations["export_catalog_api_catalog_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/feed/fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Feed Fields
+         * @description 물성 분야 전부.
+         */
+        get: operations["feed_fields_api_catalog_feed_fields_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/feed/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Feed Groups
+         * @description 물성군 전부 — 행마다 든 분야(`field_key`).
+         */
+        get: operations["feed_groups_api_catalog_feed_groups_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/feed/properties": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Feed Properties
+         * @description 물성(허브 키) 전부 — 문헌 + 사내, 폐기한 것까지. 행마다 물성군 · 분야 · 별칭.
+         */
+        get: operations["feed_properties_api_catalog_feed_properties_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/link-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Link Candidates
+         * @description **아직 문헌과 안 이어진** 보이는 사내 재료마다 연결 후보. 후보가 있는 재료만 싣는다.
+         *
+         *     잇는 것은 사람이 한 건씩 누른다(`PUT /links/{id}`) — 후보가 확실해도 일괄로 잇지 않는다.
+         *     `prefix` 후보에는 열처리 · 충전재가 다른 재료가 섞이고, 연결은 BOM 덱이 문헌 값을 그대로
+         *     가져가는 입구라서다. 확정은 운영에서 한다 — 개발 DB 재료로 이은 것은 운영에 안 간다.
+         */
+        get: operations["list_link_candidates_api_catalog_link_candidates_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -604,13 +990,36 @@ export interface paths {
          * Put Link
          * @description 연결하거나 바꾼다 — 재료당 하나라 다시 걸면 교체다.
          *
-         *     권한은 재료 편집과 같다(부서 관리자, 전역은 시스템 관리자) — 연결이 채택의
-         *     기본 대상이 되므로 아무나 걸면 남의 재료 물성이 엉뚱한 문헌으로 채워진다.
+         *     권한은 재료 편집과 **같은 함수**다(ADR 0035) — 연결이 채택의 기본 대상이 되므로
+         *     아무나 걸면 남의 재료 물성이 엉뚱한 문헌으로 채워진다. 전에는 재료 편집(부서
+         *     멤버)과 규칙이 달라서(부서 관리자), 카탈로그에서 재료를 만들고 연결까지 하면
+         *     재료만 생기고 연결은 막혔다.
          */
         put: operations["put_link_api_catalog_links__material_id__put"];
         post?: never;
         /** Delete Link */
         delete: operations["delete_link_api_catalog_links__material_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/links/{material_id}/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Link Candidates
+         * @description 이 사내 재료에 **이을 만한 문헌 재료** — 등급 · 별칭이 코드 · 이름과 같거나 이름이
+         *     그것으로 시작하는 것만(`material_links`). 잇지는 않는다. 이미 이어진 문헌 재료는 뺀다.
+         */
+        get: operations["get_link_candidates_api_catalog_links__material_id__candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -626,6 +1035,9 @@ export interface paths {
         /**
          * List Materials
          * @description 카탈로그 재료 목록. 물성 많은 순 — 쓸 것이 많은 재료가 먼저다.
+         *
+         *     값 범위로 걸렀으면 재료마다 **걸린 값**(몇 건 · 최소~최대, 물은 단위로)을 함께 싣는다 —
+         *     안 실으면 사람은 왜 이 재료가 섰는지 상세를 하나씩 열어 본다.
          */
         get: operations["list_materials_api_catalog_materials_get"];
         put?: never;
@@ -636,6 +1048,27 @@ export interface paths {
          *     같은 이름이 이미 있으면 그 id 를 알려 주고 거절한다(409) — 값은 그 재료에 더한다.
          */
         post: operations["create_catalog_material_api_catalog_materials_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/materials/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Catalog Material
+         * @description 재료를 만들기 전에 **만들 때와 같은 검사**를 돌리고 되돌린다(ADR 0068). 이름 낱말이
+         *     겹치는 기존 재료를 함께 준다 — 운영에서 잘못 만든 재료는 MCP 로 못 지운다.
+         */
+        post: operations["preview_catalog_material_api_catalog_materials_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -655,6 +1088,16 @@ export interface paths {
          *
          *     **후보를 숨기지 않는다.** 같은 물성에 값이 여럿이면 전부 준다 — 어느 것을
          *     대표로 볼지는 화면(다음 단계)이 이유와 함께 보여 준다.
+         *
+         *     **곡선 · 산점의 점은 싣지 않는다**(ADR 0072) — 대표로 뽑힌 곡선 점만 온다. 점마다
+         *     출처 · 조건 · 갈리는 조건을 되풀이해 실어, 점 9,105개인 재료(Ti-6Al-4V L-PBF)가
+         *     16 MB · 1.6 초였다(2026-10-24 실측). 점은 `GET /catalog/series/{id}/points`.
+         *
+         *     **`source_once=true` 면 출처를 한 번만 싣는다**(ADR 0073) — 출처 3종이 값 · 벌 1,200개에
+         *     되풀이돼 2.1 MB 의 490 KB 였다. 안 주면 지금 모양 그대로다(바깥에서 읽는 쪽이 깨지지 않게).
+         *
+         *     **`series_brief=true` 면 벌 머리를 셈에 쓰는 칸만 싣는다**(ADR 0073 후속) — 벌 555개의
+         *     머리가 872 KB 였고 절반이 메모 · 조건이었다. 화면은 벌을 보일 때 머리를 쪽으로 받는다.
          */
         get: operations["get_material_api_catalog_materials__material_id__get"];
         put?: never;
@@ -692,6 +1135,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/materials/{material_id}/series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Material Series
+         * @description 이 재료의 **벌 머리를 쪽으로** — 이름 · 메모 · 조건 · 출처까지(ADR 0073 후속).
+         *
+         *     상세(`series_brief=true`)는 셈에 쓰는 칸만 싣고, 화면은 벌을 보일 때 이것을 부른다. 차례는
+         *     상세와 같다(넣은 차례).
+         */
+        get: operations["list_material_series_api_catalog_materials__material_id__series_get"];
+        put?: never;
+        /**
+         * Create Catalog Series
+         * @description **이어진 값 한 벌**을 넣는다(ADR 0067) — 곡선 · 표(축 하나 + 물성 열) 또는 계수 묶음.
+         *
+         *     점마다 문헌 값 한 줄이 생기고 묶음 칸으로 머리에 이어진다 — 값 검색 · 물성 지도 · 사내
+         *     재료 반영 · 덱은 그 점을 낱값처럼 읽는다. 출처 · 등급 · 방법은 벌 전체가 하나다.
+         */
+        post: operations["create_catalog_series_api_catalog_materials__material_id__series_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/materials/{material_id}/series/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Catalog Series
+         * @description 넣기 전에 **넣을 때와 같은 검사**를 돌린다 — 넣는 코드를 그대로 돌리고 되돌린다.
+         */
+        post: operations["preview_catalog_series_api_catalog_materials__material_id__series_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/materials/{material_id}/synthetic-curve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Synthetic Curve Preview
+         * @description 문헌 스칼라로 지은 σ-ε 곡선 — **덱의 「곡선 합성」 과 같은 계산**(2026-10-03).
+         *
+         *     문헌에는 곡선이 없다. 덱은 스칼라(E · 항복 · 인장 · 연신율)로 곡선을 지어 *MAT_024 에
+         *     싣는데, 덱 파일을 열기 전에는 어떤 곡선인지 볼 길이 없었다. 지어 보고 못 지으면 그
+         *     이유를 200 으로 돌려준다 — 못 짓는 것은 오류가 아니라 이 재료의 사실이다.
+         */
+        get: operations["synthetic_curve_preview_api_catalog_materials__material_id__synthetic_curve_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/materials/{material_id}/values": {
         parameters: {
             query?: never;
@@ -709,6 +1226,27 @@ export interface paths {
          *     computed·estimated 는 tier 4 여야 하고, tier 4 는 가정값 표지가 붙는다.
          */
         post: operations["create_catalog_value_api_catalog_materials__material_id__values_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/materials/{material_id}/values/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Catalog Value
+         * @description 넣기 전에 **넣을 때와 같은 검사**를 돌린다(2026-10-20) — 단위 환산 · 눈금 일치 · 출처 ·
+         *     등급. 넣는 코드를 그대로 돌리고 되돌린다(두 벌이면 어긋난다).
+         */
+        post: operations["preview_catalog_value_api_catalog_materials__material_id__values_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -839,7 +1377,13 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Remove Property Alias */
+        /**
+         * Remove Property Alias
+         * @description 별칭 하나를 지운다 — **넣은 사람과 관리자만**(ADR 0035, 문헌 직접 입력과 같은 규칙).
+         *
+         *     전에는 로그인한 누구나 지울 수 있었다. 별칭은 「항복응력」 을 어느 물성으로 읽을지를
+         *     정하므로, 남이 지우면 그 사람의 질문이 조용히 다른 물성에 답하게 된다.
+         */
         delete: operations["remove_property_alias_api_catalog_properties_aliases__alias_id__delete"];
         options?: never;
         head?: never;
@@ -937,6 +1481,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/properties/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Property
+         * @description 만들기 전에 **만들 때와 같은 검사**를 돌린다(2026-10-20) — 생성 코드를 그대로 돌리고
+         *     되돌린다.
+         *
+         *     검사를 두 벌로 두면 언젠가 어긋난다. AI 의 미리보기가 서버에 묻지 않아, 미리보기는 통과하고
+         *     실제 생성에서 단위로 거절되는 일이 있었다(사용자 보고).
+         */
+        post: operations["preview_property_api_catalog_properties_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/properties/resolve": {
         parameters: {
             query?: never;
@@ -1018,7 +1586,16 @@ export interface paths {
         delete: operations["delete_property_api_catalog_properties__property_key__delete"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Update Property
+         * @description 물성의 **정의문**을 고친다(ADR 0050). **자료 관리자 · 시스템 관리자만** —
+         *     허브 키의 뜻은 사내 항목 · 다른 시스템 · AI 가 함께 읽는다. 카드 확정과 같은 「검토의 뜻이
+         *     있는 일」 이다(ADR 0035 D4).
+         *
+         *     고친 정의문은 배포가 안 덮는다 — 씨앗이 마지막으로 쓴 글과 달라지기 때문이다
+         *     (`catalog/descriptions.py`). 원본 이관도 빈 정의문으로 안 덮는다.
+         */
+        patch: operations["update_property_api_catalog_properties__property_key__patch"];
         trace?: never;
     };
     "/api/catalog/properties/{property_key}/aliases": {
@@ -1060,6 +1637,8 @@ export interface paths {
          * @description 키를 **폐기한다 — 지우지 않는다.** 값·매핑이 걸렸거나 사전이 이미 나간 키를
          *     물리는 길이다. 새 값을 못 달고, 채우기에서 빠지고, 이름 풀기에서 뒤로 밀리며
          *     후속 키를 함께 알려 준다. 사전에 `deprecated`·`superseded_by` 로 실린다.
+         *
+         *     되돌릴 수 있어(아래 `undeprecate`) AI 가 한 것만 남긴다.
          */
         post: operations["deprecate_property_api_catalog_properties__property_key__deprecate_post"];
         /**
@@ -1095,6 +1674,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/series/{series_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Catalog Series
+         * @description 벌을 점과 함께 지운다 — 넣은 사람 · 관리자만. **사람이 해도 남긴다**(값 지우기와
+         *     같다).
+         */
+        delete: operations["delete_catalog_series_api_catalog_series__series_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/series/{series_id}/points": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Catalog Series Points
+         * @description 벌 하나의 점 — 머리와 함께, 축 차례로(ADR 0072).
+         *
+         *     재료 상세는 점을 싣지 않는다. 화면은 그 벌을 펼칠 때 이것을 부른다. 점마다 출처 · 등급 ·
+         *     방법을 되풀이하지 않는다 — 벌 전체가 하나다.
+         */
+        get: operations["catalog_series_points_api_catalog_series__series_id__points_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/summary": {
         parameters: {
             query?: never;
@@ -1115,6 +1738,144 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/taxonomy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Taxonomy
+         * @description 분야 · 물성군 · 물성 전부. 화면이 트리로 엮는다 — 미분류 물성은 `group_key` 가
+         *     비었다.
+         */
+        get: operations["get_taxonomy_api_catalog_taxonomy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Field */
+        post: operations["create_field_api_catalog_taxonomy_fields_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/fields/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Field
+         * @description 부분 수정. 키는 못 바꾼다 — 바깥이 키로 잇는다. `retired: true` 는 폐기(지우지
+         *     않는다).
+         */
+        patch: operations["update_field_api_catalog_taxonomy_fields__key__patch"];
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Group */
+        post: operations["create_group_api_catalog_taxonomy_groups_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/groups/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Group
+         * @description 부분 수정. `field_key` 를 보내면 다른 분야로 옮긴다 — 든 물성이 함께 가고 키는
+         *     그대로다.
+         */
+        patch: operations["update_group_api_catalog_taxonomy_groups__key__patch"];
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Taxonomy
+         * @description 표로 붙여넣은 분류를 밀어 넣는다. **기본이 미리 보기다** — `dry_run: false` 일 때만
+         *     넣고, 오류가 한 줄이라도 있으면 아무것도 안 넣는다(422).
+         */
+        post: operations["import_taxonomy_api_catalog_taxonomy_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/taxonomy/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Assign Members
+         * @description 물성 여럿을 한 물성군에. 다른 군에 있던 것은 옮겨진다(물성은 한 군에만 든다).
+         */
+        put: operations["assign_members_api_catalog_taxonomy_members_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/values/{value_id}": {
         parameters: {
             query?: never;
@@ -1128,6 +1889,9 @@ export interface paths {
         /**
          * Delete Catalog Value
          * @description 직접 넣은 값만(넣은 사람·관리자). 이관해 온 값은 원본이 정본이다.
+         *
+         *     **지운 일은 사람이 해도 남긴다** — 되살릴 수 없고, 그 값이 이미 덱에 실렸을 수 있다.
+         *     이름은 지우기 전에 읽어 둔다(지우고 나면 무엇이었는지 알 길이 없다).
          */
         delete: operations["delete_catalog_value_api_catalog_values__value_id__delete"];
         options?: never;
@@ -1144,12 +1908,34 @@ export interface paths {
         };
         /**
          * List Commissions
-         * @description 낸 부서·받는 부서가 보는 게시판. 최신이 위다.
+         * @description 의뢰 게시판. 최신이 위다. **누구나 본다** — 작성 중은 낸 사람만(ADR 0035).
          */
         get: operations["list_commissions_api_commissions_get"];
         put?: never;
         /** Create Commission */
         post: operations["create_commission_api_commissions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/commissions/lab-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lab Suggestions
+         * @description **받는 부서 추천** — 항목을 할 보유 장비가 있는 부서(TestScope). 읽기만 한다.
+         *
+         *     POST 인 까닭은 항목 목록을 몸에 싣기 때문이다 — 아무것도 저장하지 않는다.
+         */
+        post: operations["lab_suggestions_api_commissions_lab_suggestions_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1238,6 +2024,9 @@ export interface paths {
         /**
          * Add Event
          * @description 상태를 옮기거나 말을 보탠다. **갈 수 있는 곳만 간다.**
+         *
+         *     **낸 쪽과 받는 쪽만.** 보기는 전원이지만(ADR 0035) 이 건의 흐름에 말을 얹는 것은
+         *     약속한 두 쪽이다 — 제3부서가 끼어들면 누구에게 답해야 하는지가 흐려진다.
          */
         post: operations["add_event_api_commissions__commission_id__events_post"];
         delete?: never;
@@ -1331,7 +2120,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/equipment/parts/{part_id}": {
+    "/api/fitting/block-definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Block Definitions
+         * @description **표에서 만든** 항목란만. 내장 12개는 여기 없다 — `/fitting/blocks` 가 둘을
+         *     합쳐 보여 준다(화면이 카드를 그리는 쪽은 그것을 본다).
+         *
+         *     보는 것은 누구나. 만들고 고치는 것은 시스템 관리자다(ADR 0033 D3).
+         */
+        get: operations["list_block_definitions_api_fitting_block_definitions_get"];
+        put?: never;
+        /**
+         * Create Block Definition
+         * @description 새 항목란. **시스템 관리자만** — 덱 구조까지 흘러가고 전 부서가 공유한다.
+         *
+         *     만든 즉시 레지스트리에 얹혀, 계산식 편집기의 「넣을 블록」 목록과 카드 화면에
+         *     바로 나온다. 배포를 안 기다린다.
+         */
+        post: operations["create_block_definition_api_fitting_block_definitions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/block-definitions/{block_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -1341,150 +2160,24 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete Part */
-        delete: operations["delete_part_api_equipment_parts__part_id__delete"];
-        options?: never;
-        head?: never;
-        /** Update Part */
-        patch: operations["update_part_api_equipment_parts__part_id__patch"];
-        trace?: never;
-    };
-    "/api/equipment/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
         /**
-         * Summary
-         * @description 상위 조직별·부서별·시험실별 현황.
+         * Delete Block Definition
+         * @description 지운다. **카드가 담고 있으면 못 지운다** — 대신 끈다.
          *
-         *     **상위 조직은 부서 트리를 타고 나온다** — 장비에 상위 조직을 따로 안 적기
-         *     때문이다(`Workspace.parent_id`). 같은 답을 두 번 저장하면 언젠가 갈린다.
+         *     지우면 그 카드의 값이 「모르는 블록」이 되어 덱에서 조용히 빠진다. 끄면 선언만
+         *     빠지고 값은 남는다.
          */
-        get: operations["summary_api_equipment_summary_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
+        delete: operations["delete_block_definition_api_fitting_block_definitions__block_id__delete"];
         options?: never;
         head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/equipment/units": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
         /**
-         * List Units
-         * @description **서버가 상한을 강제한다**(AGENTS.md) — `le=200`.
+         * Update Block Definition
+         * @description 고친다. **담기는 모양이 달라지면 판이 오른다** — 이름·설명은 안 올린다.
          *
-         *     폐기 장비는 기본으로 뺀다. 목록의 주 쓰임이 「지금 쓸 수 있는 것」 이라
-         *     폐기까지 섞이면 세는 숫자가 틀린다 — `status=retired` 로 골라 보면 나온다.
+         *     **옛 카드의 값은 안 바뀐다.** 슬롯을 지워도 이미 저장된 카드는 그 값을 그대로
+         *     들고 있고, 선언이 사라진 값은 화면에 안 뜰 뿐이다.
          */
-        get: operations["list_units_api_equipment_units_get"];
-        put?: never;
-        /** Create Unit */
-        post: operations["create_unit_api_equipment_units_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/equipment/units/bulk": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Bulk Create
-         * @description 엑셀에서 복사해 붙인 표를 받는다 — **드라이런이 기본이다.**
-         *
-         *     기준정보는 **이름으로 온다**(사람이 엑셀에 id 를 적지 않는다). 없는 이름은
-         *     새 값이 되는데, 그것이 이 화면에서 가장 흔한 사고다(오타 하나가 새 조직을
-         *     만든다). 그래서 드라이런이 **무엇이 새로 생기는지 먼저 보여 준다.**
-         */
-        post: operations["bulk_create_api_equipment_units_bulk_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/equipment/units/{unit_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Unit */
-        get: operations["get_unit_api_equipment_units__unit_id__get"];
-        put?: never;
-        post?: never;
-        /**
-         * Delete Unit
-         * @description **가리키는 것이 있으면 못 지운다.**
-         *
-         *     부속·교정은 함께 지워진다(장비를 떠나 살지 않는다). 그 밖의 참조가 있으면
-         *     거절하고 무엇이 가리키는지 말해 준다 — 폐기하려는 것이면 `status='retired'` 다.
-         */
-        delete: operations["delete_unit_api_equipment_units__unit_id__delete"];
-        options?: never;
-        head?: never;
-        /**
-         * Update Unit
-         * @description **보낸 것만 바꾼다.** 안 보낸 것과 비운 것을 구별한다(AGENTS.md).
-         */
-        patch: operations["update_unit_api_equipment_units__unit_id__patch"];
-        trace?: never;
-    };
-    "/api/equipment/units/{unit_id}/calibrations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Calibrations
-         * @description 최근 것이 위로. **이력이라 지우지 않는다** — 고칠 일이 있으면 한 줄 더 넣는다.
-         */
-        get: operations["list_calibrations_api_equipment_units__unit_id__calibrations_get"];
-        put?: never;
-        /** Create Calibration */
-        post: operations["create_calibration_api_equipment_units__unit_id__calibrations_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/equipment/units/{unit_id}/parts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Parts */
-        get: operations["list_parts_api_equipment_units__unit_id__parts_get"];
-        put?: never;
-        /** Create Part */
-        post: operations["create_part_api_equipment_units__unit_id__parts_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
+        patch: operations["update_block_definition_api_fitting_block_definitions__block_id__patch"];
         trace?: never;
     };
     "/api/fitting/blocks": {
@@ -1510,6 +2203,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fitting/builtin-formats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Builtin Formats
+         * @description 기본 제공 형식 전부 — **멈춘 것도** 사연과 함께(ADR 0037).
+         *
+         *     내보내기 형식 목록(`/formats`)은 멈춘 것을 뺀다. 다시 쓰게 하려면 멈춘 것이 보이는
+         *     자리가 있어야 하고, 쓰는 사람도 「어제 있던 형식이 왜 없나」 를 여기서 본다.
+         */
+        get: operations["list_builtin_formats_api_fitting_builtin_formats_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/builtin-formats/{key}/hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Hold Builtin Format
+         * @description 기본 형식을 **내린다** — 시스템 관리자. 고쳐 배포할 때까지 메뉴·카드·내려받기에서
+         *     빠진다.
+         *
+         *     코드로 만든 형식은 화면에서 못 고친다. 틀린 것이 발견되면 배포까지 공백이 생기고, 그
+         *     사이 사람들은 틀린 덱을 계속 받는다 — 그 공백을 막는 자리다. 이미 내려져 있으면 사유를
+         *     고친다. 걸고 푼 일은 감사 기록에 남는다: 언제부터 언제까지 내려져 있었는지가 「그때 받은
+         *     덱을 다시 받아야 하나」 를 가른다.
+         */
+        put: operations["hold_builtin_format_api_fitting_builtin_formats__key__hold_put"];
+        post?: never;
+        /**
+         * Release Builtin Format
+         * @description 다시 쓴다 — 시스템 관리자. 고친 판이 배포된 뒤에 푼다.
+         */
+        delete: operations["release_builtin_format_api_fitting_builtin_formats__key__hold_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fitting/cards": {
         parameters: {
             query?: never;
@@ -1524,8 +2270,8 @@ export interface paths {
          *     **거르는 일은 서버가 한다.** 앞 50장만 받아 화면에서 거르면 뒤엣것이 없는
          *     카드가 된다 — 재료 목록 패널이 같은 이유로 그렇게 되어 있다.
          *
-         *     `test_type_key=none` 은 **시험 없이 만든 카드**다(ADR 0016). `owner=global`
-         *     은 전역 재료의 카드다.
+         *     `test_type_key=none` 은 **시험 없이 만든 카드**다(ADR 0016). `owner=none`
+         *     은 소속 부서가 없는 재료의 카드다.
          */
         get: operations["list_cards_api_fitting_cards_get"];
         put?: never;
@@ -1633,6 +2379,56 @@ export interface paths {
         get: operations["preview_declared_card_api_fitting_cards_declared_preview_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/dma-temperature": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Dma Temperature Card
+         * @description **온도별 저장 탄성률 카드** — 점탄성 탭의 표에서(2026-10-22, v1.285.0 보고).
+         *
+         *     표가 여럿이면 **시편 평균**이다 — `average` 로 방식을 고른다(`grid` 온도 격자 · `union`
+         *     온도 모으기 · `matched` 모든 시편에 있는 온도만). 줄마다 E′ 변동계수와 기여 시편 수를
+         *     단다. 같은 재료 · 시험 종류 · 방향 · 주파수 · 잰 것이어야 하고 시험 하나에 표 하나다.
+         *     만들기 전에 `…/dma-temperature/preview` 로 같은 계산을 볼 수 있다.
+         */
+        post: operations["create_dma_temperature_card_api_fitting_cards_dma_temperature_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/dma-temperature/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Dma Temperature Card
+         * @description 온도별 저장 탄성률 카드를 **만들지 않고** 본다(2026-11-15, VOC 48).
+         *
+         *     전에는 카드를 만들어야(초안) 평균 결과가 보였다 — 초안마다 카드 번호가 쓰이고, 초안이 있는
+         *     동안 근거 표를 못 지웠다. 평균 방식을 시험 모양과 안 맞게 고르면 그럴듯하지만 틀린 줄이
+         *     생기는데(한 온도씩 잰 시험에 격자 → 보간 줄, 램프 시험에 모으기 → 한 시편뿐인 줄) 그것은
+         *     평균한 줄을 봐야만 안다. **만들기와 같은 함수**라 미리 본 것이 곧 만들어질 카드다.
+         */
+        post: operations["preview_dma_temperature_card_api_fitting_cards_dma_temperature_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1954,9 +2750,9 @@ export interface paths {
          *         표          점 수가 카드 표와 같나
          *         기대값       `expect` 를 주면 사람이 아는 값과 카드를 대조한다
          *
-         *     값 대조는 덱을 **다시 읽어서** 한다(`scan`). 렌더러가 쓴 글자를 도로 파싱하므로,
-         *     고정폭 칸이 넘쳐 이웃과 붙었으면 그 숫자가 카드 값과 안 맞아 여기서 걸린다 —
-         *     눈으로는 거의 못 잡는 자리다.
+         *     값 대조는 **값을 흔들어** 한다(2026-11-14) — 카드 값을 조금 바꿔 다시 그렸을 때 덱이
+         *     바뀌면 그 값이 실린 것이다. 글자를 숫자로 되읽던 때는 부분 문자열이 우연히 맞아 실리지 않은
+         *     값이 「찾음」 이 됐다(VOC 46 · 47).
          *
          *     ## 각주를 함께 낸다
          *
@@ -1964,6 +2760,105 @@ export interface paths {
          *     통과해도 그 덱을 그대로 쓰면 안 되는 경우가 있다.
          */
         post: operations["check_card_deck_api_fitting_cards__card_id__export_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/export/layout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Card Deck Layout
+         * @description 덱을 **내려받기 전에** 보인다 — 어느 줄 몇째 칸에 카드의 어느 값이 가나(2026-10-04).
+         *
+         *     「내보내기」 가 누르자마자 파일을 받던 것을, 형식을 고르면 이 배치와 덱 미리보기가 서고
+         *     그 뒤에 받게 바꿨다. 고정폭 칸이 하나 밀리면 솔버는 다른 값을 **조용히** 읽는다 — 사람이
+         *     받기 전에 「탄성계수가 저 칸으로 가는구나」 를 볼 수 있어야 한다.
+         *
+         *     자리는 값을 하나씩 흔들어 다시 그려서 짚는다(`matcore.export.layout`) — 코드판이든
+         *     정의판이든 **실제로 내려받을 덱 그대로**다. 덱 · 그리기는 내려받기(`export_card`)와 한 벌.
+         */
+        get: operations["card_deck_layout_api_fitting_cards__card_id__export_layout_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/export/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Card Verify
+         * @description 1요소 검증 모델(ZIP) — 이 카드의 재료 덱을 1요소 인장 모델에 끼우고 기대 응답을 함께
+         *     낸다(`matcore.export.verify`, 2026-10-12).
+         *
+         *     **늘 mm·N·tonne · 재료 번호 1** — 틀의 모델이 그 계의 1 mm 정육면체다(명시 솔버가 준정적인
+         *     시간 척도). 내보내기에서 고른 계 · 번호와 상관없이 같은 모델이 나오고, README 가 그렇게
+         *     말한다. 파단 칸은 켜지 않는다 — 요소 하나로 파단은 검증되지 않는다.
+         */
+        get: operations["export_card_verify_api_fitting_cards__card_id__export_verify_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/lineage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Card Lineage
+         * @description 카드의 **계보** — 재료 · 근거 시험(채택 결과) · 그 밖의 근거 · 값마다 출처(2026-11-17).
+         *
+         *     덱의 MID 는 카드 id 를 줄인 해시라 거꾸로 셀 수 없다. 덱 머리에 「카드 C-… · <id>」 가
+         *     있으니 그 카드로 여기를 부르거나, 덱 글자를 통째로 `POST /fitting/decks/lineage` 에 준다.
+         */
+        get: operations["card_lineage_api_fitting_cards__card_id__lineage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/paired-formats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Paired Formats
+         * @description 짝 카드와 합치면 **새로 낼 수 있게 되는 형식** — 내려받기를 누르기 전에 말한다.
+         *
+         *     카드 목록의 `available_formats` 는 카드 혼자의 판정이다. 이방성 카드는 혼자서는 Hill
+         *     형식을 못 내므로, 짝을 고른 뒤의 판정을 따로 준다 — 판정은 렌더와 같은 규칙
+         *     (`missing_for`)이다.
+         */
+        get: operations["paired_formats_api_fitting_cards__card_id__paired_formats_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1981,15 +2876,98 @@ export interface paths {
         put?: never;
         /**
          * Publish
-         * @description 초안을 확정한다. **부서 관리자만**(D12).
+         * @description 초안을 확정한다. **자료 관리자만**(ADR 0035 — D12 의 「부서 관리자」 를 사람 역할로).
          *
          *     올린 뒤에는 값을 바꿀 수 없다 — 그 값으로 해석이 돌았을 수 있다. 고치려면
          *     사용 중지하고(`deprecated`) 새 카드를 만든다.
          *
          *     **리뷰 큐는 없다**(D8). 상태만 두고, 절차는 운영 규칙이 보인 뒤에 만든다 —
-         *     절차를 먼저 만들면 그 절차가 일을 정의해 버린다.
+         *     절차를 먼저 만들면 그 절차가 일을 정의해 버린다. 부탁하는 길(`request_publish`)은
+         *     알림과 코멘트일 뿐 큐가 아니다 — 부탁이 없어도 확정할 수 있다.
          */
         post: operations["publish_api_fitting_cards__card_id__publish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/remarks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Card Remark
+         * @description 카드에 **코멘트를 남긴다**(2026-10-16) — 볼 수 있는 사람 누구나, 확정 카드에도.
+         *
+         *     전에는 코멘트를 서버만 적었다(근거 시험이 옮겨졌을 때 · 확정 요청). 카드에는 「반려」
+         *     상태가 없어서(D8) 자료 관리자가 확정하지 않을 때 **그 사유를 남길 자리가 없었다** —
+         *     부탁한 사람은 왜 초안으로 남아 있는지 몰랐다. 검토 의견 · 보완 요청도 같은 자리다.
+         *
+         *     카드를 고치는 일이 아니다 — 값 · 근거는 그대로이고 말만 붙는다(불변과 가변을 섞지 않는다).
+         *     그래서 고칠 권한을 묻지 않는다. 카드를 만든 사람과 확정을 부탁한 사람에게 알린다.
+         */
+        post: operations["add_card_remark_api_fitting_cards__card_id__remarks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/remarks/{remark_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Card Remark
+         * @description **사람이 남긴 코멘트만** 지운다 — 남긴 사람이나 자료 관리자가(2026-10-16).
+         *
+         *     서버가 적은 것(근거 시험이 옮겨짐 · 확정 요청)은 지우지 않는다 — 카드를 보는 사람이 알아야
+         *     하는 사실이고, 확정 요청은 하루 한 번을 막는 근거다.
+         */
+        delete: operations["remove_card_remark_api_fitting_cards__card_id__remarks__remark_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/cards/{card_id}/request-publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request Publish
+         * @description 초안의 확정을 자료 관리자에게 **부탁한다**(2026-10-15).
+         *
+         *     확정은 자료 관리자만 한다(ADR 0035). 그런데 부탁할 길이 없어서 초안을 만든 사람은
+         *     누구에게 말해야 할지 몰랐고, 자료 관리자는 홈의 숫자로만 대기 카드를 봤다.
+         *
+         *     **큐는 여전히 두지 않는다**(D8). 부탁은 상태가 아니라 자료 관리자에게 가는 알림과 카드에
+         *     붙는 코멘트 한 줄(`publish_requested`)이다 — 카드는 초안 그대로이고 확정하는 길도 그대로다.
+         *     코멘트로 남기는 이유: 누가 언제 부탁했는지가 카드를 보는 사람에게 보여야 하고, 같은 부탁을
+         *     하루 안에 다시 받지 않는 근거가 된다(알림의 중복 막기는 마지막 키 하나만 본다 — 사이에 다른
+         *     요청이 끼면 다시 간다).
+         *
+         *     고칠 수 있는 사람만 부탁한다 — 남의 초안을 아무나 「확정해 달라」 고 올리면 자료 관리자는
+         *     누구의 뜻인지 모른다.
+         */
+        post: operations["request_publish_api_fitting_cards__card_id__request_publish_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2007,7 +2985,7 @@ export interface paths {
         put?: never;
         /**
          * Restore
-         * @description 사용 중지한 카드를 **초안으로** 되살린다. 부서 관리자만.
+         * @description 사용 중지한 카드를 **초안으로** 되살린다. 자료 관리자만(ADR 0035).
          *
          *     ## 왜 초안까지만인가
          *
@@ -2051,6 +3029,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fitting/decks/lineage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deck Lineage
+         * @description 덱 글자 → 재료마다 계보. **읽기만 한다** — 덱을 저장하지 않는다.
+         *
+         *     MatNexus 가 낸 덱은 재료마다 머리 주석에 카드(`카드 C-… · <id>`) · 문헌 재료(`문헌
+         *     카탈로그: … · <id>`)를 적는다. LS-DYNA 면 그 주석을 바로 뒤 `*MAT` 카드의 MID 에 묶는다.
+         *     손으로 고쳐 주석이 빠진 재료는 MID 만 오고 `note` 가 그렇다고 말한다.
+         */
+        post: operations["deck_lineage_api_fitting_decks_lineage_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fitting/export-profiles": {
         parameters: {
             query?: never;
@@ -2060,19 +3062,44 @@ export interface paths {
         };
         /**
          * List Export Profiles
-         * @description 내 부서 것 + 전역. 시스템 관리자는 전부.
+         * @description 모든 부서의 것 — **전원이 전부 본다**(ADR 0035). 줄마다 고칠 수 있는지를 싣는다.
          */
         get: operations["list_export_profiles_api_fitting_export_profiles_get"];
         put?: never;
         /**
          * Create Export Profile
-         * @description 부서 관리자가 자기 부서의 해석용 물성 정의를 만든다.
+         * @description 누구나 만든다 — 등록자가 고치고, 필요하면 부서에 편집을 준다(ADR 0035).
          *
          *     **부서마다 쓰는 솔버가 다르다.** 그리고 같은 솔버라도 사업부마다 덱 관례가
          *     다르다 — 어느 키워드를 쓰는지, 표를 몇 줄로 자르는지. 그 지식은 해석을
          *     돌리는 사람에게 있지 시스템 관리자에게 없다.
+         *
+         *     등록 부서는 **안 보내면 내 소속**이다. 화면은 이 칸을 안 보낸다 — 전에는 그것을
+         *     「전역」 으로 읽어서, 부서 관리자가 만들기를 누르면 403 이 났다.
          */
         post: operations["create_export_profile_api_fitting_export_profiles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/export-profiles/grammar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Deck Grammar
+         * @description 해석용 물성 정의의 **문법.** 정본은 `matcore/export/template.py` 의 설명이다 — 그것을
+         *     그대로 낸다(여기 따로 적으면 문법을 넓힐 때 한쪽만 고쳐진다). AI 가 정의를 지을 때
+         *     읽는다.
+         */
+        get: operations["deck_grammar_api_fitting_export_profiles_grammar_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2163,6 +3190,31 @@ export interface paths {
          *     못 낼 뿐이고, 이미 나간 덱은 파일이라 그대로다.
          */
         delete: operations["delete_export_profile_api_fitting_export_profiles__key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fitting/export-profiles/{key}/active": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set Export Profile Active
+         * @description 켜거나 끈다 — **정의는 안 건드린다.** 고칠 수 있는 사람만(ADR 0035; 정의판은 등록자가
+         *     없어 자료 관리자 · 시스템 관리자).
+         *
+         *     정의판은 코드판을 사용 중단했을 때 대신 켜는 것이다. 코드판이 살아 있는데 켜도 막지는
+         *     않는다(같은 형식을 고쳐 견줘 보려는 일이 있다) — 대신 응답의 `twin_held` 가 그것을 말하고,
+         *     화면이 켜기 전에 경고한다. 메뉴 전체에 걸리는 일이라 사람이 해도 남긴다.
+         */
+        post: operations["set_export_profile_active_api_fitting_export_profiles__key__active_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2380,13 +3432,13 @@ export interface paths {
         };
         /**
          * List Profiles
-         * @description 내 부서 것 + 전역. 시스템 관리자는 전부.
+         * @description 모든 부서의 것 — **전원이 전부 본다**(ADR 0035). 줄마다 고칠 수 있는지를 싣는다.
          */
         get: operations["list_profiles_api_formats_get"];
         put?: never;
         /**
          * Create Profile
-         * @description 부서 관리자가 자기 부서 프로파일을 만든다.
+         * @description 누구나 만든다 — 등록자가 고치고, 필요하면 부서에 편집을 준다(ADR 0035).
          *
          *     **장비는 부서마다 다르다.** 남의 부서 파일을 어떻게 읽을지를 시스템 관리자가
          *     알 리 없다 — 그 지식은 사업부에 있다.
@@ -2731,7 +3783,7 @@ export interface paths {
         put?: never;
         /**
          * Create Group
-         * @description 묶어서 행으로 남긴다.
+         * @description 묶어서 행으로 남긴다. AI(MCP)가 만들었으면 감사에 남긴다.
          */
         post: operations["create_group_api_groups_post"];
         delete?: never;
@@ -3058,6 +4110,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/integrations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Integrations */
+        get: operations["list_integrations_api_integrations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/integrations/{system}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Integration */
+        get: operations["get_integration_api_integrations__system__get"];
+        /** Update Integration */
+        put: operations["update_integration_api_integrations__system__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/integrations/{system}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check Integration */
+        post: operations["check_integration_api_integrations__system__check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/maintenance/cleanup": {
         parameters: {
             query?: never;
@@ -3177,6 +4281,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/materials/declared-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Declared Review
+         * @description **승인하면 등급이 오를 선언 값** — 보이는 재료 · 시료 전부에서(ADR 0049 의 열린 것).
+         *
+         *     전에는 재료마다 열어 봐야 알았다. 자료 관리자가 「무엇을 확인하면 되나」 를 한 번에 본다.
+         *     승인은 여기서 안 한다 — 근거 문서를 펴 보는 일이라 그 값이 사는 화면에서 한다. 보기는
+         *     누구나다(ADR 0035): 적은 사람도 「내 값이 아직 확인 전」 임을 안다.
+         *
+         *     이미 승인된 줄 · 승인해도 안 오르는 줄(규격 2 · 데이터시트 · 밀시트 1 · 받아 온 문헌
+         *     1~2)은 안 싣는다. 선언 물성이 JSON 한 칸이라 파이썬에서 거르고, 상한은 서버가 건다.
+         */
+        get: operations["declared_review_api_materials_declared_review_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/materials/delete": {
         parameters: {
             query?: never;
@@ -3254,12 +4385,43 @@ export interface paths {
          *     들어간다** — 곡선은 파일이고(수십 MB), 그것까지 담으면 이 파일은 열어 볼 수
          *     없는 것이 된다. 시험 자료가 필요하면 그것은 다른 내보내기다.
          *
-         *     값은 **SI 그대로**다. 화면 표시 단위로 바꾸지 않는다 — 받아서 계산에 쓰는
-         *     파일이라, 단위가 화면 설정에 따라 달라지면 그 파일을 믿을 수 없다.
+         *     ## 값은 **고른 단위계 하나**로 — 기본 mm·N·tonne (ADR 0036)
+         *
+         *     전에는 「값은 SI 그대로」 라고 적어 두고, 화면 응답을 그대로 담아서 **밀도만 tonne/mm3,
+         *     두께는 mm** 였다 — 해석 연동이 받은 파일에서 짚었다(2026-09-24). 이제 파일 머리
+         *     (`unit_system`)가 계를 말하고, 값은 그 계로, `value_si`·`density_si` 는 SI 로 곁에 둔다.
+         *     그 계에 기호가 없는 단위는 받은 그대로 두고 `kept_units` 에 적는다(`shared/unit_systems`).
          */
         get: operations["export_materials_api_materials_export_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/parts/bom": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Bom
+         * @description BOM 표 → 재료마다 적용 부품 줄. **기본이 미리보기다.**
+         *
+         *     재질 글자로 재료를 찾는다(BOM 덱이 기억한 짝 → 이름 → 별칭 → Grade). 못 찾았거나 여럿에
+         *     맞은
+         *     재질은 그 줄을 이유와 함께 남긴다 — 사람이 고른 짝(`choices`)을 실어 다시 부른다. 고칠
+         *     권한이
+         *     없는 재료의 줄도 남긴다. **나머지는 넣는다** — 300줄 BOM 의 재질 하나 때문에 전부를 다시
+         *     고르게 하지 않는다. 판정은 줄마다 `editor.allows`(재료를 고칠 수 있는 사람).
+         */
+        post: operations["import_bom_api_materials_parts_bom_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3308,6 +4470,8 @@ export interface paths {
          *
          *     감춘 항목은 안 나온다. **이미 넣어 둔 값은 그대로 남는다** — 감추는 것은
          *     "앞으로 새로 고르지 말라" 는 뜻이지 과거를 지우는 것이 아니다.
+         *
+         *     항목마다 **정의문**을 함께 준다 — 같은 물성으로 이어진 문헌 키의 것(ADR 0050).
          */
         get: operations["property_items_api_materials_property_items_get"];
         put?: never;
@@ -3335,6 +4499,100 @@ export interface paths {
         head?: never;
         /** Update Material */
         patch: operations["update_material_api_materials__material_id__patch"];
+        trace?: never;
+    };
+    "/api/materials/{material_id}/declared/approval-request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Declared Approval Status
+         * @description 승인 요청 단추가 볼 것 — **서버가 센 승인 대기 값 수**와 지난 요청(2026-10-16).
+         *
+         *     화면이 재료 쪽 값만 세서 서버(시료 · 밀시트까지)와 수가 갈렸다. 같은 판정을 여기서 한 번에
+         *     준다. 보기는 누구나다 — 고칠 권한은 부탁할 때 본다.
+         */
+        get: operations["declared_approval_status_api_materials__material_id__declared_approval_request_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/declared/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Declared
+         * @description 적어 둔 값 하나를 **승인**한다 — 근거 문서와 대조해 확인했다는 기록(ADR 0049).
+         *
+         *     승인된 값은 등급이 한 단계 오른다(문헌 3 → 2 · 추정 4 → 3, 2 위로는 안 간다). 값을
+         *     고치면 승인은 저절로 풀린다 — 승인은 그때의 값에 묶여 있다.
+         */
+        post: operations["approve_declared_api_materials__material_id__declared_approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/declared/request-approval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request Declared Approval
+         * @description 승인을 기다리는 값을 자료 관리자에게 **부탁한다**(2026-10-15).
+         *
+         *     전에는 상태만 있었다 — 「승인 대기 값」 화면을 열어 보지 않으면 자료 관리자는 몰랐다.
+         *     부탁은 **알림과 기록 한 줄**이다: 줄을 잠그거나 큐를 세우지 않는다(승인 자체는 그 값이
+         *     사는 화면에서, 근거 문서를 펴 보고 한다). **같은 재료는 하루 한 번**(2026-10-16) — 전에는
+         *     알림 키에 기대었는데 워커가 마지막 키 하나만 견줘서 사이에 다른 요청이 끼면 다시 갔다.
+         *     이제 기록(`MaterialApprovalRequest`)으로 막는다 — 카드가 코멘트로 막는 것과 같다.
+         *
+         *     고칠 수 있는 사람이 부탁한다 — 그 값을 적었거나 맡은 사람이다(ADR 0035).
+         */
+        post: operations["request_declared_approval_api_materials__material_id__declared_request_approval_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/declared/unapprove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unapprove Declared
+         * @description 승인을 거둔다. 값은 그대로다 — 등급만 출처의 것으로 돌아간다.
+         */
+        post: operations["unapprove_declared_api_materials__material_id__declared_unapprove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/materials/{material_id}/delete-cascade": {
@@ -3400,6 +4658,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/materials/{material_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge Material
+         * @description 같은 재료를 두 번 등록한 것을 **하나로 합친다**(2026-11-17, VOC 59 · ADR 0092).
+         *
+         *     시료(시편 · 시험 · 처리 결과 · 채택이 따라감) · 카드 · 묶음 기록 · 대표 곡선 · 계수 묶음 ·
+         *     문헌 연결 · 워크벤치 줄 · BOM 매칭을 받는 재료로 옮기고, 받는 재료가 비어 있는 칸(밀도 ·
+         *     푸아송비 · 별칭 · 메모 · 선언 물성 항목 · 적용 부품)을 채운다. 이 재료는 휴지통으로 간다
+         *     (되살릴 수 있다). 두 재료와 이 재료의 시료 · 시편을 모두 고칠 수 있어야 한다(ADR 0035).
+         */
+        post: operations["merge_material_api_materials__material_id__merge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/merge-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge Material Plan
+         * @description 이 재료를 받을 재료로 **합치면 무엇이 어디로 가는지** — 쓰지 않는다(VOC 59 · ADR 0092).
+         *
+         *     받는 재료가 비어 있는 칸만 채우고, 값이 다르면 받는 재료의 값을 둔다 — 그 칸을 두 값과 함께
+         *     `kept` 로 보인다. 막히는 까닭(`blocked`)이 하나라도 있으면 합치지 않는다.
+         */
+        post: operations["merge_material_plan_api_materials__material_id__merge_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/materials/{material_id}/parameter-sets": {
         parameters: {
             query?: never;
@@ -3454,6 +4760,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/materials/{material_id}/parts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Parts */
+        get: operations["list_parts_api_materials__material_id__parts_get"];
+        put?: never;
+        /**
+         * Add Parts
+         * @description 넣는다 — **기본이 미리보기다.** 줄마다 `new` · `exists` · `error`, 넣는 것은 `new`
+         *     만.
+         */
+        post: operations["add_parts_api_materials__material_id__parts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/parts/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove Parts */
+        post: operations["remove_parts_api_materials__material_id__parts_remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/parts/{part_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Part */
+        patch: operations["update_part_api_materials__material_id__parts__part_id__patch"];
+        trace?: never;
+    };
     "/api/materials/{material_id}/property-coverage": {
         parameters: {
             query?: never;
@@ -3469,6 +4831,27 @@ export interface paths {
          *     스칼라·항목은 `unmapped` 로 함께 — 지도에서 사라지면 없는 줄 안다.
          */
         get: operations["property_coverage_api_materials__material_id__property_coverage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/materials/{material_id}/property-coverage/series/{series_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Property Coverage Series
+         * @description 물성 지도의 **묶인 줄을 펼친다** — 이어진 문헌 재료의 곡선 · 산점 한 벌의 점을 지도와
+         *     같은 줄 모양으로(축 차례). 지도는 한 벌을 한 줄로 싣는다(점 수 · 범위).
+         */
+        get: operations["property_coverage_series_api_materials__material_id__property_coverage_series__series_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3553,9 +4936,32 @@ export interface paths {
         };
         /**
          * By Property
-         * @description 물성 하나의 측정 지도 — 기법별로 묶고, 보유 장비를 앞세운다.
+         * @description 물성 하나의 측정 지도 — 기법별로 묶는다. 우리 장비는 `owned` 가 TestScope 에 묻는다.
          */
         get: operations["by_property_api_metrology_by_property__key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/metrology/by-property/{key}/owned": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Owned For Property
+         * @description **이 물성을 잴 우리 장비** — TestScope(보유 장비 · 교정의 정본, ADR 0069)에 그때 묻는다.
+         *
+         *     측정 지도(`by-property`)와 따로 둔다 — TestScope 가 느리거나 꺼져 있어도 지도는 바로 선다.
+         *     상태가 먼저다: `unlinked` 는 「모름」 이지 「없음」 이 아니다.
+         */
+        get: operations["owned_for_property_api_metrology_by_property__key__owned_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3611,7 +5017,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Notices */
+        /**
+         * List Notices
+         * @description 게시판. **최근에 알린 것이 위다** — 발행 시각, 초안은 만든 시각.
+         *
+         *     만든 시각으로만 세우면 배포가 초안으로 넣어 둔 안내(`seeds/notices`)를 며칠 뒤에
+         *     발행했을 때 아래로 묻힌다 — 사람에게는 방금 알린 글이다.
+         */
         get: operations["list_notices_api_notices_get"];
         put?: never;
         /** Create Notice */
@@ -3642,7 +5054,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/notices/{notice_id}": {
+    "/api/notices/read-all": {
         parameters: {
             query?: never;
             header?: never;
@@ -3650,6 +5062,58 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        put?: never;
+        /**
+         * Read All
+         * @description 안 읽은 공지를 **모두 읽음**으로. 처음 들어온 사람에게는 그동안 쌓인 공지가 전부
+         *     새 글이라 — 하나씩 열어 끄라고 하면 수를 안 보게 된다.
+         *
+         *     같은 공지를 다른 탭에서 방금 읽었을 수 있다. 짝(공지·사람)이 겹치면 **건너뛴다** — 한
+         *     건이 겹쳤다고 전부를 되돌리면 눌렀는데 아무 일도 안 일어난다.
+         */
+        post: operations["read_all_api_notices_read_all_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notices/unread-count": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Unread Count
+         * @description 사이드바의 「공지 · VOC」 옆 수. **숫자 하나만** 준다 — 화면이 주기적으로 묻는 자리라
+         *     목록을 통째로 받게 하면 사람이 늘수록 서버가 그만큼 일한다(알림 종과 같은 판단).
+         *
+         *     팝업은 중요한 공지에만 켜므로, 나머지 공지는 이 수가 아니면 게시판에 들어가 봐야 안다.
+         */
+        get: operations["unread_count_api_notices_unread_count_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notices/{notice_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Notice
+         * @description 한 건. **읽음 표시는 따로다**(`POST …/read`) — 여는 것만으로 표시하면 목록을 미리
+         *     불러 두는 화면이나 스크립트가 남의 읽음을 대신 찍는다.
+         */
+        get: operations["get_notice_api_notices__notice_id__get"];
         put?: never;
         post?: never;
         /**
@@ -3864,6 +5328,81 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ownership/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * People
+         * @description 넘겨받을 사람을 **이름으로** 찾는다 — 지금 로그인할 수 있는 사람만.
+         *
+         *     계정 목록은 시스템 관리자 것이라, 등록자가 넘길 사람을 고를 길이 없었다. 여기는
+         *     그 한 가지 일만 한다: 이름과 대표 소속.
+         */
+        get: operations["people_api_ownership_people_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ownership/stewards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stewards
+         * @description **자료 관리자는 누구인가** — 새 기준정보 값·카드 확정·핸드북 승인을 부탁할 사람.
+         *
+         *     자료 관리자가 없으면 시스템 관리자를 댄다. 막힌 사람이 「관리자에게 문의하세요」 만
+         *     받으면 그게 누구인지 또 물어야 한다(ADR 0035) — 403 은 그 이름을 `details` 로 주지만,
+         *     **막히기 전에** 물을 자리가 없었다(AI 가 새 등급을 미리보기로 막고도 이름을 못 댔다).
+         */
+        get: operations["stewards_api_ownership_stewards_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ownership/{kind}/{row_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Ownership
+         * @description 지금 누가 고치나, 그리고 **아래에 무엇이 몇 건 딸렸나** — 넘기기 전에 본다.
+         */
+        get: operations["get_ownership_api_ownership__kind___row_id__get"];
+        /**
+         * Change Ownership
+         * @description 등록자·편집 부서를 넘긴다. **등록자와 관리자만.**
+         *
+         *     **안 보낸 칸은 그대로다.** `edit_workspace_slug` 를 `null` 로 **보내면** 부여를
+         *     걷는다 — 안 보낸 것과 비운 것을 가르지 않으면, 등록자만 넘기려다 부서 부여가
+         *     함께 사라진다(선언 물성·일괄 수정이 같은 자리에서 걸렸다, AGENTS.md).
+         */
+        put: operations["change_ownership_api_ownership__kind___row_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/pipelines/connectors": {
         parameters: {
             query?: never;
@@ -3871,7 +5410,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Connectors */
+        /**
+         * List Connectors
+         * @description **모든 부서의 커넥터**(ADR 0035 3단계). 줄마다 이 사람이 다룰 수 있는지를 싣는다.
+         *
+         *     전에는 내 부서 것만 보였다 — 「옆 부서 장비로 잰 내 파일이 왜 안 들어왔나」 를 물을
+         *     데가 없었다.
+         */
         get: operations["list_connectors_api_pipelines_connectors_get"];
         put?: never;
         /**
@@ -3948,7 +5493,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Inbox */
+        /**
+         * List Inbox
+         * @description 수집함. `scope=mine`(기본)은 **내 부서 커넥터의 것**, `all` 은 전사다.
+         *
+         *     기본을 좁히는 이유: 이 목록은 「처리할 것」 을 보는 자리다 — 전사가 기본이면 남의
+         *     부서 대기 건이 내 할 일 사이에 섞인다. 시스템 관리자의 `mine` 은 전부다(전과 같다).
+         */
         get: operations["list_inbox_api_pipelines_inbox_get"];
         put?: never;
         /**
@@ -4116,6 +5667,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/processing/adopt-many": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Adopt Many
+         * @description 시험마다 고른 결과를 채택한다 — **건별로 커밋하고 건별로 말한다.**
+         *
+         *     한 건과 같은 규칙이다: 고칠 수 있는 사람만(ADR 0035), 이름이 긴 값을 든 옛 결과는
+         *     못 하고, 요약값 표를 통째로 다시 만든다(`_project_summaries`). `result_id` 가 `null`
+         *     이면 채택을 거둔다 — **되돌리기가 그 길이다**: 응답의 `previous_adopted_id` 를 그대로
+         *     돌려보내면 채택 전으로 돌아간다(채택은 결과를 지우지 않으므로 되돌릴 수 있다).
+         *
+         *     **고른 결과가 그 시험의 것인지 본다.** 안 보면 남의 시험 결과를 채택하는 길이 된다 —
+         *     배치 되돌리기가 같은 자리를 막는다(`MNX-PROCESSING-0016`).
+         *
+         *     하나가 막혔다고 앞의 채택을 취소하지 않는다. 무엇이 됐고 무엇이 왜 막혔는지가 줄마다
+         *     온다 — 그래야 막힌 것만 다시 한다.
+         */
+        post: operations["adopt_many_api_processing_adopt_many_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/processing/batch": {
         parameters: {
             query?: never;
@@ -4180,6 +5762,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/processing/defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Processing Defaults
+         * @description 이 시험을 **어떻게 처리할지** — 시편 규격이 정한 옵션(2026-10-16).
+         *
+         *     전에는 처리 로직이 시험 종류로만 골라졌다. 굽힘이면 늘 「현」 으로 깔려서 D790(접선)
+         *     시편도 그대로 돌면 몇 % 다른 탄성률이 오류 없이 남았다. 규격이 방법을 들고(`표준 규격
+         *     가져오기` 가 함께 심는다), 화면이 이것으로 기본 순서를 채운다. 사람이 바꿔도 되고 —
+         *     결과에는 실제로 돌린 옵션이 남는다.
+         */
+        get: operations["processing_defaults_api_processing_defaults_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/processing/inputs": {
         parameters: {
             query?: never;
@@ -4205,6 +5812,29 @@ export interface paths {
         get: operations["list_inputs_api_processing_inputs_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/processing/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Overview
+         * @description 시험마다 결과 목록 · 지금 채택 · 고칠 수 있나 — **요청 차례 그대로, 한 번에.**
+         *
+         *     못 보는 시험도 줄을 지킨다(`found=False`). 바구니에 담아 둔 시험이 그사이 지워졌거나
+         *     권한이 바뀌었을 수 있고, 줄이 조용히 빠지면 사람은 그 한 건을 찾으러 다닌다.
+         */
+        post: operations["overview_api_processing_overview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4261,10 +5891,11 @@ export interface paths {
         put?: never;
         /**
          * Create Recipe
-         * @description 부서 관리자가 자기 부서 레시피를 만든다.
+         * @description 누구나 만든다 — 등록자가 고치고, 필요하면 부서에 편집을 준다(ADR 0035).
          *
          *     **부서마다 규격이 다르다.** 탄성 구간을 어디로 잡을지는 따르는 규격이 정하고,
-         *     그 판단은 그 부서가 한다 — 형식 프로파일과 같은 이유다(ADR 0005·0006).
+         *     그 판단은 그 부서가 한다 — 형식 프로파일과 같은 이유다(ADR 0005·0006). 그래서
+         *     등록 부서를 적어 둔다(안 보내면 내 소속).
          */
         post: operations["create_recipe_api_processing_recipes_post"];
         delete?: never;
@@ -4316,6 +5947,33 @@ export interface paths {
          *     들어가 있다.
          */
         post: operations["create_result_api_processing_results_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/processing/results/curves": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Result Curves
+         * @description 고른 결과들의 곡선 — **겹쳐 그리기용, 한 번에.**
+         *
+         *     축은 결과 탭이 처음 여는 축과 같다(공칭이 먼저). 앞쪽 곡선 · 보조선은 싣지 않는다 —
+         *     그것은 한 건을 자세히 볼 때(`/results/{id}/curve`)의 일이고, 옛 결과는 그때마다 다시
+         *     돌려 그리므로(ADR 0053) 수십 건에 붙이면 겹쳐 보기가 느려진다.
+         *
+         *     못 보는 결과 · 지워진 결과는 **빼고** 준다 — 화면은 받은 것만 그리고, 무엇이 빠졌는지는
+         *     목록(`overview`)이 이미 말한다.
+         */
+        post: operations["result_curves_api_processing_results_curves_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4377,6 +6035,10 @@ export interface paths {
          *
          *     시험당 하나뿐이다 — 포인터가 하나이므로 구조적으로 그렇다. 다른 것을 채택하면
          *     앞의 것은 시도 목록에 그대로 남는다(지워지지 않는다).
+         *
+         *     **경고가 있으면 확인을 받는다**(2026-11-14, VOC 53~58) — `confirm_warnings` 없이 부르면
+         *     409 와 함께 무엇을 확인할지 돌려준다. 사람과 AI 에 같은 규칙이다. **낡은 결과**(원본
+         *     교체 뒤 · 옛 시편 치수로 낸 것, 2026-11-15)도 같은 확인을 받는다.
          */
         post: operations["adopt_api_processing_results__result_id__adopt_post"];
         /**
@@ -4437,6 +6099,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/processing/test-runs/{run_id}/curve-quality": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Curve Quality Of
+         * @description 시험 곡선이 **잰 곡선처럼 생겼나** — 출처 · 첫 점 응력 · 꺾임 · 기울기 대 영률.
+         *
+         *     덱 카드(소성 표)에서 복원한 곡선이 시험으로 올라와 실측처럼 쓰였다(HWAX 연결). 출처 칸
+         *     (`curve_origin`)은 사람이 적은 답이고, 이 점검은 곡선 모양이 말하는 것이다 — 둘이 어긋나면
+         *     `agreement` 가 그렇다고 말한다. **막지 않는다** — 판단은 사람이 한다.
+         */
+        get: operations["curve_quality_of_api_processing_test_runs__run_id__curve_quality_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move Samples
+         * @description 고른 시료를 **시료째** 고른 재료로 옮긴다(2026-11-14, VOC 59).
+         *
+         *     두께로 받을 재료를 계산하는 길(`/specimens/relocate`)은 같은 부서 · 같은 Grade · Details
+         *     안에서만 찾았다. 여기서는 사람이 고르되 분류가 같아야 하고, 받는 재료 · 시료 · 시편을 모두
+         *     고칠 수 있어야 한다. T-번호 · 처리 결과 · 채택은 그대로 따라가고, 이름은 받은 재료 기준으로
+         *     다시 계산된다. **걸린 카드에는 코멘트가 반드시 붙는다.** 한 건이 막혀도 나머지 시료는 간다.
+         */
+        post: operations["move_samples_api_samples_move_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/move-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move Samples Plan
+         * @description 고른 시료를 **고른 재료로** 옮기면 무엇이 어디로 가는지 — 쓰지 않는다(VOC 59).
+         *
+         *     걸린 카드와 그 카드를 사용 중지할 수 있는지, 막힌 시료와 그 까닭을 미리 보인다.
+         */
+        post: operations["move_samples_plan_api_samples_move_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/samples/{sample_id}": {
         parameters: {
             query?: never;
@@ -4454,6 +6187,92 @@ export interface paths {
         head?: never;
         /** Update Sample */
         patch: operations["update_sample_api_samples__sample_id__patch"];
+        trace?: never;
+    };
+    "/api/samples/{sample_id}/declared/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Sample Declared
+         * @description 밀시트에 적은 값 하나를 승인한다 — 재료 쪽과 같은 규칙(ADR 0049).
+         */
+        post: operations["approve_sample_declared_api_samples__sample_id__declared_approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/{sample_id}/declared/unapprove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unapprove Sample Declared
+         * @description 밀시트 값의 승인을 거둔다.
+         */
+        post: operations["unapprove_sample_declared_api_samples__sample_id__declared_unapprove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/{sample_id}/delete-cascade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete Sample Cascade
+         * @description 시료를 **아래까지 통째로** 지운다 — 시험 → 시편 → 시료(2026-10-20).
+         *
+         *     `DELETE /samples/{id}` 는 시편이 남아 있으면 막는다(그 버튼이 시험까지 지우면 안 된다).
+         *     그런데 삭제 창은 그 사실을 적어 놓고도 확인을 받았고, 누르면 거절되어 **아무 일도 없었다**
+         *     (사용자 보고: 시험 데이터가 있다고 묻길래 지운다고 했는데 안 지워진다). 재료와 같은 「다른
+         *     문」 을 둔다 — 무엇이 사라지는지 먼저 보고(`delete-plan`), **시험은 따로 허락을 받는다.**
+         *     휴지통에서 시료를 되살리면 함께 지운 시편 · 시험이 같이 돌아온다.
+         */
+        post: operations["delete_sample_cascade_api_samples__sample_id__delete_cascade_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/samples/{sample_id}/delete-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Sample Delete Plan
+         * @description 지우기 전에 **무엇이 함께 사라지는지** — 재료의 `delete-plan` 과 같다(2026-10-20).
+         */
+        get: operations["sample_delete_plan_api_samples__sample_id__delete_plan_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/samples/{sample_id}/mill-check": {
@@ -4587,6 +6406,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/server/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Exports
+         * @description 만들어 둔 내보내기들. 최근 것부터.
+         *
+         *     **무엇이 들었는지 함께 준다**(부서·곡선·문헌·줄 수). 폴더 이름만 보이면
+         *     「이게 곡선 포함이었나」 를 열어 봐야 알고, 그때는 이미 건넨 뒤다.
+         */
+        get: operations["list_exports_api_server_exports_get"];
+        put?: never;
+        /**
+         * Create Export
+         * @description 물성 데이터를 CSV 묶음으로 뽑는다. **큐에 넣고 바로 돌려준다.**
+         *
+         *     곡선까지 뽑으면 수 분에 수백 MB 다 — 요청을 붙잡으면 브라우저가 먼저 끊고,
+         *     그러면 사람은 실패한 줄 아는데 서버는 계속 만든다.
+         *
+         *     ## 되돌릴 수 없는 일이라 감사에 남긴다
+         *
+         *     나간 파일은 회수가 안 되고, 그 파일 안에서는 **부서 가시성도 뜻이 없다.**
+         *     누가 언제 무엇을 뽑았는지는 반년 뒤에 실제로 물어질 수 있다.
+         */
+        post: operations["create_export_api_server_exports_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/server/info": {
         parameters: {
             query?: never;
@@ -4644,6 +6498,165 @@ export interface paths {
          * @description 실패한 작업을 처음부터 다시. 워커가 다음 틱에 집어 간다.
          */
         post: operations["retry_api_server_queue__job_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/linked": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Linked
+         * @description **화면의 「SP」 배지** — 한 대상 종류(기준정보는 한 축)에 이어진 SP 객체를 한 번에.
+         *
+         *     화면은 줄마다 묻지 않는다 — 한 번 받아 대상 키로 찾는다. 연결 목록(`/links`)과 달리 대상
+         *     이름을 다시 찾지 않는다(화면이 이미 갖고 있다). SP 쪽 이름 · 사라짐은 한 질의로 붙인다.
+         */
+        get: operations["list_linked_api_sp_core_linked_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Links */
+        get: operations["list_links_api_sp_core_links_get"];
+        put?: never;
+        /**
+         * Create Links
+         * @description 잇는다 — **기본이 미리보기다.** `dry_run: false` 일 때만 잇고, 오류가 한 줄이라도 있으면
+         *     하나도 안 잇는다(422).
+         */
+        post: operations["create_links_api_sp_core_links_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/links/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remove Links
+         * @description 끊는다 — 기본이 미리보기다. 없는 id 는 이유와 함께 말한다.
+         */
+        post: operations["remove_links_api_sp_core_links_remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/match": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Match
+         * @description 한 SP 타입을 한 대상과 견준다 — **쓰지 않는다.** 후보는 사람이 보고 잇는다.
+         */
+        get: operations["match_api_sp_core_match_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/objects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Objects */
+        get: operations["list_objects_api_sp_core_objects_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/objects/{type_slug}/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Object */
+        get: operations["get_object_api_sp_core_objects__type_slug___key__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Status
+         * @description **지금 무엇을 받아 두었나** — 설정 · 타입마다 받은 수 · 최근 실행 · 연결 수.
+         */
+        get: operations["status_api_sp_core_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sp-core/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request Sync
+         * @description 받기를 **지금** 부른다 — 워커가 돈다(보통은 하루 한 번 저절로).
+         */
+        post: operations["request_sync_api_sp_core_sync_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4719,6 +6732,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/specimens/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete Specimens
+         * @description 고른 시편을 **매달린 시험까지** 한꺼번에 지운다 — 시험은 따로 허락(2026-10-20).
+         *
+         *     사용자 보고: 잘못된 옵션으로 올린 시험을 치우려면 시험을 하나씩 지운 뒤에야 시편을 지울
+         *     수 있었다. 소프트 삭제이고 휴지통에서 되살린다. 돌려주는 것은 요청한 것이 아니라
+         *     **지운 것**이다. `DELETE` 가 아니라 `POST /delete` 인 이유는 시험 · 재료 쪽과 같다.
+         */
+        post: operations["delete_specimens_api_specimens_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/specimens/delete-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Specimen Delete Plan
+         * @description 고른 시편을 지우면 **무엇이 함께 사라지는가** — 쓰지 않는다(2026-10-20).
+         *
+         *     시험은 **허락했다고 치고** 센다 — 창이 「시험 N건도 함께 지웁니다」 칸을 띄우려면 그 수를
+         *     알아야 한다. 허락 없이 지우면 그 시편들은 이유와 함께 남는다(`delete`).
+         */
+        post: operations["specimen_delete_plan_api_specimens_delete_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/specimens/facets": {
         parameters: {
             query?: never;
@@ -4736,6 +6796,59 @@ export interface paths {
         get: operations["specimen_facets_api_specimens_facets_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/specimens/relocate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relocate
+         * @description 고른 시편을 **다른 두께의 같은 재료**로 옮긴다.
+         *
+         *     옮겨 갈 재료가 같은 부서에 있으면 그리로 합치고, 없으면 원 재료를 복사해 두께만 바꿔
+         *     만든다. 시료는 고른 시편이 전부면 통째로, 일부면 로트 정보를 복사한 새 시료로 간다.
+         *     이름은 시험까지 새 재료 기준으로 바뀐다.
+         *
+         *     **걸린 카드에는 코멘트가 반드시 붙는다**(`card_actions` 로 사용 중지도 고른다). 한 건이
+         *     막혀도 나머지 시편은 간다 — 막힌 것은 이유와 함께 돌려준다.
+         */
+        post: operations["relocate_api_specimens_relocate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/specimens/relocate-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relocate Plan
+         * @description 고른 시편을 **다른 두께의 같은 재료**로 옮기면 무엇이 어디로 가는지 — 쓰지 않는다.
+         *
+         *     두께가 다른 재료에 잘못 넣은 시편을 바로잡는 길이다(2026-09-29). 재료 수정으로 두께를
+         *     바꾸면 제대로 들어간 시료까지 함께 옮겨진다 — 그래서 고른 시편만 옮긴다.
+         *
+         *     **걸린 카드를 미리 보인다** — 옮기는 시험으로 만든 카드(확정 포함)와, 그 카드를 사용
+         *     중지할 수 있는지. 옮기는 것은 막지 않는다(`relocation` 머리말).
+         */
+        post: operations["relocate_plan_api_specimens_relocate_plan_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4800,6 +6913,76 @@ export interface paths {
          *     복사하면 그 순간 둘이 같아 보이고, 규격을 고쳐도 시편은 옛 값을 든 채 남는다.
          */
         put: operations["put_specimen_dimensions_api_specimens__specimen_id__dimensions_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/statistics/analysis/card-items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analysis Card Items
+         * @description 카드 항목 요약 — 재료군·분류 x 카드 항목란. **어느 재료에서 무엇까지 볼 수 있나.**
+         *
+         *     점탄성·경화식·소성 표는 스칼라가 아니라서 비교·분포에 안 나온다. 줄이 재료가 아니라
+         *     분류라 재료가 1만이어도 응답이 분류 수만큼이다 — 재료 줄은 `/card-items/materials`,
+         *     칸 하나의 값은 `/card-items/cell` 이 준다(재료마다 한 장에 싣던 첫 판은 1만 개에서
+         *     10 MB 였다).
+         */
+        get: operations["analysis_card_items_api_statistics_analysis_card_items_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/statistics/analysis/card-items/cell": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analysis Card Item Cell
+         * @description 칸 하나 — 카드마다 든 값, 그 항목란을 내는 시험의 채택 결과, 그 칸으로 갈 선언 물성.
+         *
+         *     **누를 때만 받는다** — 목록이 칸마다 값을 실으면 재료 수에 비례해 응답이 는다.
+         */
+        get: operations["analysis_card_item_cell_api_statistics_analysis_card_items_cell_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/statistics/analysis/card-items/materials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Analysis Card Item Rows
+         * @description 카드 항목 전체 — 재료 줄. **거르고 자르는 것은 서버다.**
+         *
+         *     `family`·`category` 는 요약에서 들어오는 길이고(같은 값), `item` 은 그 항목란이 **보이는**
+         *     재료만이다. 시험·선언만 있는 칸은 `with_sources` 일 때만 보인다 — 줄에도 열의 수에도.
+         */
+        get: operations["analysis_card_item_rows_api_statistics_analysis_card_items_materials_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -4904,13 +7087,18 @@ export interface paths {
         };
         /**
          * Analysis Spec Gap
-         * @description 선언한 값 vs 잰 값. **차이가 큰 것이 위로 온다.**
+         * @description 선언한 값 vs **같은 온도에서** 잰 값. **차이가 큰 것이 위로 온다.**
          *
          *     잇는 열쇠는 기준정보 항목의 `measured_key` 다 — 선언은 항목 이름(`탄성계수`)이고
          *     잰 값은 처리 결과의 스칼라 키(`youngs_modulus`)라, 항목이 「우리가 재는 값」 으로
          *     그 키를 들고 있다. 전에는 라벨 문자열로 이었는데(2026-09-05 점검) 용어를 개명하거나
          *     플러그인이 라벨을 바꾸면 오류 없이 「매칭 안 됨」 으로 빠졌다. 키가 없는 항목은
          *     전처럼 라벨로 잇는다 — 못 견주는 항목은 `unmatched_items` 로 돌려준다.
+         *
+         *     **온도를 맞춘다**(2026-11-15, `analysis.match_declared`). 선언 점의 온도 ±2 K 안의 잰 값만
+         *     견주고, 상온 선언이면 시험 온도 미기재 값도 넣어 그 수를 센다. 전에는 그 재료의 모든
+         *     온도의 잰 값 평균과 견줘, 23 ℃ · 80 ℃ 가 섞인 평균이 선언과의 차이로 섰다. 그 온도의 잰
+         *     값이 없으면 줄은 「견줄 잰 값 없음」(평균 · 차이 `null`)으로 맨 아래에 남는다.
          */
         get: operations["analysis_spec_gap_api_statistics_analysis_spec_gap_get"];
         put?: never;
@@ -4999,10 +7187,10 @@ export interface paths {
         };
         /**
          * Material Statistics
-         * @description 이 재료의 물성. **묶음은 시험종류 + 방향이다.**
+         * @description 이 재료의 물성. **묶음은 시험종류 + 방향 + 시험 온도다.**
          *
          *     인장은 압연 방향에 따라 물성이 다르다 — MD 와 TD 를 한 통계로 묶으면 CV 가
-         *     크게 나오는데 그것은 산포가 아니라 다른 것을 섞은 것이다.
+         *     크게 나오는데 그것은 산포가 아니라 다른 것을 섞은 것이다. 온도도 같다(2026-11-15).
          */
         get: operations["material_statistics_api_statistics_materials__material_id__get"];
         put?: never;
@@ -5099,10 +7287,10 @@ export interface paths {
          * List Runs
          * @description **가시 범위와 기본 필터는 다른 것이다.**
          *
-         *     가시 범위(`visible_runs`)는 "볼 권한이 있는가"이고 재료를 따라간다. 그런데
-         *     화면이 `/w/:slug/tests` 라고 말해 놓고 전사를 보여 주면, 사이드바의 '부서'
-         *     라는 말이 거짓이 된다. 부서가 하나뿐인 동안은 드러나지 않지만 두 번째 부서가
-         *     쓰기 시작하면 바로 이상해진다.
+         *     가시 범위(`visible_runs`)는 "볼 권한이 있는가"이고 재료를 따라간다 — 전원이
+         *     전부 본다(ADR 0035). `workspace` 는 **그 부서가 등록한 시험만** 남기는 거르기다.
+         *     전에는 화면 주소(`/w/:slug/tests`)가 이것을 정했는데, 상단 부서 선택기와 함께
+         *     부서 주소를 걷으면서(3단계) 목록의 거르기(`/tests?workspace=`)가 됐다.
          *
          *     `workspace` 는 **좁히기만 한다.** 권한을 넓히지 않는다 — 남의 부서 slug 를
          *     넣어도 원래 볼 수 있던 것 안에서만 걸러진다.
@@ -5110,12 +7298,23 @@ export interface paths {
          *     `adopted=false` 는 **"올렸는데 아직 아무것도 안 한 것"** 을 세는 자리다.
          *     부서 홈이 "처리 대기 N건" 을 말하려면 서버가 세야 한다 — 목록을 받아 화면이
          *     세면 상한(`limit`)에 걸린 순간 숫자가 조용히 틀린다.
+         *
+         *     ## 이름 말고 다른 조건으로(2026-09-29)
+         *
+         *     시험일 기간 · 장비 · **시험 조건의 범위**(「80~100 °C 에서 잰 것」). 조건은 부서마다
+         *     칸 이름이 달라서(`temp`·`temperature`) 표준 키(`canonical_key`)로 모아 묻는다 — 값
+         *     검색(`/catalog/properties/search`)과 같은 규칙이고, 칸을 표준 키에 안 이은 시험 종류는
+         *     안 걸린다. 단위는 필수다 — 「80」 만으로는 °C 인지 K 인지 모른다.
          */
         get: operations["list_runs_api_test_runs_get"];
         put?: never;
         /**
          * Upload Test Run
          * @description 원본을 받아 저장하고 파싱을 큐에 넣는다. 202 를 준다 — 아직 안 끝났다.
+         *
+         *     **읽을 형식을 처음부터 고를 수 있다**(`profile_key`, 2026-10-20). 사용자 보고: 맞는 형식이
+         *     둘 이상인 파일을 자동이 다른 형식으로 골라 곡선 하나로 읽혔고, 올릴 때 고를 방법이
+         *     없어 잘못 읽힌 뒤에 「다시 읽기」 를 해야 했다. 고르면 「다시 읽기」 의 고정과 같다.
          */
         post: operations["upload_test_run_api_test_runs_post"];
         delete?: never;
@@ -5348,6 +7547,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test-runs/{run_id}/hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hold Run
+         * @description **물성 사용 보류**를 건다(2026-11-14, VOC 60) — 자료 관리자만, 사유와 함께.
+         *
+         *     걸리면 채택 · 카드 생성이 막히고 통계 · 분석 · 글로벌 피팅에서 빠진다(`shared/holds.py`).
+         *     이미 만든 카드는 값이 불변이라 **비고**를 붙인다 — 「근거 시험 하나가 보류됐다」. 사유를
+         *     바꾸려면 다시 건다(덮어쓴다). 등록자가 아니라 자료 관리자가 푸는 이유: 스스로 풀 수 있으면
+         *     보류가 뜻이 없다.
+         */
+        post: operations["hold_run_api_test_runs__run_id__hold_post"];
+        /**
+         * Release Run
+         * @description 물성 사용 보류를 푼다 — 자료 관리자만. 보류 중이 아니면 그대로 돌려준다.
+         */
+        delete: operations["release_run_api_test_runs__run_id__hold_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test-runs/{run_id}/instrument-dimensions": {
         parameters: {
             query?: never;
@@ -5493,9 +7721,9 @@ export interface paths {
          * Create Test Type
          * @description 새 시험 종류. **배포 없이 추가된다** — 그것이 정의를 데이터로 둔 이유다.
          *
-         *     **부서 관리자도 만든다**(ADR 0006). 새 장비를 붙이는 일은 사업부에서 시작되고,
-         *     새 장비란 대개 없는 종류를 재는 장비다. 시스템 관리자만 만들 수 있게 두었을
-         *     때는 형식 프로파일 화면에서 매핑을 다 끝낸 뒤 저장 순간 403 이 났다.
+         *     **누구나 만든다**(ADR 0035 3단계 — 전에는 부서 관리자, 그 전에는 시스템 관리자,
+         *     ADR 0006). 새 장비를 붙이는 일은 사업부에서 시작되고, 새 장비란 대개 없는
+         *     종류를 재는 장비다. 고치는 사람은 등록자 · 편집을 받은 부서 · 자료 관리자다.
          *
          *     키는 **전사에서 유일하다.** 두 부서가 같은 시험을 하면 종류를 둘로 만들 것이
          *     아니라 하나를 같이 써야 하고, 여기서 부딪히면 그 사실을 알게 된다.
@@ -5645,7 +7873,7 @@ export interface paths {
         };
         /**
          * List Trash
-         * @description 지운 것. **최근에 지운 것부터.**
+         * @description 지운 것 — **이 사람이 되살릴 수 있는 것만.** 최근에 지운 것부터.
          *
          *     줄마다 「되살리면 무엇이 함께 오는가」 와 「왜 못 되살리는가」 를 함께 낸다 —
          *     화면이 그것을 스스로 세게 하면 사람이 본 숫자와 실제가 어긋난다.
@@ -5719,7 +7947,10 @@ export interface paths {
         put?: never;
         /**
          * Restore
-         * @description 되살린다 — 이 행과 그 아래 **함께 지워진** 것 전부.
+         * @description 되살린다 — 이 행과 그 아래 **함께 지워진** 것 전부. 그 전부를 고칠 수 있어야 한다.
+         *
+         *     보존기간이 지나 파일이 정리된 시험이 끼어 있어도 막지 않는다 — 응답의 `notice` 가 「곡선
+         *     없이 돌아온다」 를 말한다.
          */
         post: operations["restore_api_trash__kind___item_id__restore_post"];
         delete?: never;
@@ -5743,6 +7974,99 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/units/convert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Convert
+         * @description 환산 — **표가 아는 만큼만, 서버가.**
+         *
+         *     `to` 를 비우면 그 차원의 저장 단위(SI)로. 차원이 다르면 거절한다 — 「항복강도를
+         *     °C 로」 는 숫자는 나와도 뜻이 없다. 모르는 단위는 표의 까닭(`UnknownUnit.hint`)
+         *     을 그대로 옮긴다: 「모르는 단위」 와 「대소문자로 갈리는 단위」 는 다음에 할 일이
+         *     다르다.
+         */
+        get: operations["convert_api_units_convert_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/mcp-calls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Mcp Call
+         * @description MCP 서버가 도구 하나를 마칠 때 알린다 — **그 토큰의 주인 몫으로** 센다.
+         *
+         *     요청 수로는 도구 수를 못 센다(도구 하나가 여러 요청을 내고, 백엔드를 안 부르는 도구도
+         *     있다).
+         *     이 보고 자체는 요청 집계에서 뺀다(`usage_meter.SKIP_ROUTES`) — 두 번 세지 않게.
+         */
+        post: operations["report_mcp_call_api_usage_mcp_calls_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Usage Summary
+         * @description 기간의 사용 현황 한 장 — **시스템 관리자만.** 사람마다의 사용량이 실린다.
+         */
+        get: operations["usage_summary_api_usage_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/viscoelastic/master-curves/{master_curve_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Master Curve
+         * @description 마스터커브를 **지운다 — 되돌릴 수 없다.** 그 곡선에 맞춘 Prony 도 함께 사라진다.
+         *
+         *     v1.285.0 보고: 잘못 만든 마스터커브 · Prony 를 지울 길이 없었다. 처리 결과 지우기와 같이
+         *     두 가지는 막는다 — **대표**(재료 묶음이 읽는 것 — 먼저 옮기거나 해제한다)와 **카드가
+         *     근거로 든 것**. 감사에 남긴다.
+         */
+        delete: operations["delete_master_curve_api_viscoelastic_master_curves__master_curve_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5788,7 +8112,14 @@ export interface paths {
          *     처리 결과의 **채택**과 같은 자리다 — 여러 벌 만들고 하나를 고른다.
          */
         post: operations["set_primary_api_viscoelastic_master_curves__master_curve_id__primary_post"];
-        delete?: never;
+        /**
+         * Unset Primary
+         * @description **대표에서 내린다** — 그 시험에 대표가 없어진다(2026-10-22, v1.285.0 보고).
+         *
+         *     대표가 없는 시험은 재료의 Prony 묶음에 들어가지 않는다(이유를 대고 막는다) — 최신 것을
+         *     말없이 대신 쓰지 않는다. 채택을 거두는 것과 같은 자리다.
+         */
+        delete: operations["unset_primary_api_viscoelastic_master_curves__master_curve_id__primary_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5813,6 +8144,69 @@ export interface paths {
          */
         post: operations["create_prony_fit_api_viscoelastic_master_curves__master_curve_id__prony_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/viscoelastic/modulus-tables/{table_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Modulus Table
+         * @description 표를 지운다. 만든 사람이거나 고칠 수 있는 사람 — 카드가 근거로 들었으면 막는다.
+         */
+        delete: operations["delete_modulus_table_api_viscoelastic_modulus_tables__table_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/viscoelastic/modulus-tables/{table_id}/companions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Companion Tables
+         * @description 이 표와 **시편 평균**을 낼 수 있는 다른 시험의 표 — 카드 만들기 창이 고르게 한다.
+         */
+        get: operations["list_companion_tables_api_viscoelastic_modulus_tables__table_id__companions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/viscoelastic/prony/{fit_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Prony Fit
+         * @description Prony 적합 하나를 지운다. 카드가 근거로 들었으면 막는다.
+         *
+         *     재료의 Prony 묶음은 마스터커브마다 **가장 최근 적합**을 쓴다 — 최근 것을 지우면 다음
+         *     계산부터 그 앞 적합이 쓰인다(화면의 확인 창이 그것을 말한다).
+         */
+        delete: operations["delete_prony_fit_api_viscoelastic_prony__fit_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5890,6 +8284,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/viscoelastic/runs/{test_run_id}/modulus-tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Modulus Tables */
+        get: operations["list_modulus_tables_api_viscoelastic_runs__test_run_id__modulus_tables_get"];
+        put?: never;
+        /**
+         * Create Modulus Table
+         * @description **주파수를 골라 온도별 E′ · E″ · tan δ 표를 만든다**(v1.285.0 보고).
+         *
+         *     DMA 온도별 E′ 를 잰 물성으로 넘길 길이 없어 재료에 적어 둔 값(출처 추정)으로만 넣고 있었다.
+         *     다온도 파일(온도마다 곡선) · 램프를 나눈 곡선 · 1 Hz 온도 스윕 한 곡선을 다 받는다. 그
+         *     주파수가 스윕 범위 밖인 온도는 외삽하지 않고 빼며, 왜 뺐는지 `notes` 에 남는다.
+         */
+        post: operations["create_modulus_table_api_viscoelastic_runs__test_run_id__modulus_tables_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/viscoelastic/runs/{test_run_id}/sweeps": {
         parameters: {
             query?: never;
@@ -5928,6 +8347,30 @@ export interface paths {
         put?: never;
         /** Create Item */
         post: operations["create_item_api_voc_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/voc/contents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Contents
+         * @description 게시판의 글을 **본문 · 이력째로** — 「내용 복사」 가 범위를 모으는 자리(2026-11-07).
+         *
+         *     거르기는 목록과 같고(`_board`), 번호 범위(`seq_from` ~ `seq_to`, 양끝 포함)와 고른 건
+         *     (`ids`)을 더 받는다. 차례도 목록과 같이 최신이 위다. 이력 · 첨부 · 이름은 쪽마다 한
+         *     번씩 묶어 읽는다 — 건마다 읽으면 200건짜리 쪽이 600번 묻는다.
+         */
+        get: operations["list_contents_api_voc_contents_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6678,7 +9121,11 @@ export interface paths {
         };
         /**
          * List Runs
-         * @description 내 부서의 작업들. **진행 중인 것이 먼저다** — 「계속」 이 이 목록이다.
+         * @description 작업들. **진행 중인 것이 먼저다** — 「계속」 이 이 목록이다.
+         *
+         *     `scope=mine`(기본)은 **내가 이어 할 수 있는 것** — 내 부서의 작업과 내가 시작한 것.
+         *     `all` 은 전사다(ADR 0035 3단계 — 보기는 전원). 기본을 좁히는 이유는 이 목록이
+         *     「계속」 이라서다: 남의 부서 작업이 섞이면 이어 할 것이 안 보인다.
          */
         get: operations["list_runs_api_workbench_runs_get"];
         put?: never;
@@ -7050,6 +9497,11 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Is Data Manager
+             * @default false
+             */
+            is_data_manager: boolean;
             /** Is System Admin */
             is_system_admin: boolean;
             /** Memberships */
@@ -7069,6 +9521,96 @@ export interface components {
         AccountSummaryOut: {
             /** Active System Admins */
             active_system_admins: number;
+        };
+        /**
+         * ActiveDayOut
+         * @description 그날 쓴 사람 수 — 화면 · MCP · 둘 중 하나라도.
+         */
+        ActiveDayOut: {
+            /** Any */
+            any: number;
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Mcp */
+            mcp: number;
+            /** Web */
+            web: number;
+        };
+        /** ActivityOut */
+        ActivityOut: {
+            /** Any Users */
+            any_users: number;
+            /** Average Daily */
+            average_daily: number;
+            /** Both Users */
+            both_users: number;
+            /** By Day */
+            by_day: components["schemas"]["ActiveDayOut"][];
+            /** Login Users */
+            login_users: number;
+            /** Logins */
+            logins: number;
+            /** Mcp Users */
+            mcp_users: number;
+            /** Web Users */
+            web_users: number;
+        };
+        /** AdoptManyItem */
+        AdoptManyItem: {
+            /** Result Id */
+            result_id: string | null;
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+        };
+        /** AdoptManyItemOut */
+        AdoptManyItemOut: {
+            /** Adopted Result Id */
+            adopted_result_id?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Previous Adopted Id */
+            previous_adopted_id?: string | null;
+            /** Record Name */
+            record_name: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "unchanged" | "failed";
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+        };
+        /** AdoptManyOut */
+        AdoptManyOut: {
+            /** Changed */
+            changed: number;
+            /** Failed */
+            failed: number;
+            /** Items */
+            items: components["schemas"]["AdoptManyItemOut"][];
+            /** Requested */
+            requested: number;
+            /** Unchanged */
+            unchanged: number;
+        };
+        /** AdoptManyRequest */
+        AdoptManyRequest: {
+            /**
+             * Confirm Warnings
+             * @default false
+             */
+            confirm_warnings: boolean;
+            /** Items */
+            items: components["schemas"]["AdoptManyItem"][];
         };
         /** AliasCandidateAccept */
         AliasCandidateAccept: {
@@ -7154,6 +9696,11 @@ export interface components {
         };
         /** AnalysisDistributionOut */
         AnalysisDistributionOut: {
+            /**
+             * Duplicate Count
+             * @default 0
+             */
+            duplicate_count: number;
             /** Group By */
             group_by: string;
             /** Groups */
@@ -7188,6 +9735,11 @@ export interface components {
         };
         /** AnalysisTrendOut */
         AnalysisTrendOut: {
+            /**
+             * Duplicate Count
+             * @default 0
+             */
+            duplicate_count: number;
             /** Group By */
             group_by: string;
             /** Scalar Key */
@@ -7217,6 +9769,53 @@ export interface components {
              */
             specimen_id: string;
         };
+        /**
+         * ApprovalAskIn
+         * @description 승인을 **부탁**한다(2026-10-15). 무엇을 왜 봐 달라는지 한 줄 — 비어도 된다.
+         */
+        ApprovalAskIn: {
+            /** Note */
+            note?: string | null;
+        };
+        /** ApprovalAskOut */
+        ApprovalAskOut: {
+            /** Notified */
+            notified: number;
+            /** Pending */
+            pending: number;
+        };
+        /**
+         * ApprovalAskRecordOut
+         * @description 지난 승인 요청 한 번(2026-10-16).
+         */
+        ApprovalAskRecordOut: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** By Name */
+            by_name?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Pending */
+            pending: number;
+            /** Via */
+            via?: string | null;
+        };
+        /**
+         * ApprovalAskStatusOut
+         * @description 승인 요청 단추가 볼 것 — **서버가 센 수**와 지난 요청(2026-10-16).
+         *
+         *     화면이 재료 쪽 값만 세면 서버(시료 · 밀시트까지)와 수가 갈렸다. 여기서 같은 수를 받는다.
+         */
+        ApprovalAskStatusOut: {
+            last?: components["schemas"]["ApprovalAskRecordOut"] | null;
+            /** Next Allowed At */
+            next_allowed_at?: string | null;
+            /** Pending */
+            pending: number;
+        };
         /** ApproveRequest */
         ApproveRequest: {
             /**
@@ -7226,6 +9825,21 @@ export interface components {
             role: string;
             /** Workspace Slug */
             workspace_slug?: string | null;
+        };
+        /** AreaOut */
+        AreaOut: {
+            /** Area */
+            area: string;
+            /** Errors */
+            errors: number;
+            /** Label */
+            label: string;
+            /** Mcp */
+            mcp: number;
+            /** Reads */
+            reads: number;
+            /** Writes */
+            writes: number;
         };
         /** AshbyAxisOut */
         AshbyAxisOut: {
@@ -7260,6 +9874,11 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            /**
+             * Tier
+             * @default 3
+             */
+            tier: number;
             /** X */
             x: number;
             /** Y */
@@ -7405,8 +10024,17 @@ export interface components {
              * @default false
              */
             adopted: boolean;
+            /** Curve Key */
+            curve_key?: string | null;
+            /** Curve Label */
+            curve_label?: string | null;
             /** Error */
             error?: string | null;
+            /**
+             * Failures
+             * @default []
+             */
+            failures: components["schemas"]["StepFailureOut"][];
             /**
              * Previous
              * @default []
@@ -7430,6 +10058,13 @@ export interface components {
              * Format: uuid
              */
             test_run_id: string;
+            /** Warning */
+            warning?: string | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["ResultWarningOut"][];
         };
         /** BatchOut */
         BatchOut: {
@@ -7455,6 +10090,11 @@ export interface components {
              */
             adopt: boolean;
             /**
+             * Curves
+             * @default first
+             */
+            curves: ("first" | "all") | string[];
+            /**
              * Dry Run
              * @default false
              */
@@ -7464,9 +10104,9 @@ export interface components {
             /** Source Curve Key */
             source_curve_key?: string | null;
             /** Steps */
-            steps: {
+            steps?: {
                 [key: string]: unknown;
-            }[];
+            }[] | null;
             /** Test Run Ids */
             test_run_ids: string[];
         };
@@ -7517,6 +10157,30 @@ export interface components {
             items: components["schemas"]["BatchUndoItem"][];
         };
         /**
+         * BlockPlotOut
+         * @description 블록 그래프 선언 — 점은 `rows` 의 `x` · `y`, `hollow` 가 참이면 빈 점, `line` 은 계수
+         *     선.
+         */
+        BlockPlotOut: {
+            /** Hollow */
+            hollow?: string | null;
+            line?: components["schemas"]["PowerLineOut"] | null;
+            /**
+             * Log X
+             * @default false
+             */
+            log_x: boolean;
+            /**
+             * Log Y
+             * @default false
+             */
+            log_y: boolean;
+            /** X */
+            x: string;
+            /** Y */
+            y: string;
+        };
+        /**
          * BlockSpecOut
          * @description 물성 블록 한 갈래의 선언.
          *
@@ -7536,6 +10200,7 @@ export interface components {
             kind_priority?: number | null;
             /** Label */
             label: string;
+            plot?: components["schemas"]["BlockPlotOut"] | null;
             /** Produces */
             produces: components["schemas"]["CardValueOut"][];
             /** Rows */
@@ -7631,6 +10296,12 @@ export interface components {
              * @default {}
              */
             conditions: string;
+            /**
+             * Curve Origin
+             * @description 곡선 출처 — measured · digitized · deck_restored · synthetic (ADR 0096)
+             * @default measured
+             */
+            curve_origin: string;
             /** Division */
             division?: string | null;
             /** File */
@@ -7641,6 +10312,11 @@ export interface components {
             note?: string | null;
             /** Operator */
             operator?: string | null;
+            /**
+             * Profile Key
+             * @description 읽을 형식(프로파일) key. 비우면 지문으로 자동으로 고른다
+             */
+            profile_key?: string | null;
             /**
              * Specimen Id
              * Format: uuid
@@ -7691,15 +10367,44 @@ export interface components {
             /** Query */
             query: string;
         };
+        /**
+         * BomDeckFallbackOut
+         * @description 소성 없이 나간 줄 — **조용히 탄성으로 바꾸지 않았다는 증거**(2026-11-17).
+         */
+        BomDeckFallbackOut: {
+            /** Format */
+            format: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "elastic" | "yield_from_uts";
+            /** Mid */
+            mid: number;
+            /** Name */
+            name: string;
+            /** Why */
+            why: string;
+        };
         /** BomDeckIn */
         BomDeckIn: {
+            /** Base Deck */
+            base_deck?: string | null;
             /** Format */
             format?: string | null;
             /**
-             * Lit Format
-             * @default dyna_elastic
+             * Keep Deck Values
+             * @default false
              */
-            lit_format: string;
+            keep_deck_values: boolean;
+            /** Lit Format */
+            lit_format?: string | null;
+            /**
+             * On Missing Yield
+             * @default elastic
+             * @enum {string}
+             */
+            on_missing_yield: "elastic" | "reject";
             /** Rows */
             rows: components["schemas"]["BomDeckRowIn"][];
             /** Units */
@@ -7709,14 +10414,36 @@ export interface components {
         BomDeckOut: {
             /** Card Count */
             card_count: number;
+            /**
+             * Digitized Curve Count
+             * @default 0
+             */
+            digitized_curve_count: number;
+            /**
+             * Fallbacks
+             * @default []
+             */
+            fallbacks: components["schemas"]["BomDeckFallbackOut"][];
             /** Filename */
             filename: string;
             /** Format Family */
             format_family: string;
             /** Literature Count */
             literature_count: number;
+            /** Literature Format */
+            literature_format?: string | null;
+            /**
+             * Measured Curve Count
+             * @default 0
+             */
+            measured_curve_count: number;
             /** Notes */
             notes: string[];
+            /**
+             * Rows
+             * @default []
+             */
+            rows: components["schemas"]["BomDeckRowOut"][];
             /** Skipped */
             skipped: components["schemas"]["BomDeckSkippedOut"][];
             /**
@@ -7754,6 +10481,68 @@ export interface components {
              */
             synthesize: boolean;
         };
+        /**
+         * BomDeckRowOut
+         * @description 줄 하나가 무엇으로 나갔나 — **덱의 MID 에서 카드 · 재료 · 시험으로 거꾸로 가는
+         *     길**(2026-11-17).
+         *
+         *     전에는 재료 id 만 준 줄에서 서버가 어느 카드를 골랐는지가 덱 글자 안의 주석뿐이었고, 그
+         *     주석에도 재료 · 시험 id 가 없었다. 그래서 덱 값의 출처를 되짚을 수 없었다(HWAX 연결).
+         */
+        BomDeckRowOut: {
+            /** Card Code */
+            card_code?: string | null;
+            /** Card Id */
+            card_id?: string | null;
+            /** Card Status */
+            card_status?: string | null;
+            /** Catalog Material Id */
+            catalog_material_id?: string | null;
+            /** Catalog Material Name */
+            catalog_material_name?: string | null;
+            /** Curve Origin */
+            curve_origin?: string | null;
+            /** Fallback */
+            fallback?: ("elastic" | "yield_from_uts") | null;
+            /** Format */
+            format?: string | null;
+            /**
+             * Kept
+             * @default {}
+             */
+            kept: {
+                [key: string]: number;
+            };
+            /** Material Code */
+            material_code?: string | null;
+            /** Material Id */
+            material_id?: string | null;
+            /** Material Name */
+            material_name?: string | null;
+            /** Mid */
+            mid: number;
+            /** Name */
+            name: string;
+            /** Source */
+            source?: ("card" | "literature") | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "rendered" | "skipped";
+            /**
+             * Test Run Codes
+             * @default []
+             */
+            test_run_codes: string[];
+            /**
+             * Test Run Ids
+             * @default []
+             */
+            test_run_ids: string[];
+            /** Why */
+            why?: string | null;
+        };
         /** BomDeckSkippedOut */
         BomDeckSkippedOut: {
             /** Mid */
@@ -7762,6 +10551,121 @@ export interface components {
             name: string;
             /** Why */
             why: string;
+        };
+        /** BomPartCandidateOut */
+        BomPartCandidateOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** BomPartImportOut */
+        BomPartImportOut: {
+            /** Applied */
+            applied: boolean;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Materials */
+            materials: components["schemas"]["BomPartMaterialOut"][];
+            /** Rows */
+            rows: components["schemas"]["BomPartRowOut"][];
+        };
+        /** BomPartImportRequest */
+        BomPartImportRequest: {
+            /** Choices */
+            choices?: {
+                [key: string]: string;
+            };
+            /** Division */
+            division?: string | null;
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Rows */
+            rows: components["schemas"]["BomPartRowIn"][];
+            /** Source Ref */
+            source_ref?: string | null;
+        };
+        /** BomPartMaterialOut */
+        BomPartMaterialOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** New */
+            new: number;
+        };
+        /** BomPartRowIn */
+        BomPartRowIn: {
+            /** Division */
+            division?: string | null;
+            /** Material */
+            material?: string | null;
+            /** Part */
+            part?: string | null;
+            /** Part Code */
+            part_code?: string | null;
+            /** Product */
+            product?: string | null;
+        };
+        /**
+         * BomPartRowOut
+         * @description BOM 한 줄과 판정 — 어느 재료로 가는지, 못 가면 왜인지.
+         */
+        BomPartRowOut: {
+            /** Candidates */
+            candidates?: components["schemas"]["BomPartCandidateOut"][];
+            /** Division */
+            division: string | null;
+            /** Index */
+            index: number;
+            /** Material */
+            material: string;
+            /** Material Id */
+            material_id?: string | null;
+            /** Material Name */
+            material_name?: string | null;
+            /** Part */
+            part: string | null;
+            /** Part Code */
+            part_code: string | null;
+            /** Product */
+            product: string | null;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "new" | "exists" | "unmatched" | "ambiguous" | "blocked" | "error";
+        };
+        /**
+         * BuiltinFormatOut
+         * @description 기본 제공 형식(코드 렌더러) 하나 — **멈춘 것도 보인다.**
+         *
+         *     내보내기 형식 목록(`/fitting/formats`)은 멈춘 것을 뺀다. 그런데 다시 쓰게 하려면
+         *     멈춘 것이 어딘가에 보여야 한다 — 이 목록이 그 자리다.
+         */
+        BuiltinFormatOut: {
+            /** Describe */
+            describe: string;
+            /** Extension */
+            extension: string;
+            hold: components["schemas"]["FormatHoldOut"] | null;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
         };
         /** BulkApproveIn */
         BulkApproveIn: {
@@ -7863,7 +10767,7 @@ export interface components {
             density?: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Details */
@@ -7889,7 +10793,7 @@ export interface components {
             spec_thickness?: number | null;
             /**
              * Spec Thickness Unit
-             * @default mm
+             * @default m
              */
             spec_thickness_unit: string;
             /** Workspace Slug */
@@ -7928,7 +10832,7 @@ export interface components {
             density?: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Distributor */
@@ -7961,7 +10865,7 @@ export interface components {
             gauge_length?: number | null;
             /**
              * Length Unit
-             * @default mm
+             * @default m
              */
             length_unit: string;
             /** Note */
@@ -8076,6 +10980,134 @@ export interface components {
             /** Specimen Name */
             specimen_name: string;
         };
+        /** CardBlockCreate */
+        CardBlockCreate: {
+            /**
+             * Cross Orientation
+             * @default false
+             */
+            cross_orientation: boolean;
+            /** Curve X */
+            curve_x?: string | null;
+            /** Curve Y */
+            curve_y?: string | null;
+            /**
+             * From Tests
+             * @default []
+             */
+            from_tests: string[];
+            /**
+             * Help
+             * @default
+             */
+            help: string;
+            /** Key */
+            key: string;
+            /** Kind Priority */
+            kind_priority?: number | null;
+            /** Label */
+            label: string;
+            /**
+             * Measured
+             * @default false
+             */
+            measured: boolean;
+            /**
+             * Produces
+             * @default []
+             */
+            produces: components["schemas"]["CardSlotIn"][];
+            /**
+             * Rows
+             * @default []
+             */
+            rows: components["schemas"]["CardSlotIn"][];
+            /**
+             * Sort Order
+             * @default 200
+             */
+            sort_order: number;
+        };
+        /** CardBlockOut */
+        CardBlockOut: {
+            /** Card Count */
+            card_count: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Cross Orientation */
+            cross_orientation: boolean;
+            /** Curve X */
+            curve_x: string | null;
+            /** Curve Y */
+            curve_y: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** From Tests */
+            from_tests: string[];
+            /** Help */
+            help: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Installed */
+            installed: boolean;
+            /** Key */
+            key: string;
+            /** Kind Priority */
+            kind_priority: number | null;
+            /** Label */
+            label: string;
+            /** Measured */
+            measured: boolean;
+            /** Produces */
+            produces: components["schemas"]["CardSlotIn"][];
+            /** Rows */
+            rows: components["schemas"]["CardSlotIn"][];
+            /** Sort Order */
+            sort_order: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * CardBlockUpdate
+         * @description **키는 없다** — 카드가 그 키로 값을 들고 있어 못 바꾼다.
+         */
+        CardBlockUpdate: {
+            /** Cross Orientation */
+            cross_orientation?: boolean | null;
+            /** Curve X */
+            curve_x?: string | null;
+            /** Curve Y */
+            curve_y?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** From Tests */
+            from_tests?: string[] | null;
+            /** Help */
+            help?: string | null;
+            /** Kind Priority */
+            kind_priority?: number | null;
+            /** Label */
+            label?: string | null;
+            /** Measured */
+            measured?: boolean | null;
+            /** Produces */
+            produces?: components["schemas"]["CardSlotIn"][] | null;
+            /** Rows */
+            rows?: components["schemas"]["CardSlotIn"][] | null;
+            /** Sort Order */
+            sort_order?: number | null;
+        };
         /**
          * CardBundleRequest
          * @description 카드 여럿을 한 묶음으로 내보낸다.
@@ -8094,7 +11126,7 @@ export interface components {
             format: string;
             /**
              * Units
-             * @default si
+             * @default mm_n_tonne
              */
             units: string;
         };
@@ -8130,6 +11162,286 @@ export interface components {
             /** Test Types */
             test_types: components["schemas"]["CardFacetOut"][];
         };
+        /** CardItemCardOut */
+        CardItemCardOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Label */
+            label: string;
+            /** Row Count */
+            row_count: number;
+            /** Status */
+            status: string;
+            /** Values */
+            values: components["schemas"]["CardItemValueOut"][];
+        };
+        /**
+         * CardItemCellOut
+         * @description 칸 하나의 속 — 누를 때만 받는다(`/analysis/card-items/cell`).
+         */
+        CardItemCellOut: {
+            /** Cards */
+            cards: components["schemas"]["CardItemCardOut"][];
+            /** Declared */
+            declared: components["schemas"]["CardItemValueOut"][];
+            /** State */
+            state: string;
+            /** Tests */
+            tests: components["schemas"]["CardItemTestOut"][];
+        };
+        /**
+         * CardItemColumnOut
+         * @description 카드 항목란 하나 — **아무 재료에도 없어도 열로 선다.**
+         *
+         *     수는 그 응답이 다룬 재료 가운데서 센다 — 요약은 전부, 전체는 거른 재료.
+         */
+        CardItemColumnOut: {
+            /** Card Materials */
+            card_materials: number;
+            /** Deprecated Materials */
+            deprecated_materials: number;
+            /** Help */
+            help: string;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Published Materials */
+            published_materials: number;
+            /** Registered */
+            registered: boolean;
+            /** Source Materials */
+            source_materials: number;
+            /** Tests */
+            tests: string[];
+        };
+        /**
+         * CardItemGroupOut
+         * @description 요약의 한 줄 — **재료가 아니라 분류다.** 재료가 1만이어도 줄은 분류 수다.
+         */
+        CardItemGroupOut: {
+            /** Card Materials */
+            card_materials: number;
+            /** Category */
+            category: string;
+            /** Cells */
+            cells: {
+                [key: string]: components["schemas"]["CardItemTallyOut"];
+            };
+            /** Family */
+            family: string;
+            /** Material Count */
+            material_count: number;
+            /** Source Only Materials */
+            source_only_materials: number;
+        };
+        /**
+         * CardItemRowOut
+         * @description 전체의 한 줄 — 재료 하나. **보이는 칸만** 싣는다.
+         */
+        CardItemRowOut: {
+            /** Category */
+            category: string;
+            /** Cells */
+            cells: {
+                [key: string]: components["schemas"]["CardItemStateOut"];
+            };
+            /** Family */
+            family: string;
+            /**
+             * Material Id
+             * Format: uuid
+             */
+            material_id: string;
+            /** Material Name */
+            material_name: string;
+        };
+        /** CardItemRowsOut */
+        CardItemRowsOut: {
+            /** Columns */
+            columns: components["schemas"]["CardItemColumnOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Rows */
+            rows: components["schemas"]["CardItemRowOut"][];
+            /** Total */
+            total: number;
+        };
+        /** CardItemStateOut */
+        CardItemStateOut: {
+            /** Card Count */
+            card_count: number;
+            /** Declared */
+            declared: boolean;
+            /** State */
+            state: string;
+            /** Tests */
+            tests: boolean;
+        };
+        /** CardItemSummaryOut */
+        CardItemSummaryOut: {
+            /** Card Material Count */
+            card_material_count: number;
+            /** Columns */
+            columns: components["schemas"]["CardItemColumnOut"][];
+            /** Groups */
+            groups: components["schemas"]["CardItemGroupOut"][];
+            /** Material Total */
+            material_total: number;
+            /** Source Only Count */
+            source_only_count: number;
+        };
+        /**
+         * CardItemTallyOut
+         * @description 분류 하나 · 항목란 하나 — 칸의 상태별 재료 수.
+         */
+        CardItemTallyOut: {
+            /** Deprecated */
+            deprecated: number;
+            /** Draft */
+            draft: number;
+            /** Published */
+            published: number;
+            /** Source */
+            source: number;
+        };
+        /**
+         * CardItemTestOut
+         * @description 이 항목란을 내는 시험 가운데 **채택된 결과가 있는 것.**
+         */
+        CardItemTestOut: {
+            /** Adopted Count */
+            adopted_count: number;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+        };
+        /**
+         * CardItemValueOut
+         * @description 항목란에 든 값 하나. 숫자는 **SI** 다 — 화면이 표시 단위로 바꾼다.
+         */
+        CardItemValueOut: {
+            /** Label */
+            label: string;
+            /** Si Unit */
+            si_unit: string;
+            /** Value */
+            value: number | string | null;
+        };
+        /**
+         * CardLineageOut
+         * @description 카드 하나의 계보 — 덱의 값이 어느 재료 · 시험 · 근거에서 왔나.
+         */
+        CardLineageOut: {
+            /**
+             * Basis
+             * @default {}
+             */
+            basis: {
+                [key: string]: unknown;
+            };
+            /** Card Code */
+            card_code: string;
+            /**
+             * Card Id
+             * Format: uuid
+             */
+            card_id: string;
+            /** Card Status */
+            card_status: string;
+            /**
+             * Declared Only
+             * @default false
+             */
+            declared_only: boolean;
+            /** Default Mid */
+            default_mid: number;
+            /** Label */
+            label?: string | null;
+            /** Material Code */
+            material_code?: string | null;
+            /** Material Id */
+            material_id?: string | null;
+            /** Material Name */
+            material_name?: string | null;
+            /** Orientation */
+            orientation?: string | null;
+            /** Sample Count */
+            sample_count?: number | null;
+            /**
+             * Test Runs
+             * @default []
+             */
+            test_runs: components["schemas"]["LineageRunOut"][];
+            /** Test Type */
+            test_type?: string | null;
+            /**
+             * Values
+             * @default []
+             */
+            values: components["schemas"]["LineageValueOut"][];
+        };
+        /**
+         * CardRemarkIn
+         * @description 카드에 남길 코멘트(2026-10-16) — 확정하지 않는 사유 · 검토 의견 · 보완 요청.
+         */
+        CardRemarkIn: {
+            /** Comment */
+            comment: string;
+        };
+        /**
+         * CardRemarkOut
+         * @description 카드에 붙은 코멘트(2026-09-29). **카드의 값·근거와 따로 산다** — 확정 카드에도.
+         */
+        CardRemarkOut: {
+            /** Comment */
+            comment?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By Id */
+            created_by_id?: string | null;
+            /** Created By Name */
+            created_by_name?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Message */
+            message: string;
+            /** Via */
+            via?: string | null;
+        };
+        /**
+         * CardSlotIn
+         * @description 항목란이 담는 값 하나, 또는 표의 열 하나.
+         */
+        CardSlotIn: {
+            /** Help */
+            help?: string | null;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Property Key */
+            property_key?: string | null;
+            /**
+             * Si Unit
+             * @default 1
+             */
+            si_unit: string;
+        };
         /**
          * CardValueOut
          * @description 카드에 담기는 값 하나의 이름과 뜻. **화면이 이것만으로 칸을 그린다.**
@@ -8141,6 +11453,11 @@ export interface components {
         CardValueOut: {
             /** Help */
             help?: string | null;
+            /**
+             * Is Span
+             * @default false
+             */
+            is_span: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -8149,6 +11466,21 @@ export interface components {
             property_key?: string | null;
             /** Si Unit */
             si_unit: string;
+        };
+        /**
+         * CardWarningOut
+         * @description 카드 근거의 경고 하나 — 대표를 만든 시험의 처리 결과가 든 것 · 시험끼리 다른 조건.
+         *
+         *     2026-11-14(VOC 53~58): 처리 경고가 채택 · 카드로 안 넘어와, 카드만 보면 그 값이 실측 치수로
+         *     낸 것인지 · 항복점 현상을 덮은 것인지 알 수 없었다. **막지 않는다** — 카드에 남긴다.
+         */
+        CardWarningOut: {
+            /** Label */
+            label: string;
+            /** Message */
+            message: string;
+            /** Record Name */
+            record_name?: string | null;
         };
         /**
          * CascadeDeleteOut
@@ -8179,6 +11511,311 @@ export interface components {
              * @default false
              */
             include_test_runs: boolean;
+        };
+        /**
+         * CatalogBatchAttachedOut
+         * @description 이미 있는 문헌 재료를 가리킨 항목이 어느 재료로 풀렸나.
+         */
+        CatalogBatchAttachedOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Key */
+            key: string;
+            /** Mt Id */
+            mt_id: number | null;
+            /** Name */
+            name: string;
+        };
+        /**
+         * CatalogBatchBundleIn
+         * @description **묶음 파일 하나**(ADR 0068) — 서버가 한 번에 받아 전부 되거나 전부 안 된다.
+         */
+        CatalogBatchBundleIn: {
+            batch: components["schemas"]["CatalogBatchMetaIn"];
+            /** Materials */
+            materials?: components["schemas"]["CatalogBatchMaterialIn"][];
+            /** Series */
+            series?: components["schemas"]["CatalogBatchSeriesIn"][];
+            /** Sources */
+            sources?: components["schemas"]["CatalogBatchSourceIn"][];
+            /** Values */
+            values?: components["schemas"]["CatalogBatchValueIn"][];
+        };
+        /** CatalogBatchCountOut */
+        CatalogBatchCountOut: {
+            /**
+             * Created
+             * @default 0
+             */
+            created: number;
+            /**
+             * Existing
+             * @default 0
+             */
+            existing: number;
+        };
+        /** CatalogBatchDeleteOut */
+        CatalogBatchDeleteOut: {
+            /** Batch Key */
+            batch_key: string;
+            /** Dry Run */
+            dry_run: boolean;
+            /** Materials */
+            materials: number;
+            /** Series */
+            series: number;
+            /** Sources */
+            sources: number;
+            /** Values */
+            values: number;
+        };
+        /**
+         * CatalogBatchImportOut
+         * @description 들이기의 결과 — 미리보기면 **들였을 때의 결과**이고 아무것도 남지 않는다.
+         */
+        CatalogBatchImportOut: {
+            /** Applied */
+            applied: boolean;
+            /** Attached */
+            attached?: components["schemas"]["CatalogBatchAttachedOut"][];
+            /** Batch Key */
+            batch_key: string;
+            /** Dry Run */
+            dry_run: boolean;
+            /** Licenses */
+            licenses: {
+                [key: string]: number;
+            };
+            materials: components["schemas"]["CatalogBatchCountOut"];
+            /** Points */
+            points: number;
+            /** Problems */
+            problems: components["schemas"]["CatalogBatchProblemOut"][];
+            series: components["schemas"]["CatalogBatchCountOut"];
+            sources: components["schemas"]["CatalogBatchCountOut"];
+            values: components["schemas"]["CatalogBatchCountOut"];
+            /** Warnings */
+            warnings?: components["schemas"]["CatalogBatchWarningOut"][];
+        };
+        /**
+         * CatalogBatchMaterialIn
+         * @description 새 문헌 재료, 또는 **이미 있는 문헌 재료**(`existing_mt_id` · `existing_id`)를 가리킨다
+         *     — 둘 중 하나.
+         */
+        CatalogBatchMaterialIn: {
+            /** Attributes */
+            attributes?: {
+                [key: string]: unknown;
+            } | null;
+            /** Category */
+            category?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Existing Id */
+            existing_id?: string | null;
+            /** Existing Mt Id */
+            existing_mt_id?: number | null;
+            /** Grade */
+            grade?: string | null;
+            /** Key */
+            key: string;
+            /** Manufacturer */
+            manufacturer?: string | null;
+            /** Material Class */
+            material_class?: string | null;
+            /** Material Code */
+            material_code?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Subsystem */
+            subsystem?: string | null;
+        };
+        /** CatalogBatchMetaIn */
+        CatalogBatchMetaIn: {
+            /** Description */
+            description?: string | null;
+            /** Key */
+            key: string;
+            /** Manifest Sha256 */
+            manifest_sha256?: string | null;
+            /** Title */
+            title: string;
+        };
+        /** CatalogBatchOut */
+        CatalogBatchOut: {
+            /** Adopted */
+            adopted: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string | null;
+            /** Description */
+            description: string | null;
+            /** Key */
+            key: string;
+            /** Licenses */
+            licenses: {
+                [key: string]: number;
+            };
+            /** Manifest Sha256 */
+            manifest_sha256: string | null;
+            /** Materials */
+            materials: number;
+            /** Retired At */
+            retired_at: string | null;
+            /** Series */
+            series: number;
+            /** Sources */
+            sources: number;
+            /** Title */
+            title: string;
+            /** Values */
+            values: number;
+        };
+        /** CatalogBatchProblemOut */
+        CatalogBatchProblemOut: {
+            /** Code */
+            code: string;
+            /** Key */
+            key: string;
+            /** Kind */
+            kind: string;
+            /** Message */
+            message: string;
+        };
+        /**
+         * CatalogBatchSeriesIn
+         * @description 이어진 값 한 벌(ADR 0067) — 출처는 묶음의 출처 키로.
+         */
+        CatalogBatchSeriesIn: {
+            /** Columns */
+            columns?: components["schemas"]["CatalogSeriesColumnIn"][];
+            /** Conditions */
+            conditions?: {
+                [key: string]: unknown;
+            } | null;
+            /** Key */
+            key: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "curve" | "scatter" | "parameter_set";
+            /** Label */
+            label: string;
+            /** Material */
+            material: string;
+            /**
+             * Method
+             * @default handbook
+             */
+            method: string;
+            /** Model */
+            model?: string | null;
+            /** Notes */
+            notes?: string | null;
+            /** Property Key */
+            property_key?: string | null;
+            /** Quality Tier */
+            quality_tier: number;
+            /** Row Conditions */
+            row_conditions?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Rows */
+            rows?: (number | null)[][];
+            /** Source */
+            source: string;
+            /** Source Detail */
+            source_detail?: string | null;
+            /** Terms */
+            terms?: components["schemas"]["CatalogSeriesTermIn"][];
+            /** X Key */
+            x_key?: string | null;
+            /** X Unit */
+            x_unit?: string | null;
+        };
+        /** CatalogBatchSourceIn */
+        CatalogBatchSourceIn: {
+            /** Attribution */
+            attribution?: string | null;
+            /** Authors */
+            authors?: string | null;
+            /** Doi */
+            doi?: string | null;
+            /** Key */
+            key: string;
+            /** Kind */
+            kind: string;
+            /** License */
+            license?: string | null;
+            /** Publisher */
+            publisher?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Url */
+            url?: string | null;
+            /** Year */
+            year?: number | null;
+        };
+        /**
+         * CatalogBatchValueIn
+         * @description 낱값 하나 — 출처는 묶음의 출처 키로 가리킨다.
+         */
+        CatalogBatchValueIn: {
+            /** Conditions */
+            conditions?: {
+                [key: string]: unknown;
+            } | null;
+            /** Key */
+            key: string;
+            /** Material */
+            material: string;
+            /**
+             * Method
+             * @default handbook
+             */
+            method: string;
+            /** Notes */
+            notes?: string | null;
+            /** Property Key */
+            property_key: string;
+            /** Quality Tier */
+            quality_tier: number;
+            /** Source */
+            source: string;
+            /** Source Detail */
+            source_detail?: string | null;
+            /** Uncertainty */
+            uncertainty?: number | null;
+            /** Unit */
+            unit?: string | null;
+            /** Value Num */
+            value_num?: number | null;
+            /** Value Text */
+            value_text?: string | null;
+        };
+        /**
+         * CatalogBatchWarningOut
+         * @description 막지는 않는 것 — 정의의 조건축 · 문헌 조건 칸 목록에 없는 조건 칸(ADR 0071).
+         *
+         *     반입 묶음 미리보기와 값 하나 · 벌 하나 넣기가 같은 판정을 쓴다.
+         */
+        CatalogBatchWarningOut: {
+            /** Count */
+            count: number;
+            /** Example */
+            example: string;
+            /** Key */
+            key: string;
+            /** Message */
+            message: string;
         };
         /**
          * CatalogCompareCellOut
@@ -8224,6 +11861,26 @@ export interface components {
             unit: string | null;
         };
         /**
+         * CatalogConditionFieldOut
+         * @description 문헌 조건 칸 하나 — 반입 묶음 · 낱값의 조건에 쓰는 이름(ADR 0071).
+         */
+        CatalogConditionFieldOut: {
+            /** Group */
+            group: string;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Note */
+            note?: string | null;
+            /** Scale */
+            scale?: string | null;
+            /** Unit */
+            unit?: string | null;
+            /** Values */
+            values?: string[];
+        };
+        /**
          * CatalogCoverageOut
          * @description 계통-도메인 값 수 격자. 빈 계통은 「미분류」("") 로 온다.
          */
@@ -8256,6 +11913,11 @@ export interface components {
             description: string | null;
             /** Domain */
             domain: string;
+            /**
+             * Is Span
+             * @default false
+             */
+            is_span: boolean;
             /** Key */
             key: string;
             /** Name */
@@ -8300,8 +11962,26 @@ export interface components {
              */
             value_count: number;
         };
+        /**
+         * CatalogMatchedOut
+         * @description 값 범위에 걸린 값 — 몇 건이고 어디서 어디까지인가. 물은 단위로 싣는다.
+         */
+        CatalogMatchedOut: {
+            /** Count */
+            count: number;
+            /** High */
+            high: number;
+            /** Low */
+            low: number;
+            /** Unit */
+            unit: string;
+        };
         /** CatalogMaterialCreate */
         CatalogMaterialCreate: {
+            /** Attributes */
+            attributes?: {
+                [key: string]: unknown;
+            } | null;
             /** Category */
             category: string;
             /** Description */
@@ -8353,6 +12033,14 @@ export interface components {
             origin: string;
             /** Role */
             role: string | null;
+            /** Series */
+            series?: components["schemas"]["CatalogSeriesOut"][];
+            /** Series Brief */
+            series_brief?: components["schemas"]["CatalogSeriesBriefOut"][];
+            /** Source Missing At */
+            source_missing_at?: string | null;
+            /** Sources */
+            sources?: components["schemas"]["CatalogSourceOut"][];
             /** Subsystem */
             subsystem: string | null;
             /** Values */
@@ -8371,6 +12059,7 @@ export interface components {
             id: string;
             /** Manufacturer */
             manufacturer: string | null;
+            matched?: components["schemas"]["CatalogMatchedOut"] | null;
             /** Material Class */
             material_class: string | null;
             /** Material Code */
@@ -8384,6 +12073,8 @@ export interface components {
             origin: string;
             /** Role */
             role: string | null;
+            /** Source Missing At */
+            source_missing_at?: string | null;
             /** Subsystem */
             subsystem: string | null;
             /**
@@ -8402,6 +12093,23 @@ export interface components {
             offset: number;
             /** Total */
             total: number;
+        };
+        /**
+         * CatalogMaterialPreviewOut
+         * @description 재료를 만들면 **이렇게 된다** — 만들 때와 같은 검사를 지났다. 비슷한 기존 재료를
+         *     함께 준다.
+         */
+        CatalogMaterialPreviewOut: {
+            /** Attributes */
+            attributes: {
+                [key: string]: unknown;
+            } | null;
+            /** Category */
+            category: string;
+            /** Name */
+            name: string;
+            /** Similar */
+            similar: components["schemas"]["CatalogMaterialOut"][];
         };
         /**
          * CatalogParameterSetOut
@@ -8529,16 +12237,271 @@ export interface components {
             values_imported: number;
         };
         /**
+         * CatalogPropertyPreviewOut
+         * @description 만들면 **이렇게 된다** — 만들 때와 같은 검사를 지났다(2026-10-20).
+         *
+         *     AI 의 미리보기가 서버에 묻지 않고 입력을 그대로 돌려줘서, 미리보기는 통과하고 실제 생성에서
+         *     「단위표에 없습니다」 로 거절되는 일이 있었다(사용자 보고). 이 응답은 생성 코드를 그대로
+         *     돌리고 되돌린 결과다.
+         */
+        CatalogPropertyPreviewOut: {
+            /** Domain */
+            domain: string;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Scale */
+            scale: boolean;
+            /** Si Unit */
+            si_unit: string | null;
+            /** Symbol */
+            symbol: string | null;
+        };
+        /**
+         * CatalogPropertyUpdate
+         * @description 물성 정의 고치기 — 지금은 **정의문** 하나(ADR 0050).
+         *
+         *     부분 수정이다. 안 보낸 칸은 그대로, `description: null`(또는 빈 글)은 정의문을 비운다.
+         */
+        CatalogPropertyUpdate: {
+            /** Description */
+            description?: string | null;
+        };
+        /**
+         * CatalogSeriesBriefOut
+         * @description 벌 머리의 **셈에 쓰는 칸만**(ADR 0073 후속) — 물성 요약 · 출처 · 등급 셈이 이것으로
+         *     선다.
+         *
+         *     이름 · 메모 · 공통 조건 · 출처 설명은 안 싣는다 — 벌이 555개인 재료(Ti-6Al-4V L-PBF)에서
+         *     머리만 872 KB 였고 그 절반이 메모와 조건이었다(2026-10-26 실측). 그 칸은 화면이 벌을 보일
+         *     때 `GET /catalog/materials/{id}/series` 로 쪽마다 받는다.
+         */
+        CatalogSeriesBriefOut: {
+            /** Columns */
+            columns: components["schemas"]["CatalogSeriesColumnOut"][];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Method */
+            method: string;
+            /** Point Count */
+            point_count: number;
+            /** Quality Tier */
+            quality_tier: number;
+            source: components["schemas"]["CatalogSourceOut"] | null;
+            /** Source Id */
+            source_id?: string | null;
+            /** X Key */
+            x_key: string | null;
+            /** X Max */
+            x_max?: number | null;
+            /** X Min */
+            x_min?: number | null;
+            /** X Unit */
+            x_unit?: string | null;
+        };
+        /** CatalogSeriesColumnIn */
+        CatalogSeriesColumnIn: {
+            /** Property Key */
+            property_key: string;
+            /** Unit */
+            unit?: string | null;
+        };
+        /** CatalogSeriesColumnOut */
+        CatalogSeriesColumnOut: {
+            /**
+             * Count
+             * @default 0
+             */
+            count: number;
+            /** Domain */
+            domain?: string | null;
+            /** High */
+            high?: number | null;
+            /** Low */
+            low?: number | null;
+            /** Property Key */
+            property_key: string;
+            /** Property Name */
+            property_name: string;
+            /** Symbol */
+            symbol?: string | null;
+            /** Unit */
+            unit: string | null;
+        };
+        /**
+         * CatalogSeriesCreate
+         * @description **이어진 값 한 벌**을 한 번에 넣는다(ADR 0067) — 점마다 값 하나를 넣을 때와 같은 검사.
+         *
+         *     곡선(`curve`): `x_key`(정의의 조건축) · `columns`(물성 열) · `rows`(`[x, y1, y2 …]`, 빈
+         *     칸은 null). 계수 묶음(`parameter_set`): `model` · `property_key` · `terms`. 출처 · 등급 ·
+         *     방법 · 조건은 벌 전체가 하나다.
+         */
+        CatalogSeriesCreate: {
+            /** Columns */
+            columns?: components["schemas"]["CatalogSeriesColumnIn"][];
+            /** Conditions */
+            conditions?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "curve" | "scatter" | "parameter_set";
+            /** Label */
+            label: string;
+            /**
+             * Method
+             * @default handbook
+             */
+            method: string;
+            /** Model */
+            model?: string | null;
+            /** Notes */
+            notes?: string | null;
+            /** Property Key */
+            property_key?: string | null;
+            /** Quality Tier */
+            quality_tier: number;
+            /** Row Conditions */
+            row_conditions?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Rows */
+            rows?: (number | null)[][];
+            source: components["schemas"]["CatalogSourceIn"];
+            /** Source Detail */
+            source_detail?: string | null;
+            /** Terms */
+            terms?: components["schemas"]["CatalogSeriesTermIn"][];
+            /** X Key */
+            x_key?: string | null;
+            /** X Unit */
+            x_unit?: string | null;
+        };
+        /** CatalogSeriesCreatedOut */
+        CatalogSeriesCreatedOut: {
+            /** Converted */
+            converted?: string[];
+            /** Points */
+            points: components["schemas"]["CatalogSeriesPointOut"][];
+            series: components["schemas"]["CatalogSeriesOut"];
+            /** Warnings */
+            warnings?: components["schemas"]["CatalogBatchWarningOut"][];
+        };
+        /**
+         * CatalogSeriesOut
+         * @description 이어진 값 한 벌의 머리(ADR 0067) — 곡선 · 표 또는 계수 묶음.
+         */
+        CatalogSeriesOut: {
+            /** Batch Key */
+            batch_key?: string | null;
+            /** Columns */
+            columns: components["schemas"]["CatalogSeriesColumnOut"][];
+            /** Conditions */
+            conditions: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label: string;
+            /** Method */
+            method: string;
+            /** Model */
+            model: string | null;
+            /** Notes */
+            notes: string | null;
+            /** Point Count */
+            point_count: number;
+            /** Quality Tier */
+            quality_tier: number;
+            source: components["schemas"]["CatalogSourceOut"] | null;
+            /** Source Detail */
+            source_detail: string | null;
+            /** Source Id */
+            source_id?: string | null;
+            /** X Key */
+            x_key: string | null;
+            /** X Max */
+            x_max?: number | null;
+            /** X Min */
+            x_min?: number | null;
+            /** X Unit */
+            x_unit?: string | null;
+        };
+        /** CatalogSeriesPointOut */
+        CatalogSeriesPointOut: {
+            /** Property Key */
+            property_key: string;
+            /** Row Conditions */
+            row_conditions?: {
+                [key: string]: unknown;
+            } | null;
+            /** Term */
+            term?: string | null;
+            /** Term Unit */
+            term_unit?: string | null;
+            /** Unit */
+            unit: string | null;
+            /** Value */
+            value: number;
+            /** X */
+            x?: number | null;
+        };
+        /**
+         * CatalogSeriesPointsOut
+         * @description 벌 하나의 점 — 상세에 안 싣고 화면이 그 벌을 열 때 받는다(ADR 0072).
+         */
+        CatalogSeriesPointsOut: {
+            /** Points */
+            points: components["schemas"]["CatalogSeriesPointOut"][];
+            series: components["schemas"]["CatalogSeriesOut"];
+        };
+        /** CatalogSeriesTermIn */
+        CatalogSeriesTermIn: {
+            /** Property Key */
+            property_key?: string | null;
+            /** Term */
+            term: string;
+            /** Unit */
+            unit?: string | null;
+            /** Value */
+            value: number;
+        };
+        /**
          * CatalogSourceIn
          * @description 값의 출처. **제목·DOI·URL 중 하나는 있어야 한다** — 출처 없는 값은 안 받는다.
          */
         CatalogSourceIn: {
+            /** Attribution */
+            attribution?: string | null;
             /** Authors */
             authors?: string | null;
             /** Doi */
             doi?: string | null;
             /** Kind */
             kind: string;
+            /** License */
+            license?: string | null;
             /** Publisher */
             publisher?: string | null;
             /** Title */
@@ -8550,6 +12513,8 @@ export interface components {
         };
         /** CatalogSourceOut */
         CatalogSourceOut: {
+            /** Attribution */
+            attribution?: string | null;
             /** Doi */
             doi: string | null;
             /**
@@ -8582,8 +12547,16 @@ export interface components {
             domains: {
                 [key: string]: number;
             };
+            /** Manufacturers */
+            manufacturers?: {
+                [key: string]: number;
+            };
             /** Materials */
             materials: number;
+            /** Materials By Domain */
+            materials_by_domain?: {
+                [key: string]: number;
+            };
             /** Sources */
             sources: number;
             /** Subsystems */
@@ -8631,9 +12604,13 @@ export interface components {
             /** Converted */
             converted?: string | null;
             value: components["schemas"]["CatalogValueOut"];
+            /** Warnings */
+            warnings?: components["schemas"]["CatalogBatchWarningOut"][];
         };
         /** CatalogValueOut */
         CatalogValueOut: {
+            /** Bound */
+            bound?: string | null;
             /** Conditions */
             conditions: {
                 [key: string]: unknown;
@@ -8649,6 +12626,11 @@ export interface components {
             };
             /** Domain */
             domain: string;
+            /**
+             * Formula Term
+             * @default false
+             */
+            formula_term: boolean;
             /**
              * Id
              * Format: uuid
@@ -8681,9 +12663,15 @@ export interface components {
             representative: boolean;
             /** Separated By */
             separated_by?: string | null;
+            /** Series Id */
+            series_id?: string | null;
             source: components["schemas"]["CatalogSourceOut"] | null;
             /** Source Detail */
             source_detail: string | null;
+            /** Source Id */
+            source_id?: string | null;
+            /** Source Missing At */
+            source_missing_at?: string | null;
             /** Summary */
             summary?: {
                 [key: string]: unknown;
@@ -8702,6 +12690,29 @@ export interface components {
             value_num: number | null;
             /** Value Text */
             value_text: string | null;
+        };
+        /**
+         * CatalogValuePreviewOut
+         * @description 넣으면 **이렇게 저장된다** — 넣을 때와 같은 검사(단위 환산 · 눈금 일치 · 출처)를
+         *     지났다.
+         */
+        CatalogValuePreviewOut: {
+            /** Converted */
+            converted?: string | null;
+            /** Property Key */
+            property_key: string;
+            /** Property Name */
+            property_name: string;
+            /** Uncertainty */
+            uncertainty: number | null;
+            /** Unit */
+            unit: string | null;
+            /** Value Num */
+            value_num: number | null;
+            /** Value Text */
+            value_text: string | null;
+            /** Warnings */
+            warnings?: components["schemas"]["CatalogBatchWarningOut"][];
         };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
@@ -8767,6 +12778,18 @@ export interface components {
             retention_days?: number | null;
         };
         /**
+         * ColumnSourceOut
+         * @description 기본 칸 하나의 근거 — 출처 · 근거 문서 · 받아 온 문헌 등급(지금 값에 유효할 때만).
+         */
+        ColumnSourceOut: {
+            /** Catalog Tier */
+            catalog_tier?: number | null;
+            /** Reference */
+            reference: string;
+            /** Source */
+            source: string;
+        };
+        /**
          * CommissionCreateRequest
          * @description **시료 또는 새 재료 설명** 중 하나는 있어야 한다 — 등록된 시료가 없는 새 재료도
          *     의뢰한다. 그때는 받는 쪽이 재료·시료를 등록한 뒤 잇는다.
@@ -8812,6 +12835,11 @@ export interface components {
             assignees?: components["schemas"]["NamedOut"][];
             /** Can Assign */
             can_assign: boolean;
+            /**
+             * Can Comment
+             * @default true
+             */
+            can_comment: boolean;
             /** Can Delete */
             can_delete: boolean;
             /** Can Edit */
@@ -8969,6 +12997,8 @@ export interface components {
         CommissionItemOut: {
             /** Candidates */
             candidates?: components["schemas"]["LinkedRunOut"][];
+            /** Cards */
+            cards?: components["schemas"]["ItemCardOut"][];
             /** Conditions */
             conditions: {
                 [key: string]: unknown;
@@ -9129,6 +13159,11 @@ export interface components {
         };
         /** CompareOut */
         CompareOut: {
+            /**
+             * Duplicate Count
+             * @default 0
+             */
+            duplicate_count: number;
             /** Materials */
             materials: components["schemas"]["CompareMaterialOut"][];
             /** Scalars */
@@ -9163,6 +13198,17 @@ export interface components {
             /** Value Type */
             value_type: string;
         };
+        /**
+         * ConditionUnitOut
+         * @description 조건 단위 하나와 그 SI 배수. **배수는 서버가 단위 표로 낸다** — 화면이 배수를 따로
+         *     들면 환산 규칙이 두 곳이 된다(ADR 0004).
+         */
+        ConditionUnitOut: {
+            /** To Si */
+            to_si: number;
+            /** Unit */
+            unit: string;
+        };
         /** ConnectorCreate */
         ConnectorCreate: {
             /**
@@ -9189,6 +13235,11 @@ export interface components {
              * @default false
              */
             auto_register: boolean;
+            /**
+             * Can Manage
+             * @default false
+             */
+            can_manage: boolean;
             /**
              * Created At
              * Format: date-time
@@ -9240,6 +13291,18 @@ export interface components {
             /** Name */
             name?: string | null;
         };
+        /**
+         * ContentOut
+         * @description 기간 안에 **만든 것** — 쓰는 것이 실제로 자료로 남았나.
+         */
+        ContentOut: {
+            /** Created */
+            created: number;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+        };
         /** CoverageCellOut */
         CoverageCellOut: {
             /** Adopted Count */
@@ -9275,12 +13338,31 @@ export interface components {
         };
         /** CoverageEntryOut */
         CoverageEntryOut: {
+            /** Axis High */
+            axis_high?: number | null;
+            /** Axis Label */
+            axis_label?: string | null;
+            /** Axis Low */
+            axis_low?: number | null;
+            /** Axis Unit */
+            axis_unit?: string | null;
+            /** Condition Ranges */
+            condition_ranges?: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            };
             /** Conditions */
             conditions: {
                 [key: string]: number;
             };
             /** Count */
             count: number;
+            /** High Si */
+            high_si?: number | null;
+            /** Low Si */
+            low_si?: number | null;
             /** Method */
             method: string | null;
             /** Origin */
@@ -9291,6 +13373,12 @@ export interface components {
             ref_kind: string;
             /** Ref Label */
             ref_label: string;
+            /** Series Id */
+            series_id?: string | null;
+            /** Series Kind */
+            series_kind?: string | null;
+            /** Series Label */
+            series_label?: string | null;
             /** Spread Si */
             spread_si: number | null;
             /** Tier */
@@ -9327,6 +13415,25 @@ export interface components {
             name: string;
             /** Si Unit */
             si_unit: string | null;
+        };
+        /**
+         * CoverageSeriesPointsOut
+         * @description 물성 지도의 묶인 줄을 펼친 것 — 그 벌의 점을 낱값 줄 모양으로(축 차례).
+         *
+         *     `shown < total` 이면 물성마다 축을 따라 양 끝을 남기고 고르게 솎았다. 곡선 전부는 문헌
+         *     재료의 「곡선 · 표」 탭에 있다.
+         */
+        CoverageSeriesPointsOut: {
+            /** Label */
+            label: string;
+            /** Properties */
+            properties: components["schemas"]["CoveragePropertyOut"][];
+            /** Series Id */
+            series_id: string;
+            /** Shown */
+            shown: number;
+            /** Total */
+            total: number;
         };
         /** CoverageTypeOut */
         CoverageTypeOut: {
@@ -9370,6 +13477,153 @@ export interface components {
             /** Workspace Slug */
             workspace_slug: string;
         };
+        /** CriteriaMaterialOut */
+        CriteriaMaterialOut: {
+            /** Category */
+            category?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** CriteriaModeOut */
+        CriteriaModeOut: {
+            /** Failure Mode */
+            failure_mode: string;
+            /** Failure Mode Label */
+            failure_mode_label: string;
+            /** Loading */
+            loading?: string | null;
+            /** Metric */
+            metric: string;
+            /** Metric Label */
+            metric_label: string;
+            /** Property */
+            property?: string | null;
+            /** Property Key */
+            property_key: string;
+        };
+        /** CriteriaModesOut */
+        CriteriaModesOut: {
+            /** Failure Modes */
+            failure_modes: {
+                [key: string]: string;
+            };
+            /** Metrics */
+            metrics: {
+                [key: string]: string;
+            };
+            /** Properties */
+            properties: components["schemas"]["CriteriaModeOut"][];
+        };
+        /** CriteriaOut */
+        CriteriaOut: {
+            /** Materials */
+            materials: components["schemas"]["CriteriaMaterialOut"][];
+            /**
+             * Notes
+             * @default []
+             */
+            notes: string[];
+            /** Rows */
+            rows: components["schemas"]["CriteriaRowOut"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * CriteriaRowOut
+         * @description 한 재료 · 한 물성 · 한 조건의 허용치 — 대표(범위 가운데) · 하한 · 상한.
+         */
+        CriteriaRowOut: {
+            /**
+             * Catalog Material Id
+             * Format: uuid
+             */
+            catalog_material_id: string;
+            /** Category */
+            category?: string | null;
+            /** Caveat */
+            caveat?: string | null;
+            /**
+             * Conditions
+             * @default {}
+             */
+            conditions: {
+                [key: string]: unknown;
+            };
+            /** Failure Mode */
+            failure_mode: string;
+            /** Loading */
+            loading?: string | null;
+            lower?: components["schemas"]["CriteriaValueOut"] | null;
+            /** Material */
+            material?: string | null;
+            /** Metric */
+            metric: string;
+            /**
+             * Others
+             * @default 0
+             */
+            others: number;
+            /** Property */
+            property: string;
+            /** Property Key */
+            property_key: string;
+            representative?: components["schemas"]["CriteriaValueOut"] | null;
+            /** Si Unit */
+            si_unit?: string | null;
+            /**
+             * Stress Component
+             * @default {}
+             */
+            stress_component: {
+                [key: string]: unknown;
+            };
+            /** Temperature K */
+            temperature_k?: number | null;
+            /** Test Method */
+            test_method?: string | null;
+            upper?: components["schemas"]["CriteriaValueOut"] | null;
+        };
+        /** CriteriaSourceOut */
+        CriteriaSourceOut: {
+            /** Doi */
+            doi?: string | null;
+            /** Kind */
+            kind?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Year */
+            year?: number | null;
+        };
+        /** CriteriaValueOut */
+        CriteriaValueOut: {
+            /** Caveat */
+            caveat?: string | null;
+            /** Method */
+            method?: string | null;
+            /** Quality Tier */
+            quality_tier: number;
+            source?: components["schemas"]["CriteriaSourceOut"] | null;
+            /** Source Detail */
+            source_detail?: string | null;
+            /** Tier */
+            tier: string;
+            /** Unit */
+            unit?: string | null;
+            /** Value */
+            value?: number | null;
+            /**
+             * Value Id
+             * Format: uuid
+             */
+            value_id: string;
+            /** Value Si */
+            value_si?: number | null;
+        };
         /**
          * CrossSectionNeedOut
          * @description 식이 요구하는 칸 하나. **화면이 이것으로 칸을 대신 만들어 준다.**
@@ -9407,6 +13661,45 @@ export interface components {
             needs: components["schemas"]["CrossSectionNeedOut"][];
         };
         /**
+         * CurveBasisIn
+         * @description 대표 곡선을 **무엇으로** 만들까(2026-09-29). 비우면 평균 — 전과 같다.
+         *
+         *     해석은 평균만 쓰지 않는다 — 강도 평가는 하한, 충돌 에너지·성형 하중은 상한 곡선으로 한
+         *     번 더 돌린다. 상·하한은 방법을 함께 준다:
+         *
+         *         sd          점마다 평균 ± k·표준편차 — k 는 기본값이 없다(1 · 2 · 3 이 흔하다)
+         *         tolerance   한쪽 공차 한계(B 기준 90%·95%, 시편 3개부터) — K 는 시편 수가 정한다
+         *         envelope    점마다 최솟값·최댓값(포락선)
+         *         specimen    가장 낮은·높은 시편 하나의 곡선 그대로
+         *
+         *     **곡선에만 적용한다.** 탄성계수·푸아송비·밀도는 평균·물려받은 값 그대로다.
+         */
+        CurveBasisIn: {
+            /** K */
+            k?: number | null;
+            /**
+             * Kind
+             * @default mean
+             * @enum {string}
+             */
+            kind: "mean" | "median" | "upper" | "lower";
+            /** Method */
+            method?: ("sd" | "tolerance" | "envelope" | "specimen") | null;
+        };
+        /** CurveCheckOut */
+        CurveCheckOut: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Message */
+            message: string;
+            /** Value */
+            value?: number | null;
+            /** Verdict */
+            verdict: string;
+        };
+        /**
          * CurveOut
          * @description 저장된 곡선 하나.
          *
@@ -9441,6 +13734,62 @@ export interface components {
             x: string;
             /** Y */
             y: string;
+        };
+        /** CurveQualityOut */
+        CurveQualityOut: {
+            /**
+             * Adopted
+             * @default false
+             */
+            adopted: boolean;
+            /**
+             * Checks
+             * @default []
+             */
+            checks: components["schemas"]["CurveCheckOut"][];
+            /** Curve Origin */
+            curve_origin: string;
+            /** Curve Origin Label */
+            curve_origin_label: string;
+            /** Initial Slope */
+            initial_slope?: number | null;
+            /** Knee Strain */
+            knee_strain?: number | null;
+            /** Knee Stress */
+            knee_stress?: number | null;
+            /**
+             * Notes
+             * @default []
+             */
+            notes: string[];
+            /**
+             * Points
+             * @default 0
+             */
+            points: number;
+            /** Post Knee Slope */
+            post_knee_slope?: number | null;
+            /** Reference Modulus */
+            reference_modulus?: number | null;
+            /** Result Id */
+            result_id?: string | null;
+            /** Run Code */
+            run_code: string;
+            /**
+             * Run Id
+             * Format: uuid
+             */
+            run_id: string;
+            /**
+             * Shape
+             * @default unclear
+             */
+            shape: string;
+            /**
+             * Shape Label
+             * @default
+             */
+            shape_label: string;
         };
         /** CurveStatsOut */
         CurveStatsOut: {
@@ -9481,6 +13830,19 @@ export interface components {
             /** Y */
             y: string;
         };
+        /** CurvesRequest */
+        CurvesRequest: {
+            /** Result Ids */
+            result_ids: string[];
+        };
+        /**
+         * DataManagerRequest
+         * @description 자료 관리자를 주거나 뺀다 — 시스템 관리자 권한과 같은 모양(참·거짓 한 칸).
+         */
+        DataManagerRequest: {
+            /** Is Data Manager */
+            is_data_manager: boolean;
+        };
         /** DatabaseOut */
         DatabaseOut: {
             /** Pool */
@@ -9491,6 +13853,16 @@ export interface components {
             size_bytes: number | null;
             /** Version */
             version: string;
+        };
+        /** DayCountOut */
+        DayCountOut: {
+            /** Count */
+            count: number;
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
         };
         /** DeckBuildIn */
         DeckBuildIn: {
@@ -9524,6 +13896,11 @@ export interface components {
             notes: string[];
             /** Skipped */
             skipped: components["schemas"]["DeckSkippedOut"][];
+            /**
+             * Solver
+             * @default dyna
+             */
+            solver: string;
             /** Text */
             text: string;
         };
@@ -9594,13 +13971,49 @@ export interface components {
             expect: {
                 [key: string]: number;
             };
+            /**
+             * Fail From Elongation
+             * @default false
+             */
+            fail_from_elongation: boolean;
             /** Format */
             format: string;
             /**
              * Units
-             * @default si
+             * @default mm_n_tonne
              */
             units: string;
+            /** With Card */
+            with_card?: string | null;
+        };
+        /**
+         * DeckFormatOut
+         * @description 문헌 재료로 낼 수 있는 형식 하나 — 카드 내보내기와 같은 목록에서 골랐다.
+         */
+        DeckFormatOut: {
+            /** Describe */
+            describe: string;
+            /** Extension */
+            extension: string;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Solver */
+            solver: string;
+        };
+        /**
+         * DeckGrammarOut
+         * @description 해석용 물성 정의의 **문법** — 정본은 `matcore/export/template.py` 의 설명이다.
+         *
+         *     AI 가 정의를 지을 때 읽는다. 여기 따로 적으면 문법을 넓힐 때 한쪽만 고쳐진다 — 그래서
+         *     코드의 설명을 그대로 낸다.
+         */
+        DeckGrammarOut: {
+            /** Formats */
+            formats: string[];
+            /** Grammar */
+            grammar: string;
         };
         /**
          * DeckKeyOut
@@ -9642,6 +14055,158 @@ export interface components {
             /** Values */
             values: components["schemas"]["DeckKeyOut"][];
         };
+        /**
+         * DeckLayoutOut
+         * @description 덱 미리보기와 **칸 배치** — 내려받기 전에 어느 자리에 무엇이 가는지(2026-10-04).
+         *
+         *     **못 내는 형식도 200 이다** — `ok=False` 와 `error` 가 그 까닭을 든다. 고르는 화면이
+         *     이유를 그 자리에 보여야 한다(`DeckPreviewOut` 과 같은 판단).
+         */
+        DeckLayoutOut: {
+            /** Error */
+            error?: string | null;
+            /**
+             * Fail From Elongation
+             * @default false
+             */
+            fail_from_elongation: boolean;
+            /**
+             * Fail Option
+             * @default false
+             */
+            fail_option: boolean;
+            /**
+             * Failed
+             * @default []
+             */
+            failed: components["schemas"]["DeckLayoutSkippedOut"][];
+            /**
+             * Filename
+             * @default
+             */
+            filename: string;
+            /** Format */
+            format: string;
+            /**
+             * Line Count
+             * @default 0
+             */
+            line_count: number;
+            /**
+             * Notes
+             * @default []
+             */
+            notes: string[];
+            /** Ok */
+            ok: boolean;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Units */
+            units: string;
+            /**
+             * Unused
+             * @default []
+             */
+            unused: components["schemas"]["DeckLayoutSkippedOut"][];
+            /**
+             * Values
+             * @default []
+             */
+            values: components["schemas"]["DeckLayoutValueOut"][];
+        };
+        /** DeckLayoutSkippedOut */
+        DeckLayoutSkippedOut: {
+            /** Block Label */
+            block_label: string;
+            /** Column */
+            column: boolean;
+            /** Label */
+            label: string;
+            /** Name */
+            name: string;
+            /** Reason */
+            reason?: string | null;
+        };
+        /**
+         * DeckLayoutSpanOut
+         * @description 덱의 한 자리 — 줄은 0 부터, 칸은 `[start, end)`.
+         */
+        DeckLayoutSpanOut: {
+            /** End */
+            end: number;
+            /** Line */
+            line: number;
+            /**
+             * Shared With
+             * @default []
+             */
+            shared_with: string[];
+            /** Start */
+            start: number;
+        };
+        /**
+         * DeckLayoutValueOut
+         * @description 카드 값 하나가 덱의 어디로 가나.
+         */
+        DeckLayoutValueOut: {
+            /** Block */
+            block: string;
+            /** Block Label */
+            block_label: string;
+            /** Column */
+            column: boolean;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Name */
+            name: string;
+            /**
+             * Rows
+             * @default 0
+             */
+            rows: number;
+            /** Spans */
+            spans: components["schemas"]["DeckLayoutSpanOut"][];
+            /** Unit */
+            unit: string | null;
+            /** Value */
+            value: number | null;
+        };
+        /** DeckLineageIn */
+        DeckLineageIn: {
+            /** Deck */
+            deck: string;
+            /** Mid */
+            mid?: number | null;
+        };
+        /** DeckLineageItemOut */
+        DeckLineageItemOut: {
+            card?: components["schemas"]["CardLineageOut"] | null;
+            /** Catalog Material Id */
+            catalog_material_id?: string | null;
+            /** Catalog Material Name */
+            catalog_material_name?: string | null;
+            /** Keyword */
+            keyword?: string | null;
+            /** Mid */
+            mid?: number | null;
+            /** Note */
+            note?: string | null;
+        };
+        /** DeckLineageOut */
+        DeckLineageOut: {
+            /** Materials */
+            materials: components["schemas"]["DeckLineageItemOut"][];
+        };
         /** DeckMatchIn */
         DeckMatchIn: {
             /** Text */
@@ -9675,7 +14240,7 @@ export interface components {
             };
             /**
              * Units
-             * @default si
+             * @default mm_n_tonne
              */
             units: string;
         };
@@ -9763,6 +14328,13 @@ export interface components {
         /** DeckScanOut */
         DeckScanOut: {
             /**
+             * Definition
+             * @default {}
+             */
+            definition: {
+                [key: string]: unknown;
+            };
+            /**
              * Lines
              * @default []
              */
@@ -9797,6 +14369,48 @@ export interface components {
             row_count: number;
         };
         /**
+         * DeclaredApprovalOut
+         * @description 선언 값 하나의 승인 — 누가 언제 근거 문서와 대조해 확인했나(ADR 0049).
+         */
+        DeclaredApprovalOut: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** By */
+            by: string;
+            /** Note */
+            note?: string | null;
+        };
+        /**
+         * DeclaredApprovalRequest
+         * @description 승인하거나 승인을 거둘 줄. 줄은 항목 이름으로 고른다 — 한 물성은 한 줄이다.
+         */
+        DeclaredApprovalRequest: {
+            /** Digest */
+            digest?: string | null;
+            /** Item */
+            item: string;
+            /** Note */
+            note?: string | null;
+        };
+        /**
+         * DeclaredBlockOptionOut
+         * @description 적어 둔 값으로 채울 수 있는 항목란 하나.
+         *
+         *     **값이 있다고 다 싣지 않는다.** 고르는 것은 사람이다 — 이방성 카드에 열물성이
+         *     따라 붙으면 그 카드가 무엇의 카드인지 흐려진다.
+         */
+        DeclaredBlockOptionOut: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Slots */
+            slots: components["schemas"]["DeclaredSlotOut"][];
+        };
+        /**
          * DeclaredCardPreviewOut
          * @description 적어 둔 값만으로 카드를 만들면 **무엇이 실리는가.**
          *
@@ -9810,6 +14424,11 @@ export interface components {
         DeclaredCardPreviewOut: {
             /** Blocks */
             blocks: string[];
+            /**
+             * Fillable
+             * @default []
+             */
+            fillable: components["schemas"]["DeclaredBlockOptionOut"][];
             /** Material Name */
             material_name: string;
             synthetic?: components["schemas"]["SyntheticPlasticOut"] | null;
@@ -9833,6 +14452,12 @@ export interface components {
          *     「합성 — 실측이 아니다」 가 반드시 남는다.
          */
         DeclaredCardSaveRequest: {
+            /**
+             * Block Keys
+             * @description 함께 실을 **항목란 키**. 미리보기의 `fillable` 에서 고른다 — 적어 둔 값이 닿는 칸이 하나도 없는 항목란을 고르면 거절한다(빈 칸만 든 블록이 카드에 앉으면 그 카드가 무엇의 카드인지 흐려진다).
+             * @default []
+             */
+            block_keys: string[];
             /** Density */
             density?: number | null;
             /** Label */
@@ -9858,30 +14483,55 @@ export interface components {
              */
             synthesize_plastic: boolean;
         };
-        /** DeclaredPointIn */
+        /**
+         * DeclaredCatalogOut
+         * @description 문헌 카탈로그에서 받아 온 값 — **등급의 근거**(2026-10-03, `shared/declared_catalog`).
+         *
+         *     서버가 그 문헌 값들과 숫자를 대 보고 붙였다. 값을 고치면 풀린다(승인과 같다).
+         */
+        DeclaredCatalogOut: {
+            /** Tier */
+            tier: number;
+            /** Value Ids */
+            value_ids: string[];
+        };
+        /**
+         * DeclaredPointIn
+         * @description 점 하나. 조건은 **그 항목의 축만** 적는다 — 다른 축은 거절된다(측정 온도는 예외).
+         */
         DeclaredPointIn: {
+            /** Frequency Hz */
+            frequency_hz?: number | null;
             /** Temperature K */
             temperature_k?: number | null;
             /** Value */
             value: number;
+            /** Wavelength M */
+            wavelength_m?: number | null;
         };
         /**
          * DeclaredPointOut
-         * @description 온도 하나에서의 값 하나.
+         * @description 조건 하나(온도 · 주파수 · 파장)에서의 값 하나. 어느 조건인지는 항목이 정한다.
          */
         DeclaredPointOut: {
+            /** Frequency Hz */
+            frequency_hz?: number | null;
             /** Temperature K */
             temperature_k?: number | null;
             /** Value */
             value: number;
             /** Value Si */
             value_si: number;
+            /** Wavelength M */
+            wavelength_m?: number | null;
         };
         /**
          * DeclaredPropertyIn
          * @description 넣을 때. 값은 `input_unit` 단위이고 서버가 SI 로 바꾼다.
          */
         DeclaredPropertyIn: {
+            /** Catalog Value Ids */
+            catalog_value_ids?: string[] | null;
             /** Input Unit */
             input_unit?: string | null;
             /** Item */
@@ -9894,6 +14544,8 @@ export interface components {
             reference: string;
             /** Scale */
             scale?: string | null;
+            /** Secant Reference K */
+            secant_reference_k?: number | null;
             /** Source */
             source: string;
         };
@@ -9907,6 +14559,8 @@ export interface components {
          *     온도에 따라 변할 뿐**이므로 줄 안에 점을 넣는다.
          */
         DeclaredPropertyOut: {
+            approval?: components["schemas"]["DeclaredApprovalOut"] | null;
+            catalog?: components["schemas"]["DeclaredCatalogOut"] | null;
             /** Input Unit */
             input_unit?: string | null;
             /** Item */
@@ -9915,14 +14569,86 @@ export interface components {
             note?: string | null;
             /** Points */
             points: components["schemas"]["DeclaredPointOut"][];
+            /**
+             * Quality Tier
+             * @default 4
+             */
+            quality_tier: number;
             /** Reference */
             reference: string;
             /** Scale */
             scale?: string | null;
+            /** Secant Reference K */
+            secant_reference_k?: number | null;
             /** Si Unit */
             si_unit?: string | null;
             /** Source */
             source: string;
+            /**
+             * Tier If Approved
+             * @default 4
+             */
+            tier_if_approved: number;
+        };
+        /**
+         * DeclaredReviewOut
+         * @description **승인하면 등급이 오를** 선언 값 한 줄(2026-10-04, ADR 0049 의 열린 것).
+         *
+         *     재료마다 열어 봐야 알던 것을 한 목록으로. 승인 자체는 재료 · 시료 화면에서 한다 — 이
+         *     목록은 큐가 아니다(ADR 0049 결정 5: 상태만 두고 절차는 운영이 보인 뒤에).
+         */
+        DeclaredReviewOut: {
+            /** Digest */
+            digest: string;
+            /** First Value Si */
+            first_value_si?: number | null;
+            /** Item */
+            item: string;
+            /** Level */
+            level: string;
+            /** Lot No */
+            lot_no?: string | null;
+            /**
+             * Material Id
+             * Format: uuid
+             */
+            material_id: string;
+            /** Material Name */
+            material_name: string;
+            /** Point Count */
+            point_count: number;
+            /** Quality Tier */
+            quality_tier: number;
+            /** Reference */
+            reference?: string | null;
+            /** Requested At */
+            requested_at?: string | null;
+            /** Sample Id */
+            sample_id?: string | null;
+            /** Sample Name */
+            sample_name?: string | null;
+            /** Si Unit */
+            si_unit?: string | null;
+            /** Source */
+            source?: string | null;
+            /** Tier If Approved */
+            tier_if_approved: number;
+        };
+        /**
+         * DeclaredSlotOut
+         * @description 적어 둔 값이 앉을 칸 하나 — **누르기 전에 보여 준다.**
+         */
+        DeclaredSlotOut: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Si Unit */
+            si_unit: string;
+            /** Source */
+            source: string;
+            /** Value */
+            value: number;
         };
         /** DeleteAccountRequest */
         DeleteAccountRequest: {
@@ -9961,6 +14687,11 @@ export interface components {
         DetectOut: {
             /** Filename */
             filename: string;
+            /**
+             * Profile Candidates
+             * @default []
+             */
+            profile_candidates: string[];
             /** Profile Key */
             profile_key: string | null;
             /** Reason */
@@ -10111,6 +14842,8 @@ export interface components {
             scalar_label: string;
             /** Si Unit */
             si_unit: string;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Type Key */
             test_type_key: string;
         };
@@ -10140,6 +14873,97 @@ export interface components {
             sample_count: number;
             /** Specimen Count */
             specimen_count: number;
+        };
+        /**
+         * DmaPreviewTableOut
+         * @description 평균에 든 표 하나 — 화면이 평균 곡선 뒤에 시편마다의 곡선을 겹쳐 그린다.
+         */
+        DmaPreviewTableOut: {
+            /** Points */
+            points: number[][];
+            /** Record Name */
+            record_name: string;
+            /** Specimen Name */
+            specimen_name: string;
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+        };
+        /**
+         * DmaTemperatureCardPreviewRequest
+         * @description 온도별 저장 탄성률 카드의 **계산에 드는 것** — 미리보기가 이것만 받는다(2026-11-15).
+         *
+         *     v1.285.0 보고: DMA 온도별 E′ 를 잰 물성으로 넘길 길이 없었다. 표가 재료 · 방향은 체인을
+         *     따라간다(표 → 시험 → 시편 → 시료 → 재료). **표 여럿이면 시편 평균이다** — 같은 재료 ·
+         *     시험 종류 · 방향 · 주파수 · 잰 것(E/G)이고 시험 하나에 표 하나여야 한다.
+         */
+        DmaTemperatureCardPreviewRequest: {
+            /**
+             * Average
+             * @default matched
+             * @enum {string}
+             */
+            average: "matched" | "grid" | "union";
+            /**
+             * Grid Step K
+             * @default 1
+             */
+            grid_step_k: number;
+            /** Modulus Table Ids */
+            modulus_table_ids: string[];
+            /** Poisson Ratio */
+            poisson_ratio?: number | null;
+        };
+        /**
+         * DmaTemperatureCardSaveRequest
+         * @description 온도별 저장 탄성률 카드 만들기 — 계산에 드는 것 + 이름 · 메모.
+         */
+        DmaTemperatureCardSaveRequest: {
+            /**
+             * Average
+             * @default matched
+             * @enum {string}
+             */
+            average: "matched" | "grid" | "union";
+            /**
+             * Grid Step K
+             * @default 1
+             */
+            grid_step_k: number;
+            /** Label */
+            label: string;
+            /** Modulus Table Ids */
+            modulus_table_ids: string[];
+            /** Note */
+            note?: string | null;
+            /** Poisson Ratio */
+            poisson_ratio?: number | null;
+        };
+        /**
+         * DmaTemperaturePreviewOut
+         * @description 온도별 저장 탄성률 카드를 만들면 **무엇이 나오는지**(2026-11-15, VOC 48).
+         */
+        DmaTemperaturePreviewOut: {
+            /** Cautions */
+            cautions: string[];
+            /** Lot Count */
+            lot_count: number;
+            /** Notes */
+            notes: string[];
+            /** Rows */
+            rows: {
+                [key: string]: number;
+            }[];
+            /** Rows By Sample Count */
+            rows_by_sample_count: {
+                [key: string]: number;
+            };
+            /** Sample Count */
+            sample_count: number;
+            /** Tables */
+            tables: components["schemas"]["DmaPreviewTableOut"][];
         };
         /** DocumentCreate */
         DocumentCreate: {
@@ -10245,6 +15069,26 @@ export interface components {
             total: number;
         };
         /**
+         * EditAccessOut
+         * @description 이 자료를 **지금 이 사람이** 고칠 수 있나.
+         */
+        EditAccessOut: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Can Hand Over */
+            can_hand_over: boolean;
+            /** Edit Workspace */
+            edit_workspace: string | null;
+            /** Edit Workspace Slug */
+            edit_workspace_slug: string | null;
+            /** Reason */
+            reason: string | null;
+            /** Registrant */
+            registrant: string | null;
+            /** Registrant Id */
+            registrant_id: string | null;
+        };
+        /**
          * EmpiricalOut
          * @description **분포를 가정하지 않은** 요약. n 이 몇이든 나온다.
          *
@@ -10293,6 +15137,8 @@ export interface components {
             orientation: string;
             /** Sample Count */
             sample_count: number;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Run Ids */
             test_run_ids: string[];
             /** Test Type Key */
@@ -10307,483 +15153,10 @@ export interface components {
             material_id: string;
             /** Orientation */
             orientation: string;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Type Key */
             test_type_key: string;
-        };
-        /** EquipmentBulkRequest */
-        EquipmentBulkRequest: {
-            /**
-             * Dry Run
-             * @default true
-             */
-            dry_run: boolean;
-            /** Rows */
-            rows: components["schemas"]["EquipmentBulkRow"][];
-        };
-        /** EquipmentBulkResult */
-        EquipmentBulkResult: {
-            /** Created */
-            created: number;
-            /** Dry Run */
-            dry_run: boolean;
-            /** Errors */
-            errors: number;
-            /** Rows */
-            rows: components["schemas"]["EquipmentBulkRowResult"][];
-            /** Skipped */
-            skipped: number;
-        };
-        /**
-         * EquipmentBulkRow
-         * @description 붙여넣기 표 한 줄.
-         *
-         *     등록 요청과 같은 모양이다 — 부서를 slug·이름으로 받는 것이 이제 양쪽 공통이다.
-         */
-        EquipmentBulkRow: {
-            /** Asset No */
-            asset_no?: string | null;
-            /** Attributes */
-            attributes?: {
-                [key: string]: unknown;
-            };
-            /** Commissioned On */
-            commissioned_on?: string | null;
-            /** Instrument */
-            instrument?: string | null;
-            /** Instrument Id */
-            instrument_id?: string | null;
-            /** Instrument Type */
-            instrument_type?: string | null;
-            /** Lab */
-            lab?: string | null;
-            /** Location Detail */
-            location_detail?: string | null;
-            /** Manufacturer */
-            manufacturer?: string | null;
-            /** Model */
-            model?: string | null;
-            /** Name */
-            name: string;
-            /** Notes */
-            notes?: string | null;
-            /** Owner Contact */
-            owner_contact?: string | null;
-            /** Owner Name */
-            owner_name?: string | null;
-            /**
-             * Ownership
-             * @default internal
-             */
-            ownership: string;
-            /** Retired On */
-            retired_on?: string | null;
-            /** Serial No */
-            serial_no?: string | null;
-            /**
-             * Status
-             * @default active
-             */
-            status: string;
-            /** Workspace */
-            workspace?: string | null;
-        };
-        /** EquipmentBulkRowResult */
-        EquipmentBulkRowResult: {
-            /** Index */
-            index: number;
-            /** Name */
-            name: string;
-            /** New Terms */
-            new_terms?: string[];
-            /** Outcome */
-            outcome: string;
-            /** Reason */
-            reason?: string | null;
-            /** Unit Id */
-            unit_id?: string | null;
-        };
-        /** EquipmentCalibrationCreate */
-        EquipmentCalibrationCreate: {
-            /** Agency */
-            agency?: string | null;
-            /** Certificate No */
-            certificate_no?: string | null;
-            /** Notes */
-            notes?: string | null;
-            /** Part Id */
-            part_id?: string | null;
-            /**
-             * Performed On
-             * Format: date
-             */
-            performed_on: string;
-            /**
-             * Result
-             * @default pass
-             */
-            result: string;
-            /** Valid Until */
-            valid_until?: string | null;
-        };
-        /** EquipmentCalibrationOut */
-        EquipmentCalibrationOut: {
-            /** Agency */
-            agency: string | null;
-            /** Certificate No */
-            certificate_no: string | null;
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Notes */
-            notes: string | null;
-            /** Part Id */
-            part_id: string | null;
-            /**
-             * Performed On
-             * Format: date
-             */
-            performed_on: string;
-            /** Result */
-            result: string;
-            /** Storage Path */
-            storage_path: string | null;
-            /**
-             * Unit Id
-             * Format: uuid
-             */
-            unit_id: string;
-            /** Valid Until */
-            valid_until: string | null;
-        };
-        /** EquipmentPartCreate */
-        EquipmentPartCreate: {
-            /** Asset No */
-            asset_no?: string | null;
-            /** Capacity */
-            capacity?: string | null;
-            /** Installed On */
-            installed_on?: string | null;
-            /**
-             * Kind
-             * @default other
-             */
-            kind: string;
-            /** Label */
-            label: string;
-            /** Manufacturer */
-            manufacturer?: string | null;
-            /** Model */
-            model?: string | null;
-            /** Notes */
-            notes?: string | null;
-            /** Removed On */
-            removed_on?: string | null;
-            /** Serial No */
-            serial_no?: string | null;
-        };
-        /** EquipmentPartOut */
-        EquipmentPartOut: {
-            /** Asset No */
-            asset_no: string | null;
-            /** Capacity */
-            capacity: string | null;
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Installed On */
-            installed_on: string | null;
-            /** Kind */
-            kind: string;
-            /** Label */
-            label: string;
-            /** Manufacturer */
-            manufacturer: string | null;
-            /** Model */
-            model: string | null;
-            /** Notes */
-            notes: string | null;
-            /** Removed On */
-            removed_on: string | null;
-            /** Serial No */
-            serial_no: string | null;
-            /**
-             * Unit Id
-             * Format: uuid
-             */
-            unit_id: string;
-        };
-        /** EquipmentPartUpdate */
-        EquipmentPartUpdate: {
-            /** Asset No */
-            asset_no?: string | null;
-            /** Capacity */
-            capacity?: string | null;
-            /** Installed On */
-            installed_on?: string | null;
-            /** Kind */
-            kind?: string | null;
-            /** Label */
-            label?: string | null;
-            /** Manufacturer */
-            manufacturer?: string | null;
-            /** Model */
-            model?: string | null;
-            /** Notes */
-            notes?: string | null;
-            /** Removed On */
-            removed_on?: string | null;
-            /** Serial No */
-            serial_no?: string | null;
-        };
-        /** EquipmentSummaryOut */
-        EquipmentSummaryOut: {
-            /** By Lab */
-            by_lab: components["schemas"]["EquipmentSummaryRow"][];
-            /** By Org */
-            by_org: components["schemas"]["EquipmentSummaryRow"][];
-            /** By Root Org */
-            by_root_org: components["schemas"]["EquipmentSummaryRow"][];
-            /** Total */
-            total: number;
-        };
-        /**
-         * EquipmentSummaryRow
-         * @description 현황 한 줄. 사업부·조직 어느 층으로도 묶인다.
-         */
-        EquipmentSummaryRow: {
-            /** Active */
-            active: number;
-            /** Calibration Due */
-            calibration_due: number;
-            /** External */
-            external: number;
-            /** Idle */
-            idle: number;
-            /** Key */
-            key: string;
-            /** Label */
-            label: string;
-            /** Maintenance */
-            maintenance: number;
-            /** Retired */
-            retired: number;
-            /** Total */
-            total: number;
-        };
-        /**
-         * EquipmentTermRef
-         * @description 기준정보 값 하나 — id 와 함께 **보여 줄 이름**을 싣는다.
-         *
-         *     화면이 이름을 얻으려고 축 목록을 따로 부르지 않게 한다. 부모(사업부)를 함께
-         *     싣는 이유도 같다 — 조직만 오면 「어느 사업부인가」 를 화면이 또 물어야 한다.
-         */
-        EquipmentTermRef: {
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Label */
-            label: string;
-            /** Parent Id */
-            parent_id?: string | null;
-            /** Parent Label */
-            parent_label?: string | null;
-        };
-        /** EquipmentUnitCreate */
-        EquipmentUnitCreate: {
-            /** Asset No */
-            asset_no?: string | null;
-            /** Attributes */
-            attributes?: {
-                [key: string]: unknown;
-            };
-            /** Commissioned On */
-            commissioned_on?: string | null;
-            /** Instrument */
-            instrument?: string | null;
-            /** Instrument Id */
-            instrument_id?: string | null;
-            /** Instrument Type */
-            instrument_type?: string | null;
-            /** Lab */
-            lab?: string | null;
-            /** Location Detail */
-            location_detail?: string | null;
-            /** Manufacturer */
-            manufacturer?: string | null;
-            /** Model */
-            model?: string | null;
-            /** Name */
-            name: string;
-            /** Notes */
-            notes?: string | null;
-            /** Owner Contact */
-            owner_contact?: string | null;
-            /** Owner Name */
-            owner_name?: string | null;
-            /**
-             * Ownership
-             * @default internal
-             */
-            ownership: string;
-            /** Retired On */
-            retired_on?: string | null;
-            /** Serial No */
-            serial_no?: string | null;
-            /**
-             * Status
-             * @default active
-             */
-            status: string;
-            /** Workspace */
-            workspace?: string | null;
-        };
-        /**
-         * EquipmentUnitOut
-         * @description 목록과 상세가 같은 모양을 쓴다 — 목록에서 본 것이 상세에 없으면 놀란다.
-         */
-        EquipmentUnitOut: {
-            /** Asset No */
-            asset_no: string | null;
-            /** Attributes */
-            attributes: {
-                [key: string]: unknown;
-            };
-            /** Calibration Valid Until */
-            calibration_valid_until?: string | null;
-            /** Commissioned On */
-            commissioned_on: string | null;
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Instrument Id */
-            instrument_id: string | null;
-            instrument_term?: components["schemas"]["EquipmentTermRef"] | null;
-            instrument_type?: components["schemas"]["EquipmentTermRef"] | null;
-            lab?: components["schemas"]["EquipmentTermRef"] | null;
-            /** Last Calibrated On */
-            last_calibrated_on?: string | null;
-            /** Location Detail */
-            location_detail: string | null;
-            /** Manufacturer */
-            manufacturer: string | null;
-            /** Model */
-            model: string | null;
-            /** Name */
-            name: string;
-            /** Notes */
-            notes: string | null;
-            org?: components["schemas"]["EquipmentWorkspaceRef"] | null;
-            /** Owner Contact */
-            owner_contact: string | null;
-            /** Owner Name */
-            owner_name: string | null;
-            /** Ownership */
-            ownership: string;
-            /**
-             * Part Count
-             * @default 0
-             */
-            part_count: number;
-            /** Retired On */
-            retired_on: string | null;
-            /** Serial No */
-            serial_no: string | null;
-            /** Status */
-            status: string;
-            /**
-             * Updated At
-             * Format: date-time
-             */
-            updated_at: string;
-            /** Workspace Id */
-            workspace_id: string | null;
-        };
-        /**
-         * EquipmentUnitUpdate
-         * @description **전부 선택이다.** 보낸 것만 바꾼다(`exclude_unset`).
-         */
-        EquipmentUnitUpdate: {
-            /** Asset No */
-            asset_no?: string | null;
-            /** Attributes */
-            attributes?: {
-                [key: string]: unknown;
-            } | null;
-            /** Commissioned On */
-            commissioned_on?: string | null;
-            /** Instrument */
-            instrument?: string | null;
-            /** Instrument Id */
-            instrument_id?: string | null;
-            /** Instrument Type */
-            instrument_type?: string | null;
-            /** Lab */
-            lab?: string | null;
-            /** Location Detail */
-            location_detail?: string | null;
-            /** Manufacturer */
-            manufacturer?: string | null;
-            /** Model */
-            model?: string | null;
-            /** Name */
-            name?: string | null;
-            /** Notes */
-            notes?: string | null;
-            /** Owner Contact */
-            owner_contact?: string | null;
-            /** Owner Name */
-            owner_name?: string | null;
-            /** Ownership */
-            ownership?: string | null;
-            /** Retired On */
-            retired_on?: string | null;
-            /** Serial No */
-            serial_no?: string | null;
-            /** Status */
-            status?: string | null;
-            /** Workspace */
-            workspace?: string | null;
-        };
-        /**
-         * EquipmentWorkspaceRef
-         * @description 장비를 들고 있는 부서 — **상위 조직까지 함께.**
-         *
-         *     부서는 본부→팀 트리라(`Workspace.parent_id`) 「어느 본부의 팀인가」 가 목록
-         *     한 줄에서 보여야 한다. 화면이 부서 목록을 따로 받아 잇게 두면 줄마다 그 일을
-         *     한다.
-         */
-        EquipmentWorkspaceRef: {
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Label */
-            label: string;
-            /** Root Id */
-            root_id?: string | null;
-            /** Root Label */
-            root_label?: string | null;
-            /** Slug */
-            slug: string;
         };
         /** ExpiredOut */
         ExpiredOut: {
@@ -10810,12 +15183,51 @@ export interface components {
             describe: string;
             /** Extension */
             extension: string;
+            /** Fixed Units */
+            fixed_units?: string | null;
             /** Key */
             key: string;
             /** Label */
             label: string;
             /** Requires */
             requires: string[];
+            /**
+             * Verify Kit
+             * @default false
+             */
+            verify_kit: boolean;
+        };
+        /**
+         * ExportOut
+         * @description 만들어 둔 내보내기 하나.
+         */
+        ExportOut: {
+            /** Catalog */
+            catalog: boolean | null;
+            /** Curves */
+            curves: boolean | null;
+            /** Done */
+            done: boolean;
+            /** Generated At */
+            generated_at: string | null;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Row Total */
+            row_total: number;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Workspace */
+            workspace: string | null;
+        };
+        /**
+         * ExportProfileActiveRequest
+         * @description 켜기 · 끄기만 — 정의는 안 건드린다.
+         */
+        ExportProfileActiveRequest: {
+            /** Is Active */
+            is_active: boolean;
         };
         /** ExportProfileCreateRequest */
         ExportProfileCreateRequest: {
@@ -10829,9 +15241,9 @@ export interface components {
              * Is Active
              * @default true
              */
-            is_active: boolean;
+            is_active: boolean | null;
             /** Key */
-            key: string;
+            key?: string | null;
             /** Label */
             label: string;
             /** Owner Workspace Slug */
@@ -10842,6 +15254,7 @@ export interface components {
          * @description 저장된 해석용 물성 정의 하나.
          */
         ExportProfileOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -10860,8 +15273,6 @@ export interface components {
             id: string;
             /** Is Active */
             is_active: boolean;
-            /** Is Global */
-            is_global: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -10871,6 +15282,13 @@ export interface components {
             /** Owner Workspace Slug */
             owner_workspace_slug?: string | null;
             /**
+             * Twin Held
+             * @default false
+             */
+            twin_held: boolean;
+            /** Twin Of */
+            twin_of?: string | null;
+            /**
              * Updated At
              * Format: date-time
              */
@@ -10878,8 +15296,8 @@ export interface components {
         };
         /**
          * ExportProfileSaveRequest
-         * @description 고칠 때 보내는 것. **소유는 여기서 안 바꾼다** — 전역 승격은 성격이 다른
-         *     결정이라 별도 경로다(장비 파일 정의과 같은 규칙).
+         * @description 고칠 때 보내는 것. **등록 부서는 여기서 안 바꾼다**(장비 파일 정의와 같은 규칙).
+         *     고칠 사람은 「권한」 에서 넘긴다(`/ownership`).
          */
         ExportProfileSaveRequest: {
             /** Definition */
@@ -10888,13 +15306,44 @@ export interface components {
             };
             /** Description */
             description?: string | null;
-            /**
-             * Is Active
-             * @default true
-             */
-            is_active: boolean;
+            /** Is Active */
+            is_active?: boolean | null;
             /** Label */
             label: string;
+        };
+        /** ExportQueuedOut */
+        ExportQueuedOut: {
+            /** Folder */
+            folder: string;
+            /** Message */
+            message: string;
+            /** Path */
+            path: string;
+            /** Status */
+            status: string;
+        };
+        /**
+         * ExportRequest
+         * @description 물성 데이터 내보내기 요청.
+         *
+         *     **기본이 전부다** — 곡선도 문헌도 포함. 받는 쪽이 「구조 없이 데이터만」 을
+         *     원할 때 빠진 것이 있으면 다시 뽑아야 하고, 그 왕복이 며칠이 된다.
+         */
+        ExportRequest: {
+            /**
+             * Catalog
+             * @default true
+             */
+            catalog: boolean;
+            /**
+             * Curves
+             * @default true
+             */
+            curves: boolean;
+            /** Note */
+            note?: string | null;
+            /** Workspace */
+            workspace?: string | null;
         };
         /**
          * FacetOut
@@ -10964,6 +15413,153 @@ export interface components {
              */
             y_label: string;
         };
+        /** FeedFieldOut */
+        FeedFieldOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Description */
+            description: string | null;
+            /** Group Count */
+            group_count: number;
+            /** Is Active */
+            is_active: boolean;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Property Count */
+            property_count: number;
+            /** Sort Order */
+            sort_order: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "deprecated";
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** FeedFieldPage */
+        FeedFieldPage: {
+            /** Items */
+            items: components["schemas"]["FeedFieldOut"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+        };
+        /** FeedGroupOut */
+        FeedGroupOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Description */
+            description: string | null;
+            /** Field Key */
+            field_key: string;
+            /** Field Name */
+            field_name: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Property Count */
+            property_count: number;
+            /** Sort Order */
+            sort_order: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "deprecated";
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** FeedGroupPage */
+        FeedGroupPage: {
+            /** Items */
+            items: components["schemas"]["FeedGroupOut"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+        };
+        /** FeedPropertyOut */
+        FeedPropertyOut: {
+            /** Aliases */
+            aliases: string | null;
+            /** Condition Axes */
+            condition_axes: string | null;
+            /** Deleted */
+            deleted: boolean;
+            /** Deprecation Note */
+            deprecation_note: string | null;
+            /** Description */
+            description: string | null;
+            /** Domain */
+            domain: string;
+            /** Field Key */
+            field_key: string | null;
+            /** Field Name */
+            field_name: string | null;
+            /** Group Key */
+            group_key: string | null;
+            /** Group Name */
+            group_name: string | null;
+            /** Is Active */
+            is_active: boolean;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "literature" | "local";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "deprecated";
+            /** Superseded By */
+            superseded_by: string | null;
+            /** Symbol */
+            symbol: string | null;
+            /** Test Standard */
+            test_standard: string | null;
+            /** Unit */
+            unit: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Value Type */
+            value_type: string;
+        };
+        /** FeedPropertyPage */
+        FeedPropertyPage: {
+            /** Items */
+            items: components["schemas"]["FeedPropertyOut"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+        };
         /** FitOut */
         FitOut: {
             /**
@@ -11014,6 +15610,11 @@ export interface components {
         /** FitPreviewOut */
         FitPreviewOut: {
             /**
+             * Basis Label
+             * @default 평균
+             */
+            basis_label: string;
+            /**
              * Elastic
              * @default []
              */
@@ -11027,6 +15628,14 @@ export interface components {
             members: components["schemas"]["app__modules__fitting__schemas__MemberCurveOut"][];
             /** Notes */
             notes: string[];
+            /**
+             * Reference Points
+             * @default []
+             */
+            reference_points: [
+                number,
+                number
+            ][];
             /** Sample Count */
             sample_count: number;
             /**
@@ -11039,9 +15648,17 @@ export interface components {
                 number,
                 number
             ][];
+            /** Temperature K */
+            temperature_k?: number | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["CardWarningOut"][];
         };
         /** FitPreviewRequest */
         FitPreviewRequest: {
+            basis?: components["schemas"]["CurveBasisIn"] | null;
             /** Blend Primary */
             blend_primary?: string | null;
             /** Blend Weight */
@@ -11062,6 +15679,8 @@ export interface components {
             material_id: string;
             /** Orientation */
             orientation: string;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Run Ids */
             test_run_ids?: string[] | null;
             /** Test Type Key */
@@ -11082,6 +15701,26 @@ export interface components {
             /** Value */
             value: number;
         };
+        /** FormatHoldIn */
+        FormatHoldIn: {
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * FormatHoldOut
+         * @description 기본 형식을 내린 사연 — 누가·언제·왜.
+         */
+        FormatHoldOut: {
+            /**
+             * Held At
+             * Format: date-time
+             */
+            held_at: string;
+            /** Held By Name */
+            held_by_name: string | null;
+            /** Reason */
+            reason: string;
+        };
         /** FormatProfileCreateRequest */
         FormatProfileCreateRequest: {
             /** Definition */
@@ -11096,7 +15735,7 @@ export interface components {
              */
             is_active: boolean;
             /** Key */
-            key: string;
+            key?: string | null;
             /** Label */
             label: string;
             /** Owner Workspace Slug */
@@ -11111,6 +15750,7 @@ export interface components {
         };
         /** FormatProfileOut */
         FormatProfileOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -11129,8 +15769,6 @@ export interface components {
             id: string;
             /** Is Active */
             is_active: boolean;
-            /** Is Global */
-            is_global: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -11391,10 +16029,53 @@ export interface components {
             constants: string[];
             /** Functions */
             functions: string[];
+            /**
+             * Inputs
+             * @default []
+             */
+            inputs: {
+                [key: string]: string;
+            }[];
             /** Scalars */
             scalars: {
                 [key: string]: string;
             }[];
+        };
+        /** GatewayRevokeOut */
+        GatewayRevokeOut: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Revoked */
+            revoked: number;
+        };
+        /**
+         * GatewayTokenData
+         * @description HWAX 위임 창구가 내주는 토큰 — 포털 요청서(`ra-request.md`)의 봉투 그대로.
+         */
+        GatewayTokenData: {
+            /** Access Token */
+            access_token: string;
+            /** Expires In */
+            expires_in: number;
+            /** Needs Workspace */
+            needs_workspace: boolean;
+            /**
+             * Token Type
+             * @default bearer
+             */
+            token_type: string;
+        };
+        /** GatewayTokenOut */
+        GatewayTokenOut: {
+            data: components["schemas"]["GatewayTokenData"];
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
         };
         /** GraphEdgeOut */
         GraphEdgeOut: {
@@ -11459,6 +16140,10 @@ export interface components {
             };
             /** Plugin Id */
             plugin_id: string;
+            /** Results */
+            results?: {
+                [key: string]: string;
+            };
             /** Run Ids */
             run_ids: string[];
         };
@@ -11472,10 +16157,15 @@ export interface components {
         };
         /**
          * GroupOut
-         * @description 묶음 하나 — **재료 + 시험종류 + 방향.**
+         * @description 묶음 하나 — **재료 + 시험종류 + 방향 + 시험 온도.**
          */
         GroupOut: {
             curve: components["schemas"]["CurveStatsOut"] | null;
+            /**
+             * Duplicate Count
+             * @default 0
+             */
+            duplicate_count: number;
             /**
              * Fit Blocks
              * @default []
@@ -11498,15 +16188,23 @@ export interface components {
             scalars: components["schemas"]["ScalarStatsOut"][];
             /** Skipped Unadopted */
             skipped_unadopted: number;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Run Ids */
             test_run_ids: string[];
             /** Test Type Key */
             test_type_key: string;
             /** Test Type Label */
             test_type_label: string;
+            /**
+             * Unique
+             * @default false
+             */
+            unique: boolean;
         };
         /** GroupResultOut */
         GroupResultOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -11583,6 +16281,11 @@ export interface components {
          * @description 묶음이 내는 값 하나. **단위를 함께 준다** — 라벨에 손으로 안 적는다.
          */
         GroupingProducedOut: {
+            /**
+             * Is Span
+             * @default false
+             */
+            is_span: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -11609,10 +16312,22 @@ export interface components {
             /** Makes Values */
             makes_values: components["schemas"]["GroupingProducedOut"][];
             /**
+             * Min Members
+             * @default 2
+             */
+            min_members: number;
+            /**
              * Needs
              * @default master_curve
              */
             needs: string;
+            /**
+             * Needs By Type
+             * @default {}
+             */
+            needs_by_type: {
+                [key: string]: string;
+            };
             /** Params */
             params: components["schemas"]["GroupingParamOut"][];
             /**
@@ -11661,20 +16376,62 @@ export interface components {
          * @description 에이전트가 파일 이름에서 뽑은 **힌트.** 확정이 아니다.
          */
         Hints: {
+            /** Commission */
+            commission?: string | null;
+            /** Details */
+            details?: string | null;
+            /** Division */
+            division?: string | null;
+            /** Humidity */
+            humidity?: string | null;
             /** Instrument */
             instrument?: string | null;
+            /** Legacy Id */
+            legacy_id?: string | null;
             /** Lot */
             lot?: string | null;
+            /** Manufacturer */
+            manufacturer?: string | null;
             /** Material Code */
             material_code?: string | null;
+            /** Material No */
+            material_no?: string | null;
             /** Operator */
             operator?: string | null;
             /** Orientation */
             orientation?: string | null;
+            /** Production Date */
+            production_date?: string | null;
+            /** Record Name */
+            record_name?: string | null;
+            /** Repeat */
+            repeat?: string | null;
+            /** Sample */
+            sample?: string | null;
+            /** Sample Alias */
+            sample_alias?: string | null;
             /** Specimen */
             specimen?: string | null;
+            /** Specimen Seq */
+            specimen_seq?: string | null;
+            /** Standard */
+            standard?: string | null;
+            /** Temperature */
+            temperature?: string | null;
+            /** Test Type */
+            test_type?: string | null;
             /** Tested At */
             tested_at?: string | null;
+            /** Thickness */
+            thickness?: string | null;
+        };
+        /**
+         * HoldRequest
+         * @description 물성 사용 보류를 건다 — **사유가 곧 상태다**(사유 없는 보류는 없다).
+         */
+        HoldRequest: {
+            /** Reason */
+            reason: string;
         };
         /**
          * HomeWorkspaceRequest
@@ -11700,6 +16457,71 @@ export interface components {
             os: string;
             /** Uptime Seconds */
             uptime_seconds: number | null;
+        };
+        /** ImportErrorOut */
+        ImportErrorOut: {
+            /** Message */
+            message: string;
+            /** Row */
+            row: number;
+        };
+        /** ImportFieldOut */
+        ImportFieldOut: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "create" | "update" | "move" | "restore" | "unchanged";
+            /** Before Name */
+            before_name?: string | null;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+        };
+        /** ImportGroupOut */
+        ImportGroupOut: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "create" | "update" | "move" | "restore" | "unchanged";
+            /** Before Field Key */
+            before_field_key?: string | null;
+            /** Before Name */
+            before_name?: string | null;
+            /** Field Key */
+            field_key: string;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+        };
+        /** ImportMemberOut */
+        ImportMemberOut: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "assign" | "move" | "unchanged";
+            /** Before Group Key */
+            before_group_key?: string | null;
+            /**
+             * Cross Domain
+             * @default false
+             */
+            cross_domain: boolean;
+            /**
+             * Domain
+             * @default
+             */
+            domain: string;
+            /** Group Key */
+            group_key: string;
+            /** Property Key */
+            property_key: string;
+            /** Property Name */
+            property_name: string;
         };
         /** ImportResultOut */
         ImportResultOut: {
@@ -11754,6 +16576,11 @@ export interface components {
         };
         /** InboxItemDetail */
         InboxItemDetail: {
+            /**
+             * Can Handle
+             * @default false
+             */
+            can_handle: boolean;
             /**
              * Candidate Count
              * @default 0
@@ -11819,9 +16646,16 @@ export interface components {
             test_type_key: string | null;
             /** Test Type Label */
             test_type_label?: string | null;
+            /** Workspace Name */
+            workspace_name?: string | null;
         };
         /** InboxItemOut */
         InboxItemOut: {
+            /**
+             * Can Handle
+             * @default false
+             */
+            can_handle: boolean;
             /**
              * Candidate Count
              * @default 0
@@ -11872,6 +16706,8 @@ export interface components {
             test_type_key: string | null;
             /** Test Type Label */
             test_type_label?: string | null;
+            /** Workspace Name */
+            workspace_name?: string | null;
         };
         /** IncompleteOut */
         IncompleteOut: {
@@ -11937,6 +16773,86 @@ export interface components {
              */
             specimen_id: string;
         };
+        /** IntegrationCheckOut */
+        IntegrationCheckOut: {
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Core Types */
+            core_types?: number | null;
+            /** Linked Properties */
+            linked_properties?: number | null;
+            /** Message */
+            message: string;
+            /** Ok */
+            ok: boolean;
+            /** Who */
+            who?: string | null;
+        };
+        /**
+         * IntegrationIn
+         * @description 연결 고치기. 주소 둘은 늘 보낸 그대로 바뀐다(빈 값이면 비운다).
+         */
+        IntegrationIn: {
+            /**
+             * Base Url
+             * @default
+             */
+            base_url: string;
+            /**
+             * Clear Token
+             * @default false
+             */
+            clear_token: boolean;
+            /** Token */
+            token?: string | null;
+            /**
+             * Web Url
+             * @default
+             */
+            web_url: string;
+        };
+        /**
+         * IntegrationOut
+         * @description 연결 하나 — **토큰은 싣지 않는다.** 「설정됨」 과 「이 서버가 풀 수 있나」 만.
+         */
+        IntegrationOut: {
+            /** Base Url */
+            base_url: string;
+            /** Check Message */
+            check_message: string | null;
+            /** Check Ok */
+            check_ok: boolean | null;
+            /** Checked At */
+            checked_at: string | null;
+            /** Configured */
+            configured: boolean;
+            /**
+             * From Env
+             * @default false
+             */
+            from_env: boolean;
+            /** Has Token */
+            has_token: boolean;
+            /** Label */
+            label: string;
+            /** Link Url */
+            link_url: string;
+            /** System */
+            system: string;
+            /** Token Readable */
+            token_readable: boolean;
+            /** Token Set At */
+            token_set_at: string | null;
+            /** Updated At */
+            updated_at: string | null;
+            /** Updated By */
+            updated_by: string | null;
+            /** Web Url */
+            web_url: string;
+        };
         /**
          * ItemAddRequest
          * @description 담기. **여럿을 한 번에** — 목록에서 골라 담는 일이라 한 건씩이면 왕복이 는다.
@@ -11948,6 +16864,28 @@ export interface components {
             note?: string | null;
             /** Target Ids */
             target_ids: string[];
+        };
+        /**
+         * ItemCardOut
+         * @description 이 항목에 붙은 시험으로 만든 물성 카드 하나(2026-10-03).
+         */
+        ItemCardOut: {
+            /** Has Deliverable */
+            has_deliverable: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Label */
+            label: string;
+            /**
+             * Material Id
+             * Format: uuid
+             */
+            material_id: string;
+            /** Status */
+            status: string;
         };
         /** ItemOut */
         ItemOut: {
@@ -11976,6 +16914,8 @@ export interface components {
             label: string;
             /** Material Id */
             material_id?: string | null;
+            /** Material Label */
+            material_label?: string | null;
             /**
              * Missing
              * @default false
@@ -12177,6 +17117,138 @@ export interface components {
             /** Slug */
             slug: string;
         };
+        /**
+         * LabSuggestionItemIn
+         * @description 의뢰 항목 하나 — 시험 종류 또는 무엇을 재는지(물성 이름).
+         */
+        LabSuggestionItemIn: {
+            /** Property Hint */
+            property_hint?: string | null;
+            /** Test Type Key */
+            test_type_key?: string | null;
+        };
+        /**
+         * LabSuggestionOut
+         * @description 그 항목들을 할 보유 장비가 있는 부서 하나(TestScope).
+         */
+        LabSuggestionOut: {
+            /** Equipment */
+            equipment: components["schemas"]["OwnedEquipmentOut"][];
+            /** Items */
+            items: number[];
+            /** Workspace Name */
+            workspace_name: string;
+            /** Workspace Slug */
+            workspace_slug: string | null;
+        };
+        /** LabSuggestionRequest */
+        LabSuggestionRequest: {
+            /** Items */
+            items?: components["schemas"]["LabSuggestionItemIn"][];
+        };
+        /** LabSuggestionsOut */
+        LabSuggestionsOut: {
+            /** Labs */
+            labs?: components["schemas"]["LabSuggestionOut"][];
+            /** Message */
+            message: string;
+            /** State */
+            state: string;
+            /** Unresolved */
+            unresolved?: components["schemas"]["LabUnresolvedOut"][];
+        };
+        /**
+         * LabUnresolvedOut
+         * @description TestScope 에서 시험 항목 · 물성으로 못 푼 항목 — 추천에서 빠졌다는 사실을 말한다.
+         */
+        LabUnresolvedOut: {
+            /** Candidates */
+            candidates?: string[];
+            /** Item */
+            item: number;
+            /** Reason */
+            reason: string;
+            /** Text */
+            text: string;
+        };
+        /** LineageRunOut */
+        LineageRunOut: {
+            /** Adopted Result Id */
+            adopted_result_id?: string | null;
+            /** Code */
+            code?: string | null;
+            /** Curve Origin */
+            curve_origin?: string | null;
+            /**
+             * Deleted
+             * @default false
+             */
+            deleted: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name?: string | null;
+        };
+        /** LineageValueOut */
+        LineageValueOut: {
+            /** Block */
+            block: string;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Origin */
+            origin: string;
+            /** Reference */
+            reference?: string | null;
+            /** Si Unit */
+            si_unit: string;
+            /** Source */
+            source: string;
+            /** Value Si */
+            value_si: number;
+        };
+        /**
+         * LinkCandidateOut
+         * @description 사내 재료 하나에 **이을 만한 문헌 재료** 하나. 잇지는 않는다 — 사람이 누른다.
+         */
+        LinkCandidateOut: {
+            /**
+             * Catalog Material Id
+             * Format: uuid
+             */
+            catalog_material_id: string;
+            /** Category */
+            category: string;
+            /** Manufacturer */
+            manufacturer?: string | null;
+            /** Matched By */
+            matched_by: string;
+            /** Matched On */
+            matched_on: string;
+            /** Matched Text */
+            matched_text: string;
+            /** Name */
+            name: string;
+            /** Role */
+            role?: string | null;
+            /** Subsystem */
+            subsystem?: string | null;
+            /** Value Count */
+            value_count: number;
+        };
+        /** LinkCandidatesPageOut */
+        LinkCandidatesPageOut: {
+            /** Items */
+            items: components["schemas"]["MaterialLinkCandidatesOut"][];
+            /** Unlinked */
+            unlinked: number;
+            /** With Candidates */
+            with_candidates: number;
+        };
         /** LinkRunRequest */
         LinkRunRequest: {
             /**
@@ -12251,6 +17323,8 @@ export interface components {
             orientation: string;
             /** Poisson Ratio */
             poisson_ratio?: number | null;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Type Key */
             test_type_key: string;
         };
@@ -12291,6 +17365,11 @@ export interface components {
             method: string;
             /** Minimum Frequency Hz */
             minimum_frequency_hz: number;
+            /**
+             * Modulus Basis
+             * @default E
+             */
+            modulus_basis: string;
             /** Notes */
             notes: string[];
             /** Parameters */
@@ -12384,7 +17463,7 @@ export interface components {
             density?: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Details */
@@ -12403,7 +17482,7 @@ export interface components {
             spec_thickness?: number | null;
             /**
              * Spec Thickness Unit
-             * @default mm
+             * @default m
              */
             spec_thickness_unit: string;
             /** Workspace Slug */
@@ -12446,8 +17525,149 @@ export interface components {
             /** Material Ids */
             material_ids: string[];
         };
+        /**
+         * MaterialLinkCandidatesOut
+         * @description 아직 문헌과 안 이어진 사내 재료 하나와 그 후보.
+         */
+        MaterialLinkCandidatesOut: {
+            /** Alias */
+            alias?: string | null;
+            /** Can Edit */
+            can_edit: boolean;
+            /** Candidates */
+            candidates: components["schemas"]["LinkCandidateOut"][];
+            /** Category */
+            category: string;
+            /** Code */
+            code: string;
+            /** Family */
+            family: string;
+            /** Grade */
+            grade: string;
+            /**
+             * Material Id
+             * Format: uuid
+             */
+            material_id: string;
+            /** Record Name */
+            record_name: string;
+        };
+        /** MaterialMergeOut */
+        MaterialMergeOut: {
+            /** Blocked */
+            blocked: string[];
+            /** Bom Aliases */
+            bom_aliases: number;
+            /** Cards */
+            cards: number;
+            /** Catalog Link */
+            catalog_link: boolean;
+            /** Ensembles */
+            ensembles: number;
+            /** Groups */
+            groups: number;
+            /** Kept */
+            kept: string[];
+            /** Left */
+            left: string[];
+            /** Merged */
+            merged: boolean;
+            /** Parameter Sets */
+            parameter_sets: number;
+            /** Parts */
+            parts: number;
+            /** Samples */
+            samples: number;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /** Source Name */
+            source_name: string;
+            /** Specimens */
+            specimens: number;
+            /** Taken */
+            taken: string[];
+            /**
+             * Target Id
+             * Format: uuid
+             */
+            target_id: string;
+            /** Target Name */
+            target_name: string;
+            /** Test Runs */
+            test_runs: number;
+            /** Workbench Items */
+            workbench_items: number;
+        };
+        /**
+         * MaterialMergePlanOut
+         * @description 합치면 무엇이 어디로 가는지 — 쓰지 않는다. 받는 재료가 비어 있는 칸만 채운다.
+         */
+        MaterialMergePlanOut: {
+            /** Blocked */
+            blocked: string[];
+            /** Bom Aliases */
+            bom_aliases: number;
+            /** Cards */
+            cards: number;
+            /** Catalog Link */
+            catalog_link: boolean;
+            /** Ensembles */
+            ensembles: number;
+            /** Groups */
+            groups: number;
+            /** Kept */
+            kept: string[];
+            /** Left */
+            left: string[];
+            /** Parameter Sets */
+            parameter_sets: number;
+            /** Parts */
+            parts: number;
+            /** Samples */
+            samples: number;
+            /**
+             * Source Id
+             * Format: uuid
+             */
+            source_id: string;
+            /** Source Name */
+            source_name: string;
+            /** Specimens */
+            specimens: number;
+            /** Taken */
+            taken: string[];
+            /**
+             * Target Id
+             * Format: uuid
+             */
+            target_id: string;
+            /** Target Name */
+            target_name: string;
+            /** Test Runs */
+            test_runs: number;
+            /** Workbench Items */
+            workbench_items: number;
+        };
+        /**
+         * MaterialMergeRequest
+         * @description 이 재료를 **받을 재료로 합친다**(2026-11-17, VOC 59 · ADR 0092). 계획과 실행이 같은
+         *     본문이다.
+         */
+        MaterialMergeRequest: {
+            /** Comment */
+            comment?: string | null;
+            /**
+             * Target Material Id
+             * Format: uuid
+             */
+            target_material_id: string;
+        };
         /** MaterialOut */
         MaterialOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /** Alias */
             alias: string | null;
             /** Applied Parts */
@@ -12458,6 +17678,13 @@ export interface components {
             category: string;
             /** Code */
             code: string;
+            /**
+             * Column Sources
+             * @default {}
+             */
+            column_sources: {
+                [key: string]: components["schemas"]["ColumnSourceOut"];
+            };
             /**
              * Created At
              * Format: date-time
@@ -12472,7 +17699,7 @@ export interface components {
             density: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Details */
@@ -12486,16 +17713,21 @@ export interface components {
              * Format: uuid
              */
             id: string;
-            /** Is Global */
-            is_global: boolean;
             /** Legacy Id */
             legacy_id: string | null;
+            /** Matched */
+            matched?: string | null;
             /** Note */
             note: string | null;
             /** Owner Workspace Id */
             owner_workspace_id: string | null;
             /** Owner Workspace Name */
             owner_workspace_name: string | null;
+            /**
+             * Part Count
+             * @default 0
+             */
+            part_count: number;
             /** Poisson Ratio */
             poisson_ratio: number | null;
             /** Record Name */
@@ -12506,7 +17738,7 @@ export interface components {
             spec_thickness: number | null;
             /**
              * Spec Thickness Unit
-             * @default mm
+             * @default m
              */
             spec_thickness_unit: string;
             /**
@@ -12514,6 +17746,149 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** MaterialPartAddRequest */
+        MaterialPartAddRequest: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Lines */
+            lines: components["schemas"]["MaterialPartLineIn"][];
+            /**
+             * Source
+             * @default manual
+             * @enum {string}
+             */
+            source: "manual" | "bom";
+            /** Source Ref */
+            source_ref?: string | null;
+        };
+        /** MaterialPartLineIn */
+        MaterialPartLineIn: {
+            /** Division */
+            division?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Part */
+            part?: string | null;
+            /** Part Code */
+            part_code?: string | null;
+            /** Product */
+            product?: string | null;
+        };
+        /** MaterialPartOut */
+        MaterialPartOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by?: string | null;
+            /** Division */
+            division: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Note */
+            note?: string | null;
+            /** Part */
+            part: string | null;
+            /** Part Code */
+            part_code: string | null;
+            /** Position */
+            position: number;
+            /** Product */
+            product: string | null;
+            /** Source */
+            source: string;
+            /** Source Ref */
+            source_ref?: string | null;
+        };
+        /** MaterialPartPage */
+        MaterialPartPage: {
+            /** Divisions */
+            divisions: components["schemas"]["PartFacetOut"][];
+            /** Items */
+            items: components["schemas"]["MaterialPartOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Products */
+            products: components["schemas"]["PartFacetOut"][];
+            /** Total */
+            total: number;
+        };
+        /** MaterialPartPlanOut */
+        MaterialPartPlanOut: {
+            /** Applied */
+            applied: boolean;
+            /** Errors */
+            errors: number;
+            /** Exists */
+            exists: number;
+            /** New */
+            new: number;
+            /** Rows */
+            rows: components["schemas"]["MaterialPartPlanRowOut"][];
+        };
+        /**
+         * MaterialPartPlanRowOut
+         * @description 넣으려는 한 줄과 판정 — 붙여넣은 차례(`index`)대로.
+         */
+        MaterialPartPlanRowOut: {
+            /** Division */
+            division: string | null;
+            /** Id */
+            id?: string | null;
+            /** Index */
+            index: number;
+            /** Note */
+            note?: string | null;
+            /** Part */
+            part: string | null;
+            /** Part Code */
+            part_code: string | null;
+            /** Product */
+            product: string | null;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "new" | "exists" | "error";
+        };
+        /** MaterialPartRemoveOut */
+        MaterialPartRemoveOut: {
+            /** Removed */
+            removed: number;
+        };
+        /** MaterialPartRemoveRequest */
+        MaterialPartRemoveRequest: {
+            /** Ids */
+            ids: string[];
+        };
+        /**
+         * MaterialPartUpdate
+         * @description **보낸 칸만** 고친다 — 안 보낸 것과 비운 것(`null`)을 가른다.
+         */
+        MaterialPartUpdate: {
+            /** Division */
+            division?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Part */
+            part?: string | null;
+            /** Part Code */
+            part_code?: string | null;
+            /** Product */
+            product?: string | null;
         };
         /** MaterialStatisticsOut */
         MaterialStatisticsOut: {
@@ -12562,6 +17937,12 @@ export interface components {
             declared_properties?: components["schemas"]["DeclaredPropertyIn"][] | null;
             /** Density */
             density?: number | null;
+            /** Density Catalog Value Ids */
+            density_catalog_value_ids?: string[] | null;
+            /** Density Reference */
+            density_reference?: string | null;
+            /** Density Source */
+            density_source?: string | null;
             /** Density Unit */
             density_unit?: string | null;
             /** Details */
@@ -12574,10 +17955,77 @@ export interface components {
             note?: string | null;
             /** Poisson Ratio */
             poisson_ratio?: number | null;
+            /** Poisson Ratio Catalog Value Ids */
+            poisson_ratio_catalog_value_ids?: string[] | null;
+            /** Poisson Ratio Reference */
+            poisson_ratio_reference?: string | null;
+            /** Poisson Ratio Source */
+            poisson_ratio_source?: string | null;
             /** Spec Thickness */
             spec_thickness?: number | null;
             /** Spec Thickness Unit */
             spec_thickness_unit?: string | null;
+        };
+        /**
+         * McpCallIn
+         * @description MCP 서버가 도구 하나를 마칠 때 알리는 것.
+         */
+        McpCallIn: {
+            /**
+             * Elapsed Ms
+             * @default 0
+             */
+            elapsed_ms: number;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Tool */
+            tool: string;
+        };
+        /**
+         * McpConnectionOut
+         * @description 사람에게 줄 MCP 연결 주소 — **서버가 준다.** 화면이 짐작하면 옮긴 날 틀린다.
+         */
+        McpConnectionOut: {
+            /** Direct Url */
+            direct_url?: string | null;
+            portal?: components["schemas"]["PortalConnectionOut"] | null;
+        };
+        /** McpOut */
+        McpOut: {
+            /** Average Ms */
+            average_ms: number;
+            /** By Tool */
+            by_tool: components["schemas"]["ToolOut"][];
+            /** By User */
+            by_user: components["schemas"]["McpUserOut"][];
+            /** Calls */
+            calls: number;
+            /** Failures */
+            failures: number;
+            tokens: components["schemas"]["TokensOut"];
+            /** Tools Used */
+            tools_used: number;
+            /** Users */
+            users: number;
+            /** Writes Recorded */
+            writes_recorded: number;
+        };
+        /** McpUserOut */
+        McpUserOut: {
+            /** Calls */
+            calls: number;
+            /**
+             * Last Day
+             * Format: date
+             */
+            last_day: string;
+            /** Name */
+            name: string;
+            /** Tools */
+            tools: number;
         };
         /** MemberAddRequest */
         MemberAddRequest: {
@@ -12809,6 +18257,86 @@ export interface components {
             /** Si Unit */
             si_unit: string;
         };
+        /**
+         * ModulusCompanionOut
+         * @description 시편 평균 카드에 같이 넣을 수 있는 **다른 시험**의 표(2026-10-22). 같은 재료 · 시험
+         *     종류 · 방향 · 잰 것 · 주파수, 시험마다 가장 최근 표 하나.
+         */
+        ModulusCompanionOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Record Name */
+            record_name: string;
+            /** Row Count */
+            row_count: number;
+            /** Specimen Name */
+            specimen_name: string;
+            /** Temperature Max K */
+            temperature_max_k?: number | null;
+            /** Temperature Min K */
+            temperature_min_k?: number | null;
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+        };
+        /**
+         * ModulusTableOut
+         * @description 주파수 하나에서 본 온도별 탄성률 표(2026-10-22). 불변 — 주파수를 바꾸려면 새로
+         *     만든다.
+         */
+        ModulusTableOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Frequency Hz */
+            frequency_hz: number;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Modulus Basis */
+            modulus_basis: string;
+            /** Notes */
+            notes: string[];
+            /** Rows */
+            rows: components["schemas"]["ModulusTableRowOut"][];
+            /** Source Curve Keys */
+            source_curve_keys: string[];
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+        };
+        /** ModulusTableRequest */
+        ModulusTableRequest: {
+            /** Frequency Hz */
+            frequency_hz: number;
+        };
+        /** ModulusTableRowOut */
+        ModulusTableRowOut: {
+            /** Loss Pa */
+            loss_pa?: number | null;
+            /** Storage Pa */
+            storage_pa: number;
+            /** Tan Delta */
+            tan_delta?: number | null;
+            /** Temperature K */
+            temperature_k: number;
+        };
         /** NamePreviewOut */
         NamePreviewOut: {
             /** Record Name */
@@ -12835,7 +18363,7 @@ export interface components {
             spec_thickness?: number | null;
             /**
              * Spec Thickness Unit
-             * @default mm
+             * @default m
              */
             spec_thickness_unit: string;
         };
@@ -12878,6 +18406,13 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Created By */
+            created_by?: string | null;
+            /**
+             * From Release
+             * @default false
+             */
+            from_release: boolean;
             /**
              * Id
              * Format: uuid
@@ -12893,6 +18428,14 @@ export interface components {
             published_at: string | null;
             /** Title */
             title: string;
+        };
+        /**
+         * NoticeUnreadOut
+         * @description 안 읽은 공지 수 — **발행된 것만** 센다(초안은 아직 아무에게도 안 알렸다).
+         */
+        NoticeUnreadOut: {
+            /** Unread */
+            unread: number;
         };
         /** NoticeUpdateRequest */
         NoticeUpdateRequest: {
@@ -13073,6 +18616,11 @@ export interface components {
          *     자리다). 여기서 규칙을 새로 만들면 홈의 숫자와 목록 화면의 숫자가 갈린다.
          */
         OverviewOut: {
+            /**
+             * Card Asked
+             * @default 0
+             */
+            card_asked: number;
             /** Card Deprecated */
             card_deprecated: number;
             /** Card Draft */
@@ -13082,10 +18630,20 @@ export interface components {
             /** Card Total */
             card_total: number;
             /**
+             * Commissions Due Soon
+             * @default 0
+             */
+            commissions_due_soon: number;
+            /**
              * Commissions Mine Open
              * @default 0
              */
             commissions_mine_open: number;
+            /**
+             * Commissions Received Testing
+             * @default 0
+             */
+            commissions_received_testing: number;
             /**
              * Commissions Received Waiting
              * @default 0
@@ -13113,6 +18671,184 @@ export interface components {
             /** Waiting To Process */
             waiting_to_process: number;
         };
+        /** OverviewRequest */
+        OverviewRequest: {
+            /** Test Run Ids */
+            test_run_ids: string[];
+        };
+        /**
+         * OwnedEquipmentOut
+         * @description 보유 장비 한 대 — TestScope 가 준 그대로 + 그 장비 화면 링크.
+         */
+        OwnedEquipmentOut: {
+            /** Asset No */
+            asset_no: string;
+            /** Calibration Due On */
+            calibration_due_on: string | null;
+            /** Contact */
+            contact: string | null;
+            /** Equipment Id */
+            equipment_id: string;
+            /** Link */
+            link: string;
+            /** Location */
+            location: string | null;
+            /** Method Code */
+            method_code: string | null;
+            /** Name */
+            name: string;
+            /** Site */
+            site: string | null;
+            /** Status */
+            status: string;
+            /** Test Item */
+            test_item: string;
+            /** Workspace */
+            workspace: string | null;
+        };
+        /**
+         * OwnedOut
+         * @description 「이것을 잴 우리 장비」 — 상태가 먼저다(`off · error · unlinked · none · found`).
+         */
+        OwnedOut: {
+            /** Catalog Series */
+            catalog_series?: number | null;
+            /**
+             * Equipment
+             * @default []
+             */
+            equipment: components["schemas"]["OwnedEquipmentOut"][];
+            /**
+             * Equipment Total
+             * @default 0
+             */
+            equipment_total: number;
+            /** Link */
+            link?: string | null;
+            /** Message */
+            message: string;
+            /** State */
+            state: string;
+            /**
+             * Suggested
+             * @default false
+             */
+            suggested: boolean;
+            /**
+             * Test Items
+             * @default []
+             */
+            test_items: string[];
+        };
+        /** OwnershipChangeOut */
+        OwnershipChangeOut: {
+            access: components["schemas"]["EditAccessOut"];
+            /** Changed */
+            changed: number;
+            /** Skipped */
+            skipped: components["schemas"]["OwnershipSkippedOut"][];
+        };
+        /**
+         * OwnershipChangeRequest
+         * @description 넘길 것. **안 보낸 칸은 그대로 둔다** — 부분 수정의 규칙(AGENTS.md).
+         *
+         *     `edit_workspace_slug` 는 `null` 을 **보내면** 부여를 걷는다. 안 보내면 그대로다.
+         *     등록자는 비울 수 없다 — 넘기기만 한다(등록자 없는 자료는 관리자만 고친다).
+         */
+        OwnershipChangeRequest: {
+            /** Edit Workspace Slug */
+            edit_workspace_slug?: string | null;
+            /**
+             * Include Children
+             * @default false
+             */
+            include_children: boolean;
+            /** Registrant Id */
+            registrant_id?: string | null;
+        };
+        /**
+         * OwnershipChildrenOut
+         * @description 아래에 딸린 한 종류 — **몇 건이고, 그중 내가 넘길 수 있는 것이 몇 건인가.**
+         *
+         *     「하위까지」 를 누르기 전에 보여 준다. 남이 붙인 것은 못 넘기므로(등록자와 관리자만)
+         *     둘을 갈라 적어야 사람이 결과를 미리 안다.
+         */
+        OwnershipChildrenOut: {
+            /** Changeable */
+            changeable: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "material" | "sample" | "specimen" | "test_run" | "property_card" | "group_result" | "test_type" | "format_profile" | "recipe" | "export_profile";
+            /** Label */
+            label: string;
+            /** Total */
+            total: number;
+        };
+        /** OwnershipOut */
+        OwnershipOut: {
+            access: components["schemas"]["EditAccessOut"];
+            /** Children */
+            children: components["schemas"]["OwnershipChildrenOut"][];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "material" | "sample" | "specimen" | "test_run" | "property_card" | "group_result" | "test_type" | "format_profile" | "recipe" | "export_profile";
+            /** Name */
+            name: string;
+        };
+        /** OwnershipSkippedOut */
+        OwnershipSkippedOut: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "material" | "sample" | "specimen" | "test_run" | "property_card" | "group_result" | "test_type" | "format_profile" | "recipe" | "export_profile";
+            /** Name */
+            name: string;
+            /** Reason */
+            reason: string;
+        };
+        /** Page[AccountOut] */
+        Page_AccountOut_: {
+            /** Items */
+            items: components["schemas"]["AccountOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** Page[AuditEntryOut] */
+        Page_AuditEntryOut_: {
+            /** Items */
+            items: components["schemas"]["AuditEntryOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** Page[CatalogSeriesOut] */
+        Page_CatalogSeriesOut_: {
+            /** Items */
+            items: components["schemas"]["CatalogSeriesOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
         /** Page[CommissionOut] */
         Page_CommissionOut_: {
             /** Items */
@@ -13124,10 +18860,10 @@ export interface components {
             /** Total */
             total: number;
         };
-        /** Page[EquipmentUnitOut] */
-        Page_EquipmentUnitOut_: {
+        /** Page[DeclaredReviewOut] */
+        Page_DeclaredReviewOut_: {
             /** Items */
-            items: components["schemas"]["EquipmentUnitOut"][];
+            items: components["schemas"]["DeclaredReviewOut"][];
             /** Limit */
             limit: number;
             /** Offset */
@@ -13150,6 +18886,17 @@ export interface components {
         Page_MaterialOut_: {
             /** Items */
             items: components["schemas"]["MaterialOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** Page[NoticeOut] */
+        Page_NoticeOut_: {
+            /** Items */
+            items: components["schemas"]["NoticeOut"][];
             /** Limit */
             limit: number;
             /** Offset */
@@ -13201,6 +18948,17 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** Page[VocContentOut] */
+        Page_VocContentOut_: {
+            /** Items */
+            items: components["schemas"]["VocContentOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
         /** Page[VocOut] */
         Page_VocOut_: {
             /** Items */
@@ -13211,6 +18969,16 @@ export interface components {
             offset: number;
             /** Total */
             total: number;
+        };
+        /**
+         * PairedFormatsOut
+         * @description 짝 카드와 합쳤을 때 **새로** 낼 수 있게 되는 형식.
+         */
+        PairedFormatsOut: {
+            /** Available Formats */
+            available_formats: string[];
+            /** Borrowed Blocks */
+            borrowed_blocks: string[];
         };
         /**
          * ParameterSetAdoptIn
@@ -13324,12 +19092,24 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** PartFacetOut */
+        PartFacetOut: {
+            /** Count */
+            count: number;
+            /** Value */
+            value: string;
+        };
         /** PatCreateRequest */
         PatCreateRequest: {
             /** Expires In Days */
             expires_in_days?: number | null;
             /** Name */
             name: string;
+            /**
+             * Read Only
+             * @default false
+             */
+            read_only: boolean;
         };
         /** PatCreateResponse */
         PatCreateResponse: {
@@ -13357,6 +19137,11 @@ export interface components {
             name: string;
             /** Prefix */
             prefix: string;
+            /**
+             * Read Only
+             * @default false
+             */
+            read_only: boolean;
             /** Revoked At */
             revoked_at: string | null;
         };
@@ -13380,6 +19165,21 @@ export interface components {
              */
             steps: components["schemas"]["GraphEdgeOut"][];
         };
+        /** PeriodOut */
+        PeriodOut: {
+            /** Days */
+            days: number;
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+        };
         /** Person */
         Person: {
             /**
@@ -13390,6 +19190,49 @@ export interface components {
             /** Name */
             name: string;
         };
+        /**
+         * PersonOut
+         * @description 넘겨받을 사람 후보. **아이디(메일)는 안 싣는다** — 고르는 데는 이름과 소속이면 된다.
+         */
+        PersonOut: {
+            /** Display Name */
+            display_name: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Workspace */
+            workspace: string | null;
+        };
+        /**
+         * PortalConnectionOut
+         * @description HWAX 포털 게이트웨이로 붙는 길 — 포털의 모든 앱이 같은 주소로 붙는다.
+         */
+        PortalConnectionOut: {
+            /** Auto Token */
+            auto_token: boolean;
+            /** Gateway Url */
+            gateway_url: string;
+            /** Tokens Url */
+            tokens_url: string;
+        };
+        /**
+         * PowerLineOut
+         * @description `y = values[coefficient] · x ^ values[exponent]`.
+         *
+         *     `knee` · `exponent2` 가 있으면 그 x 부터 둘째 지수로 이어서(2구간 S-N, 2026-11-14).
+         */
+        PowerLineOut: {
+            /** Coefficient */
+            coefficient: string;
+            /** Exponent */
+            exponent: string;
+            /** Exponent2 */
+            exponent2?: string | null;
+            /** Knee */
+            knee?: string | null;
+        };
         /** ProcessOut */
         ProcessOut: {
             /** Pid */
@@ -13399,10 +19242,36 @@ export interface components {
             /** Rss Bytes */
             rss_bytes: number | null;
         };
+        /**
+         * ProcessingDefaultsOut
+         * @description 이 시험을 **어떻게 처리할지** — 시편 규격이 정한 옵션(2026-10-16).
+         *
+         *     처리 단계는 규격 이름을 모른다. 규격마다 다른 방법(D790 은 접선, ISO 178 은 현, ISO 7743 은
+         *     4번째 하중 구간)은 규격 값(`vocabulary_terms.processing_defaults`)에 있고, 화면이 기본
+         *     순서를 깔 때 이것으로 채운다. 규격이 없거나 적어 둔 것이 없으면 `steps` 가 빈다.
+         */
+        ProcessingDefaultsOut: {
+            /** Standard */
+            standard?: string | null;
+            /**
+             * Steps
+             * @default {}
+             */
+            steps: {
+                [key: string]: {
+                    [key: string]: boolean | number | string | null;
+                };
+            };
+        };
         /** ProcessingPreviewOut */
         ProcessingPreviewOut: {
             /** Columns */
             columns: string[];
+            /**
+             * Failures
+             * @default []
+             */
+            failures: components["schemas"]["StepFailureOut"][];
             /** Notes */
             notes: string[];
             /** Points */
@@ -13433,6 +19302,11 @@ export interface components {
             units: {
                 [key: string]: string;
             };
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["ResultWarningOut"][];
         };
         /** ProcessingResultOut */
         ProcessingResultOut: {
@@ -13443,6 +19317,11 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Failures
+             * @default []
+             */
+            failures: components["schemas"]["StepFailureOut"][];
             /**
              * Id
              * Format: uuid
@@ -13457,6 +19336,8 @@ export interface components {
             recipe_key: string | null;
             /** Recipe Label */
             recipe_label: string | null;
+            /** Recipe Revision */
+            recipe_revision?: number | null;
             /** Row Count */
             row_count: number;
             /**
@@ -13481,11 +19362,18 @@ export interface components {
             steps: {
                 [key: string]: unknown;
             }[];
+            /** Steps Hash */
+            steps_hash?: string | null;
             /**
              * Test Run Id
              * Format: uuid
              */
             test_run_id: string;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["ResultWarningOut"][];
         };
         /** ProcessingRunRequest */
         ProcessingRunRequest: {
@@ -13494,9 +19382,9 @@ export interface components {
             /** Source Curve Key */
             source_curve_key?: string | null;
             /** Steps */
-            steps: {
+            steps?: {
                 [key: string]: unknown;
-            }[];
+            }[] | null;
             /**
              * Test Run Id
              * Format: uuid
@@ -13546,6 +19434,11 @@ export interface components {
             scalars: components["schemas"]["ProcessingScalarOut"][];
             /** Version */
             version: string;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: string[];
         };
         /**
          * ProcessingStepOut
@@ -13580,6 +19473,8 @@ export interface components {
              * @default []
              */
             requires_channels: string[][];
+            /** Sorted By */
+            sorted_by?: string | null;
             /** Version */
             version: string;
         };
@@ -13789,6 +19684,11 @@ export interface components {
             equilibrium_pa: number;
             /** Instantaneous Pa */
             instantaneous_pa: number;
+            /**
+             * Method
+             * @default free
+             */
+            method: string;
             /** Normalized Rmse */
             normalized_rmse: number;
             /** Term Count */
@@ -13897,10 +19797,17 @@ export interface components {
          */
         PropertyCandidateOut: {
             /**
+             * Condition Axes
+             * @default []
+             */
+            condition_axes: string[];
+            /**
              * Deprecated
              * @default false
              */
             deprecated: boolean;
+            /** Description */
+            description?: string | null;
             /** Domain */
             domain: string;
             /** Internal Items */
@@ -13933,11 +19840,14 @@ export interface components {
              * @default []
              */
             terms: string[];
+            /** Test Standard */
+            test_standard?: string | null;
             /** Value Count */
             value_count: number;
         };
         /** PropertyCardOut */
         PropertyCardOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Available Formats
              * @default []
@@ -13947,6 +19857,8 @@ export interface components {
             blocks: {
                 [key: string]: unknown;
             };
+            /** Code */
+            code: string;
             /**
              * Created At
              * Format: date-time
@@ -13957,11 +19869,6 @@ export interface components {
              * Format: uuid
              */
             id: string;
-            /**
-             * Is Global
-             * @default false
-             */
-            is_global: boolean;
             /** Label */
             label: string;
             /**
@@ -13983,6 +19890,11 @@ export interface components {
             problem?: string | null;
             /** Published At */
             published_at: string | null;
+            /**
+             * Remarks
+             * @default []
+             */
+            remarks: components["schemas"]["CardRemarkOut"][];
             /** Source */
             source: {
                 [key: string]: unknown;
@@ -13994,6 +19906,7 @@ export interface components {
         };
         /** PropertyCardSaveRequest */
         PropertyCardSaveRequest: {
+            basis?: components["schemas"]["CurveBasisIn"] | null;
             /** Blend Weight */
             blend_weight?: number | null;
             /** Blend With */
@@ -14021,6 +19934,8 @@ export interface components {
             resample_method?: string | null;
             /** Resample Points */
             resample_points?: number | null;
+            /** Temperature K */
+            temperature_k?: number | null;
             /** Test Run Ids */
             test_run_ids?: string[] | null;
             /** Test Type Key */
@@ -14075,6 +19990,8 @@ export interface components {
              * @default false
              */
             deprecated: boolean;
+            /** Description */
+            description?: string | null;
             /** Domain */
             domain: string;
             /** Internal Items */
@@ -14123,6 +20040,92 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** PropertyFieldCreate */
+        PropertyFieldCreate: {
+            /** Description */
+            description?: string | null;
+            /** Key */
+            key?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** PropertyFieldOut */
+        PropertyFieldOut: {
+            /** Description */
+            description: string | null;
+            /** Group Count */
+            group_count: number;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Property Count */
+            property_count: number;
+            /** Retired */
+            retired: boolean;
+            /** Sort Order */
+            sort_order: number;
+        };
+        /**
+         * PropertyFieldUpdate
+         * @description 부분 수정 — 안 보낸 칸은 그대로. `description: null` 은 설명을 비운다.
+         *
+         *     `retired` 는 폐기(true) · 되살리기(false). 키는 못 바꾼다(바깥이 키로 잇는다).
+         */
+        PropertyFieldUpdate: {
+            /** Description */
+            description?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Retired */
+            retired?: boolean | null;
+            /** Sort Order */
+            sort_order?: number | null;
+        };
+        /** PropertyGroupCreate */
+        PropertyGroupCreate: {
+            /** Description */
+            description?: string | null;
+            /** Field Key */
+            field_key: string;
+            /** Key */
+            key?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** PropertyGroupOut */
+        PropertyGroupOut: {
+            /** Description */
+            description: string | null;
+            /** Field Key */
+            field_key: string;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /** Property Count */
+            property_count: number;
+            /** Retired */
+            retired: boolean;
+            /** Sort Order */
+            sort_order: number;
+        };
+        /**
+         * PropertyGroupUpdate
+         * @description 부분 수정. `field_key` 를 보내면 다른 분야로 옮긴다(든 물성은 함께 간다).
+         */
+        PropertyGroupUpdate: {
+            /** Description */
+            description?: string | null;
+            /** Field Key */
+            field_key?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Retired */
+            retired?: boolean | null;
+            /** Sort Order */
+            sort_order?: number | null;
+        };
         /**
          * PropertyHitOut
          * @description 값 하나와 그것을 든 재료. **값과 단위를 함께 싣는다.**
@@ -14135,6 +20138,10 @@ export interface components {
              * @default 1
              */
             count: number;
+            /** High */
+            high?: number | null;
+            /** Low */
+            low?: number | null;
             /**
              * Material Id
              * Format: uuid
@@ -14146,6 +20153,8 @@ export interface components {
             method?: string | null;
             /** Quality Tier */
             quality_tier?: number | null;
+            /** Series */
+            series?: string | null;
             /** Source Detail */
             source_detail?: string | null;
             /** Spread */
@@ -14164,12 +20173,31 @@ export interface components {
          * @description 넣을 수 있는 물성 항목. 화면이 피커를 그리는 데 쓴다.
          */
         PropertyItemOut: {
+            /**
+             * Condition
+             * @default 온도
+             */
+            condition: string;
+            /**
+             * Condition Key
+             * @default temperature_k
+             */
+            condition_key: string;
+            /**
+             * Condition Units
+             * @default []
+             */
+            condition_units: components["schemas"]["ConditionUnitOut"][];
+            /** Description */
+            description?: string | null;
             /** Dimension */
             dimension: string;
             /** Item */
             item: string;
             /** Level */
             level: string;
+            /** Property Key */
+            property_key?: string | null;
             /**
              * Scales
              * @default []
@@ -14252,8 +20280,15 @@ export interface components {
             deprecated: boolean;
             /** Deprecation Note */
             deprecation_note?: string | null;
+            /** Description */
+            description?: string | null;
             /** Domain */
             domain: string;
+            /**
+             * Is Span
+             * @default false
+             */
+            is_span: boolean;
             /** Key */
             key: string;
             /** Links */
@@ -14328,6 +20363,11 @@ export interface components {
              * @default 0
              */
             total: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
             /** Unit */
             unit?: string | null;
         };
@@ -14387,6 +20427,20 @@ export interface components {
              * Format: uuid
              */
             term_id: string;
+        };
+        /**
+         * PublishAskIn
+         * @description 확정 요청 — 자료 관리자에게 남길 말(2026-10-15). 비어도 된다.
+         */
+        PublishAskIn: {
+            /** Note */
+            note?: string | null;
+        };
+        /** PublishAskOut */
+        PublishAskOut: {
+            card: components["schemas"]["PropertyCardOut"];
+            /** Notified */
+            notified: number;
         };
         /**
          * QueueOut
@@ -14510,7 +20564,7 @@ export interface components {
              */
             is_active: boolean;
             /** Key */
-            key: string;
+            key?: string | null;
             /** Label */
             label: string;
             /** Owner Workspace Slug */
@@ -14524,6 +20578,7 @@ export interface components {
         };
         /** RecipeOut */
         RecipeOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -14538,8 +20593,6 @@ export interface components {
             id: string;
             /** Is Active */
             is_active: boolean;
-            /** Is Global */
-            is_global: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -14695,6 +20748,111 @@ export interface components {
              */
             truncated: boolean;
         };
+        /**
+         * RelocateCardOut
+         * @description 옮기는 시험을 근거로 쓴 카드. **옮기는 것은 막지 않는다** — 코멘트는 반드시 붙는다.
+         */
+        RelocateCardOut: {
+            /** Can Deprecate */
+            can_deprecate: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Label */
+            label: string;
+            /** Material Name */
+            material_name: string;
+            /** Reason */
+            reason?: string | null;
+            /** Status */
+            status: string;
+            /** Test Runs */
+            test_runs: number;
+        };
+        /** RelocateOut */
+        RelocateOut: {
+            /** Blocked */
+            blocked: string[];
+            /** Cards Deprecated */
+            cards_deprecated: number;
+            /** Cards Noted */
+            cards_noted: number;
+            /** Created Materials */
+            created_materials: string[];
+            /** Joined Materials */
+            joined_materials: string[];
+            /** Moved */
+            moved: number;
+            /** Split Samples */
+            split_samples: number;
+            /** Test Runs */
+            test_runs: number;
+        };
+        /** RelocatePlanOut */
+        RelocatePlanOut: {
+            /** Blocked */
+            blocked: string[];
+            /** Cards */
+            cards: components["schemas"]["RelocateCardOut"][];
+            /** Records */
+            records: string[];
+            /** Samples */
+            samples: components["schemas"]["RelocateSampleOut"][];
+            /** Specimens */
+            specimens: number;
+            /** Targets */
+            targets: components["schemas"]["RelocateTargetOut"][];
+            /** Test Runs */
+            test_runs: number;
+            /** Thickness */
+            thickness: number;
+            /** Thickness Unit */
+            thickness_unit: string;
+        };
+        /**
+         * RelocateSampleOut
+         * @description 시료가 통째로 가는가, 시편 일부만 새 시료로 가는가.
+         */
+        RelocateSampleOut: {
+            /** Lot No */
+            lot_no: string | null;
+            /**
+             * Sample Id
+             * Format: uuid
+             */
+            sample_id: string;
+            /** Sample Name */
+            sample_name: string;
+            /** Specimens */
+            specimens: number;
+            /** Whole */
+            whole: boolean;
+        };
+        /**
+         * RelocateTargetOut
+         * @description 원 재료 하나가 옮겨 갈 곳.
+         */
+        RelocateTargetOut: {
+            /** Exists */
+            exists: boolean;
+            /**
+             * From Material Id
+             * Format: uuid
+             */
+            from_material_id: string;
+            /** From Material Name */
+            from_material_name: string;
+            /** Specimens */
+            specimens: number;
+            /** Test Runs */
+            test_runs: number;
+            /** To Material Id */
+            to_material_id: string | null;
+            /** To Material Name */
+            to_material_name: string;
+        };
         /** ReparseOut */
         ReparseOut: {
             /** Message */
@@ -14721,6 +20879,39 @@ export interface components {
         ReparseRequest: {
             /** Profile Key */
             profile_key?: string | null;
+        };
+        /** RequestDayOut */
+        RequestDayOut: {
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Mcp */
+            mcp: number;
+            /** Mcp Tools */
+            mcp_tools: number;
+            /** Web */
+            web: number;
+        };
+        /** RequestsOut */
+        RequestsOut: {
+            /** By Area */
+            by_area: components["schemas"]["AreaOut"][];
+            /** By Client */
+            by_client: {
+                [key: string]: number;
+            };
+            /** By Day */
+            by_day: components["schemas"]["RequestDayOut"][];
+            /** Errors */
+            errors: number;
+            /** Reads */
+            reads: number;
+            /** Total */
+            total: number;
+            /** Writes */
+            writes: number;
         };
         /**
          * ResampleMethodOut
@@ -14777,6 +20968,68 @@ export interface components {
             reason?: string | null;
         };
         /**
+         * ResultBriefOut
+         * @description 결과 하나 — **곡선 없이** 견줄 것만. 곡선은 고른 것만 따로 읽는다.
+         */
+        ResultBriefOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Failures
+             * @default []
+             */
+            failures: components["schemas"]["StepFailureOut"][];
+            /** Has True Stress */
+            has_true_stress: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Adopted */
+            is_adopted: boolean;
+            /** Recipe Key */
+            recipe_key: string | null;
+            /** Recipe Label */
+            recipe_label: string | null;
+            /** Row Count */
+            row_count: number;
+            /** Scalars */
+            scalars: components["schemas"]["ProcessingScalarOut"][];
+            /** Stale */
+            stale: boolean;
+            /** Step Count */
+            step_count: number;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["ResultWarningOut"][];
+        };
+        /**
+         * ResultContextOut
+         * @description **자르기 전** 공칭 응력-변형률 곡선 — 결과 곡선이 앞(탄성 구간)을 잃었을 때만.
+         *
+         *     진응력 · 진소성변형률 단계가 항복 앞의 점을 버려서, 결과 파일만으로는 E 를 확인할
+         *     곡선이 없다. 저장할 때 그 단계 앞의 곡선을 결과 파일에 함께 싣는다(ADR 0053).
+         */
+        ResultContextOut: {
+            /** Note */
+            note?: string | null;
+            /** Points */
+            points: [
+                number,
+                number
+            ][];
+            /** Recomputed */
+            recomputed: boolean;
+            /** Stage Label */
+            stage_label: string;
+        };
+        /**
          * ResultCurveOut
          * @description 저장된 결과의 곡선. **결과 화면이 그림을 그리려면 이것이 필요하다.**
          *
@@ -14787,6 +21040,11 @@ export interface components {
         ResultCurveOut: {
             /** Columns */
             columns: string[];
+            context?: components["schemas"]["ResultContextOut"] | null;
+            /** Context Note */
+            context_note?: string | null;
+            /** Guides */
+            guides?: components["schemas"]["ResultGuideOut"][];
             /** Points */
             points: [
                 number,
@@ -14807,6 +21065,78 @@ export interface components {
             x: string;
             /** Y */
             y: string;
+            /** Yield Point */
+            yield_point?: [
+                number,
+                number
+            ] | null;
+        };
+        /**
+         * ResultGuideOut
+         * @description 채택 화면의 보조선 — 결과에 든 값으로 긋는다. SI.
+         */
+        ResultGuideOut: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "elastic" | "offset";
+            /** Modulus */
+            modulus: number;
+            /** Offset */
+            offset?: number | null;
+            /** Points */
+            points: [
+                number,
+                number
+            ][];
+        };
+        /**
+         * ResultLineOut
+         * @description 겹쳐 그릴 선 하나. 축은 서버가 고른다(공칭이 먼저) — 결과 탭이 처음 여는 축과 같다.
+         */
+        ResultLineOut: {
+            /** Points */
+            points: [
+                number,
+                number
+            ][];
+            /**
+             * Result Id
+             * Format: uuid
+             */
+            result_id: string;
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+            /** Units */
+            units: {
+                [key: string]: string;
+            };
+            /** X */
+            x: string;
+            /** Y */
+            y: string;
+        };
+        /**
+         * ResultWarningOut
+         * @description 사람이 확인할 것 하나(2026-11-14, VOC 53~58) — 노트(무엇을 했나)와 다르다.
+         *
+         *     **채택할 때 확인을 받는다.** 경고가 있는 결과는 한 건 · 여러 건 채택에서 `confirm_warnings`
+         *     를 요구하고, 일괄 처리의 「바로 채택」 은 미룬다. 카드 근거에도 실린다.
+         */
+        ResultWarningOut: {
+            /** Label */
+            label: string;
+            /** Message */
+            message: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "test" | "step";
         };
         /** RetypeOut */
         RetypeOut: {
@@ -14942,6 +21272,20 @@ export interface components {
             workflow_key: string;
         };
         /**
+         * RunCurveOut
+         * @description 시험의 곡선 하나 — 키 · 이름 · 측정(`measured`)인지 장비 계산(`derived`)인지.
+         */
+        RunCurveOut: {
+            /** Key */
+            key: string;
+            /** Kind */
+            kind: string;
+            /** Label */
+            label?: string | null;
+            /** Row Count */
+            row_count: number;
+        };
+        /**
          * RunDeleteOut
          * @description 무엇이 지워졌고 무엇이 안 지워졌나.
          *
@@ -14965,6 +21309,7 @@ export interface components {
         };
         /** RunDetailOut */
         RunDetailOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -15034,6 +21379,11 @@ export interface components {
             /** Divisions */
             divisions: components["schemas"]["RunFacetOut"][];
             /**
+             * Instruments
+             * @default []
+             */
+            instruments: components["schemas"]["RunFacetOut"][];
+            /**
              * Materials
              * @default []
              */
@@ -15063,6 +21413,7 @@ export interface components {
         };
         /** RunOut */
         RunOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Created At
              * Format: date-time
@@ -15105,6 +21456,50 @@ export interface components {
             workspace_id: string;
         };
         /**
+         * RunOverviewOut
+         * @description 시험 하나와 그 결과들. **요청 차례 그대로** 온다.
+         */
+        RunOverviewOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
+            /** Adopted Result Id */
+            adopted_result_id?: string | null;
+            /** Code */
+            code?: string | null;
+            /**
+             * Curves
+             * @default []
+             */
+            curves: components["schemas"]["RunCurveOut"][];
+            /** Found */
+            found: boolean;
+            /** Material Id */
+            material_id?: string | null;
+            /** Material Name */
+            material_name?: string | null;
+            /** Orientation */
+            orientation?: string | null;
+            /**
+             * Record Name
+             * @default ?
+             */
+            record_name: string;
+            /** Results */
+            results: components["schemas"]["ResultBriefOut"][];
+            /** Specimen Name */
+            specimen_name?: string | null;
+            /** Status */
+            status?: string | null;
+            /**
+             * Test Run Id
+             * Format: uuid
+             */
+            test_run_id: string;
+            /** Test Type Key */
+            test_type_key?: string | null;
+            /** Test Type Label */
+            test_type_label?: string | null;
+        };
+        /**
          * RunPatchRequest
          * @description 부분 수정. **안 보낸 것과 비운 것을 구별한다** — 안 그러면 저장할 때마다
          *     값이 지워진다(CLAUDE.md 의 규칙).
@@ -15129,7 +21524,7 @@ export interface components {
             density?: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Distributor */
@@ -15149,8 +21544,49 @@ export interface components {
             /** Workspace Slug */
             workspace_slug?: string | null;
         };
+        /**
+         * SampleDeletePlanOut
+         * @description 이 시료를 지우면 **무엇이 함께 사라지는가**(2026-10-20). 재료의 `DeletePlanOut` 과
+         *     같은 뜻 — 숫자는 서버가 센다. `CascadeDeleteRequest` 를 그대로 받고, 지운 뒤에도 이
+         *     모양으로 돌려준다(요청한 것이 아니라 **지운 것**).
+         */
+        SampleDeletePlanOut: {
+            /** Sample Name */
+            sample_name: string;
+            /** Specimens */
+            specimens: number;
+            /** Test Runs */
+            test_runs: number;
+        };
+        /**
+         * SampleMoveRequest
+         * @description 고른 **시료째** 사람이 고른 재료로 옮긴다(2026-11-14, VOC 59).
+         *
+         *     받을 재료는 분류(Family · Category · Grade)가 같아야 하고 고칠 수 있어야 한다. 시료를
+         *     쪼개지
+         *     않는다 — 쪼개면 측정 의뢰 연결이 어긋난다. 카드 처리 · 코멘트는 두께 이관과 같다.
+         */
+        SampleMoveRequest: {
+            /**
+             * Card Actions
+             * @default {}
+             */
+            card_actions: {
+                [key: string]: "note" | "deprecate";
+            };
+            /** Comment */
+            comment?: string | null;
+            /** Sample Ids */
+            sample_ids: string[];
+            /**
+             * Target Material Id
+             * Format: uuid
+             */
+            target_material_id: string;
+        };
         /** SampleOut */
         SampleOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Adopted Count
              * @default 0
@@ -15158,6 +21594,8 @@ export interface components {
             adopted_count: number;
             /** Alias */
             alias: string | null;
+            /** Code */
+            code: string;
             /**
              * Created At
              * Format: date-time
@@ -15172,7 +21610,7 @@ export interface components {
             density: number | null;
             /**
              * Density Unit
-             * @default tonne/mm3
+             * @default kg/m3
              */
             density_unit: string;
             /** Distributor */
@@ -15398,6 +21836,11 @@ export interface components {
         };
         /** SearchHitOut */
         SearchHitOut: {
+            /**
+             * Code
+             * @description 고유 번호(재료 M- · 시료 S- · 시편 P- · 시험 T-, ADR 0043). 번호가 없는 종류는 비어 있다
+             */
+            code?: string | null;
             /** Id */
             id: string;
             /** Kind */
@@ -15415,6 +21858,11 @@ export interface components {
             parent_kind?: string | null;
             /** Score */
             score: number;
+            /**
+             * Via
+             * @description 이름이 아닌 칸으로 걸렸으면 그 칸과 값 — 「별칭 도어 이너 강판」
+             */
+            via?: string | null;
         };
         /** SearchOut */
         SearchOut: {
@@ -15621,6 +22069,22 @@ export interface components {
             /** Typical Span */
             typical_span: number;
         };
+        /** SignupOut */
+        SignupOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Email */
+            email: string;
+            /** Name */
+            name: string;
+            /** Status */
+            status: string;
+            /** Workspace */
+            workspace: string | null;
+        };
         /**
          * SignupPolicyOut
          * @description 가입 화면이 **치기 전에** 규칙을 보여 주려고 읽는다. 로그인 전이라 인증이 없다.
@@ -15683,9 +22147,410 @@ export interface components {
             /** Sha256 */
             sha256: string | null;
         };
+        /** SpCoreLinkItem */
+        SpCoreLinkItem: {
+            /** Sp Key */
+            sp_key: string;
+            /** Sp Type */
+            sp_type: string;
+            /** Target */
+            target: string;
+            /** Target Ref */
+            target_ref: string;
+        };
+        /** SpCoreLinkOut */
+        SpCoreLinkOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Note */
+            note?: string | null;
+            /** Sp Key */
+            sp_key: string;
+            /** Sp Label */
+            sp_label?: string | null;
+            /** Sp Type */
+            sp_type: string;
+            /** Target */
+            target: string;
+            /** Target Label */
+            target_label?: string | null;
+            /** Target Ref */
+            target_ref: string;
+        };
+        /** SpCoreLinkPage */
+        SpCoreLinkPage: {
+            /** Items */
+            items: components["schemas"]["SpCoreLinkOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** SpCoreLinkPlanOut */
+        SpCoreLinkPlanOut: {
+            /** Applied */
+            applied: boolean;
+            /** Errors */
+            errors: number;
+            /** Exists */
+            exists: number;
+            /** New */
+            new: number;
+            /** Rows */
+            rows: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** SpCoreLinkRequest */
+        SpCoreLinkRequest: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Items */
+            items: components["schemas"]["SpCoreLinkItem"][];
+            /** Note */
+            note?: string | null;
+        };
+        /**
+         * SpCoreLinkedOut
+         * @description 화면의 「SP」 배지 하나 — 대상 하나에 이어진 SP 객체.
+         */
+        SpCoreLinkedOut: {
+            /**
+             * Link Id
+             * Format: uuid
+             */
+            link_id: string;
+            /**
+             * Sp Deleted
+             * @default false
+             */
+            sp_deleted: boolean;
+            /** Sp Key */
+            sp_key: string;
+            /** Sp Label */
+            sp_label?: string | null;
+            /** Sp Type */
+            sp_type: string;
+            /** Sp Type Label */
+            sp_type_label?: string | null;
+            /** Target Ref */
+            target_ref: string;
+        };
+        /** SpCoreLinkedPage */
+        SpCoreLinkedPage: {
+            /** Items */
+            items: components["schemas"]["SpCoreLinkedOut"][];
+            /** Target */
+            target: string;
+            /** Truncated */
+            truncated: boolean;
+            /** Vocabulary */
+            vocabulary?: string | null;
+        };
+        /**
+         * SpCoreMatchOut
+         * @description 한 SP 타입을 한 대상과 견준 것 — **후보는 저절로 잇지 않는다.**
+         */
+        SpCoreMatchOut: {
+            /** Ambiguous */
+            ambiguous: {
+                [key: string]: unknown;
+            }[];
+            /** Ambiguous Total */
+            ambiguous_total: number;
+            /** Linked Total */
+            linked_total: number;
+            /** Matched */
+            matched: {
+                [key: string]: unknown;
+            }[];
+            /** Matched Total */
+            matched_total: number;
+            /** Sp Only */
+            sp_only: {
+                [key: string]: unknown;
+            }[];
+            /** Sp Only Total */
+            sp_only_total: number;
+            /** Sp Total */
+            sp_total: number;
+            /** Sp Type */
+            sp_type: string;
+            /** Target */
+            target: string;
+            /** Target Only Total */
+            target_only_total: number;
+            /** Target Total */
+            target_total: number;
+            /** Vocabulary */
+            vocabulary?: string | null;
+        };
+        /** SpCoreObjectDetailOut */
+        SpCoreObjectDetailOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Hidden */
+            hidden: boolean;
+            /** Incoming */
+            incoming: components["schemas"]["SpCoreRelationOut"][];
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Links */
+            links: components["schemas"]["SpCoreLinkOut"][];
+            /** Merged Into */
+            merged_into?: string | null;
+            /** Outgoing */
+            outgoing: components["schemas"]["SpCoreRelationOut"][];
+            /**
+             * Previous Keys
+             * @default []
+             */
+            previous_keys: string[];
+            /**
+             * Properties
+             * @default {}
+             */
+            properties: {
+                [key: string]: unknown;
+            };
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+            /** Sp Updated At */
+            sp_updated_at?: string | null;
+            /** Status */
+            status: string;
+            /** Type Slug */
+            type_slug: string;
+        };
+        /** SpCoreObjectOut */
+        SpCoreObjectOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Hidden */
+            hidden: boolean;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Merged Into */
+            merged_into?: string | null;
+            /**
+             * Previous Keys
+             * @default []
+             */
+            previous_keys: string[];
+            /**
+             * Properties
+             * @default {}
+             */
+            properties: {
+                [key: string]: unknown;
+            };
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
+            /** Sp Updated At */
+            sp_updated_at?: string | null;
+            /** Status */
+            status: string;
+            /** Type Slug */
+            type_slug: string;
+        };
+        /** SpCoreObjectPage */
+        SpCoreObjectPage: {
+            /** Items */
+            items: components["schemas"]["SpCoreObjectOut"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
+        };
+        /** SpCoreRelationOut */
+        SpCoreRelationOut: {
+            /** Deleted */
+            deleted: boolean;
+            /** Dst */
+            dst: string;
+            /** Dst Label */
+            dst_label?: string | null;
+            /** Dst Type */
+            dst_type: string;
+            /**
+             * Properties
+             * @default {}
+             */
+            properties: {
+                [key: string]: unknown;
+            };
+            /** Relation */
+            relation: string;
+            /** Src */
+            src: string;
+            /** Src Label */
+            src_label?: string | null;
+            /** Src Type */
+            src_type: string;
+        };
+        /** SpCoreRunOut */
+        SpCoreRunOut: {
+            /**
+             * Counts
+             * @default {}
+             */
+            counts: {
+                [key: string]: unknown;
+            };
+            /** Error */
+            error?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** Full */
+            full: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Ok */
+            ok?: boolean | null;
+            /** Revision */
+            revision?: string | null;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** System */
+            system?: string | null;
+            /** Trigger */
+            trigger: string;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: string[];
+        };
+        /** SpCoreStatusOut */
+        SpCoreStatusOut: {
+            /** Configured */
+            configured: boolean;
+            /** Links */
+            links: number;
+            /** Runs */
+            runs: components["schemas"]["SpCoreRunOut"][];
+            /** Source */
+            source?: string | null;
+            /** Types */
+            types: components["schemas"]["SpCoreTypeOut"][];
+        };
+        /** SpCoreSyncOut */
+        SpCoreSyncOut: {
+            /**
+             * Job Id
+             * Format: uuid
+             */
+            job_id: string;
+            /** Message */
+            message: string;
+            /** Queued */
+            queued: boolean;
+        };
+        /** SpCoreSyncRequest */
+        SpCoreSyncRequest: {
+            /**
+             * Full
+             * @default false
+             */
+            full: boolean;
+        };
+        /** SpCoreTypeOut */
+        SpCoreTypeOut: {
+            /** Deleted */
+            deleted: number;
+            /** Description */
+            description?: string | null;
+            /** Full At */
+            full_at?: string | null;
+            /** Label */
+            label: string;
+            /** Links */
+            links: number;
+            /** Properties */
+            properties: {
+                [key: string]: unknown;
+            }[];
+            /** Published */
+            published: boolean;
+            /** Received */
+            received: number;
+            /** Relation Kinds */
+            relation_kinds: {
+                [key: string]: unknown;
+            }[];
+            /** Relations */
+            relations: number;
+            /** Relations As Of */
+            relations_as_of?: string | null;
+            /** Rows As Of */
+            rows_as_of?: string | null;
+            /** Slug */
+            slug: string;
+            /** Sp Count */
+            sp_count: number;
+        };
+        /** SpCoreUnlinkOut */
+        SpCoreUnlinkOut: {
+            /** Applied */
+            applied: boolean;
+            /** Rows */
+            rows: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** SpCoreUnlinkRequest */
+        SpCoreUnlinkRequest: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Ids */
+            ids: string[];
+        };
         /**
          * SpecGapOut
-         * @description 선언한 값과 잰 값. **차이가 큰 것이 위로 온다.**
+         * @description 선언한 값과 **같은 온도에서** 잰 값. **차이가 큰 것이 위로 온다.**
+         *
+         *     잰 값은 견준 선언 점의 온도 ±2 K 안의 것만이다(2026-11-15) — 전에는 그 재료의 모든 온도의
+         *     잰 값 평균과 견줘, 차이가 재료가 아니라 온도의 것이 될 수 있었다.
+         *
+         *     같은 항목의 잰 값은 있는데 **그 온도의 것이 하나도 없으면** 줄은 남되 `measured_mean` ·
+         *     `gap_ratio` 가 `null` 이고 `measured_count` 가 0 이다(「견줄 잰 값 없음」 — 맨 아래로
+         *     간다). 잰 값이 아예 없는 항목은 줄이 아니라 `unmatched_items` 에 선다.
          */
         SpecGapOut: {
             /** Declared Reference */
@@ -15695,7 +22560,7 @@ export interface components {
             /** Declared Source */
             declared_source: string | null;
             /** Gap Ratio */
-            gap_ratio: number;
+            gap_ratio: number | null;
             /** Item */
             item: string;
             /**
@@ -15708,9 +22573,21 @@ export interface components {
             /** Measured Count */
             measured_count: number;
             /** Measured Mean */
-            measured_mean: number;
+            measured_mean: number | null;
+            /**
+             * Measured Other Temperature
+             * @default 0
+             */
+            measured_other_temperature: number;
+            /**
+             * Measured Unknown Temperature
+             * @default 0
+             */
+            measured_unknown_temperature: number;
             /** Si Unit */
             si_unit: string;
+            /** Temperature K */
+            temperature_k: number | null;
         };
         /**
          * SpecimenBriefSizeOut
@@ -15788,7 +22665,7 @@ export interface components {
             gauge_length?: number | null;
             /**
              * Length Unit
-             * @default mm
+             * @default m
              */
             length_unit: string;
             /** Note */
@@ -15808,6 +22685,38 @@ export interface components {
             width?: number | null;
         };
         /**
+         * SpecimenDeleteOut
+         * @description 고른 시편을 지우면(미리 세기) · 지웠더니(지우기) — **같은 판정**을 지난 숫자다.
+         *
+         *     못 지우는 것은 **낱개로 이유와 함께**(권한 · 아래에 남의 시험 · 시험 허락 없음) —
+         *     사람이 해야 할 일이 각각 다르다.
+         */
+        SpecimenDeleteOut: {
+            /** Blocked */
+            blocked: components["schemas"]["MaterialBlockedOut"][];
+            /** Specimens */
+            specimens: number;
+            /** Test Runs */
+            test_runs: number;
+        };
+        /**
+         * SpecimenDeleteRequest
+         * @description 고른 시편을 한꺼번에 지운다(2026-10-20).
+         *
+         *     사용자 보고: 잘못된 옵션으로 올린 시험을 치우려면 시험을 하나씩 지운 뒤에야 시편을 지울
+         *     수 있었다. **시험은 따로 허락을 받는다**(재료 · 시료와 같다) — 끄면 시험이 매달린 시편은
+         *     이유와 함께 남는다.
+         */
+        SpecimenDeleteRequest: {
+            /**
+             * Include Test Runs
+             * @default false
+             */
+            include_test_runs: boolean;
+            /** Specimen Ids */
+            specimen_ids: string[];
+        };
+        /**
          * SpecimenFacetsOut
          * @description 시편 목록을 무엇으로 거를 수 있나. **지금 걸린 필터를 안 본다** — 「무엇이
          *     있나」 를 답하는 자리다(시험 목록과 같은 판단).
@@ -15821,6 +22730,8 @@ export interface components {
             orientations: components["schemas"]["FacetOut"][];
             /** Standards */
             standards: components["schemas"]["FacetOut"][];
+            /** Thickness Gaps */
+            thickness_gaps: components["schemas"]["FacetOut"][];
         };
         /**
          * SpecimenFieldOut
@@ -15916,11 +22827,14 @@ export interface components {
         };
         /** SpecimenOut */
         SpecimenOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Adopted Count
              * @default 0
              */
             adopted_count: number;
+            /** Code */
+            code: string;
             /**
              * Created At
              * Format: date-time
@@ -15940,7 +22854,7 @@ export interface components {
             id: string;
             /**
              * Length Unit
-             * @default mm
+             * @default m
              */
             length_unit: string;
             /** Note */
@@ -15981,6 +22895,30 @@ export interface components {
             workspace_id: string;
         };
         /**
+         * SpecimenRelocateRequest
+         * @description 고른 시편을 **다른 두께의 같은 재료**로(2026-09-29). 계획과 실행이 같은 본문이다.
+         */
+        SpecimenRelocateRequest: {
+            /**
+             * Card Actions
+             * @default {}
+             */
+            card_actions: {
+                [key: string]: "note" | "deprecate";
+            };
+            /** Comment */
+            comment?: string | null;
+            /** Spec Thickness */
+            spec_thickness: number;
+            /**
+             * Spec Thickness Unit
+             * @default m
+             */
+            spec_thickness_unit: string;
+            /** Specimen Ids */
+            specimen_ids: string[];
+        };
+        /**
          * SpecimenRowOut
          * @description 평면 목록의 한 줄 — **시편에 재료·시료를 얹은 것.**
          *
@@ -15991,11 +22929,14 @@ export interface components {
          *     되고, 시편에 칸이 하나 늘 때 한쪽만 고쳐진다.
          */
         SpecimenRowOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /**
              * Adopted Count
              * @default 0
              */
             adopted_count: number;
+            /** Code */
+            code: string;
             /**
              * Created At
              * Format: date-time
@@ -16015,7 +22956,7 @@ export interface components {
             id: string;
             /**
              * Length Unit
-             * @default mm
+             * @default m
              */
             length_unit: string;
             /** Lot No */
@@ -16058,6 +22999,7 @@ export interface components {
             test_run_count: number;
             /** Thickness */
             thickness: number | null;
+            thickness_gap?: components["schemas"]["ThicknessGapOut"] | null;
             /** Width */
             width: number | null;
             /**
@@ -16161,7 +23103,8 @@ export interface components {
         };
         /**
          * SpecimenWarningOut
-         * @description 규격이 요구하는 비율을 어겼다 — **막지는 않는다.**
+         * @description 규격이 요구하는 비율을 어겼거나(`kind=ratio`) 쓰이는 치수가 다른 출처와 자릿수가
+         *     다르다(`kind=magnitude`, 2026-11-14) — **막지는 않는다.**
          *
          *     규격이 권장값을 주는데 장비가 못 맞추는 일이 실제로 있다. ISO 6721-4 는
          *     클램프 간 50~100 mm 를 권하지만 어느 DMA 장비도 그 값을 못 준다(Netzsch 15 ·
@@ -16176,6 +23119,12 @@ export interface components {
             condition: string;
             /** Help */
             help?: string | null;
+            /**
+             * Kind
+             * @default ratio
+             * @enum {string}
+             */
+            kind: "ratio" | "magnitude";
         };
         /**
          * SpreadOut
@@ -16305,6 +23254,15 @@ export interface components {
             /** Key */
             key: string;
             /**
+             * Processing Defaults
+             * @default {}
+             */
+            processing_defaults: {
+                [key: string]: {
+                    [key: string]: boolean | number | string | null;
+                };
+            };
+            /**
              * Ratio Checks
              * @default []
              */
@@ -16316,6 +23274,23 @@ export interface components {
             taken: boolean;
             /** Value */
             value: string;
+        };
+        /**
+         * StepFailureOut
+         * @description 실패한 단계 하나(2026-10-22). **이것이 있으면 부분 결과다** — 나온 값은 맞지만
+         *     다 나오지는 않았다.
+         */
+        StepFailureOut: {
+            /** Index */
+            index: number;
+            /** Label */
+            label: string;
+            /** Message */
+            message: string;
+            /** Plugin */
+            plugin: string;
+            /** Stopped */
+            stopped: boolean;
         };
         /**
          * StepParamOut
@@ -16522,6 +23497,11 @@ export interface components {
             /** Items */
             items: components["schemas"]["SweepOut"][];
             /**
+             * Modulus Basis
+             * @default E
+             */
+            modulus_basis: string;
+            /**
              * Warnings
              * @default []
              */
@@ -16534,6 +23514,11 @@ export interface components {
         SweepOut: {
             /** Curve Key */
             curve_key: string;
+            /**
+             * Is Ramp
+             * @default false
+             */
+            is_ramp: boolean;
             /** Label */
             label?: string | null;
             /** Maximum Frequency Hz */
@@ -16544,6 +23529,59 @@ export interface components {
             point_count: number;
             /** Temperature K */
             temperature_k: number;
+            /**
+             * Temperature Spread K
+             * @default 0
+             */
+            temperature_spread_k: number;
+        };
+        /**
+         * SyntheticCurvePreviewOut
+         * @description 문헌 재료의 **합성** σ-ε 곡선 — 실측이 아니다. 덱의 「곡선 합성」 과 같은 계산이다.
+         */
+        SyntheticCurvePreviewOut: {
+            /**
+             * Inconsistent
+             * @default false
+             */
+            inconsistent: boolean;
+            /** Inputs */
+            inputs?: components["schemas"]["SyntheticInputOut"][];
+            /** Model */
+            model?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Notes */
+            notes?: string[];
+            /** Ok */
+            ok: boolean;
+            /** Strain */
+            strain?: number[];
+            /** Stress */
+            stress?: number[];
+            /**
+             * Table Points
+             * @default 0
+             */
+            table_points: number;
+            /** Why */
+            why?: string | null;
+            /** Youngs Modulus */
+            youngs_modulus?: number | null;
+        };
+        /** SyntheticInputOut */
+        SyntheticInputOut: {
+            /** Item */
+            item: string;
+            /** Reference */
+            reference: string;
+            /**
+             * Si Unit
+             * @default
+             */
+            si_unit: string;
+            /** Value Si */
+            value_si: number;
         };
         /**
          * SyntheticPlasticOut
@@ -16613,6 +23651,110 @@ export interface components {
             label: string;
         };
         /**
+         * TaxonomyAssignIn
+         * @description 물성 여럿을 한 물성군에 넣는다. `group_key: null` 이면 군에서 뺀다(미분류).
+         */
+        TaxonomyAssignIn: {
+            /** Group Key */
+            group_key: string | null;
+            /** Property Keys */
+            property_keys: string[];
+        };
+        /** TaxonomyAssignOut */
+        TaxonomyAssignOut: {
+            /** Changed */
+            changed: string[];
+            /** Group Key */
+            group_key: string | null;
+            /** Unchanged */
+            unchanged: string[];
+        };
+        /** TaxonomyImportIn */
+        TaxonomyImportIn: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Rows */
+            rows: components["schemas"]["TaxonomyImportRow"][];
+        };
+        /** TaxonomyImportOut */
+        TaxonomyImportOut: {
+            /** Applied */
+            applied: boolean;
+            /** Errors */
+            errors: components["schemas"]["ImportErrorOut"][];
+            /** Fields */
+            fields: components["schemas"]["ImportFieldOut"][];
+            /** Groups */
+            groups: components["schemas"]["ImportGroupOut"][];
+            /** Members */
+            members: components["schemas"]["ImportMemberOut"][];
+        };
+        /**
+         * TaxonomyImportRow
+         * @description 한 줄 = 분야 > 물성군 > 물성 한 갈래.
+         *
+         *     물성 칸이 비면 그 줄은 분야 · 물성군만 만든다(빈 군). 각 칸은 **이름이나 키** 어느 것을
+         *     적어도 된다 — 키 칸을 따로 주면 그 키로 찾고, 없으면 그 키로 만든다(SP 의 키를 그대로
+         *     가져오면 두 시스템의 키가 같아진다. SP 는 첫 연동에서 **이름**으로 잇는다).
+         */
+        TaxonomyImportRow: {
+            /** Field */
+            field?: string | null;
+            /** Field Description */
+            field_description?: string | null;
+            /** Field Key */
+            field_key?: string | null;
+            /** Group */
+            group?: string | null;
+            /** Group Description */
+            group_description?: string | null;
+            /** Group Key */
+            group_key?: string | null;
+            /** Property */
+            property?: string | null;
+        };
+        /** TaxonomyOut */
+        TaxonomyOut: {
+            /** Fields */
+            fields: components["schemas"]["PropertyFieldOut"][];
+            /** Groups */
+            groups: components["schemas"]["PropertyGroupOut"][];
+            /** Properties */
+            properties: components["schemas"]["TaxonomyPropertyOut"][];
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+        };
+        /**
+         * TaxonomyPropertyOut
+         * @description 분류 화면의 물성 한 줄 — 고르고 옮기는 데 필요한 것만.
+         */
+        TaxonomyPropertyOut: {
+            /** Deprecated */
+            deprecated: boolean;
+            /** Domain */
+            domain: string;
+            /** Group Key */
+            group_key: string | null;
+            /** Key */
+            key: string;
+            /** Local */
+            local: boolean;
+            /** Name */
+            name: string;
+            /** Si Unit */
+            si_unit: string | null;
+            /** Symbol */
+            symbol: string | null;
+            /** Value Count */
+            value_count: number;
+        };
+        /**
          * TemporaryPasswordResponse
          * @description 임시 비밀번호는 이 응답에서 한 번만 나온다.
          *
@@ -16653,7 +23795,7 @@ export interface components {
              * @default {}
              */
             attributes: {
-                [key: string]: number;
+                [key: string]: number | string;
             };
             /** Parent Value */
             parent_value?: string | null;
@@ -16701,6 +23843,15 @@ export interface components {
             /** Parent Value */
             parent_value?: string | null;
             /**
+             * Processing Defaults
+             * @default {}
+             */
+            processing_defaults: {
+                [key: string]: {
+                    [key: string]: boolean | number | string | null;
+                };
+            };
+            /**
              * Ratio Checks
              * @default []
              */
@@ -16737,6 +23888,12 @@ export interface components {
             } | null;
             /** Parent Value */
             parent_value?: string | null;
+            /** Processing Defaults */
+            processing_defaults?: {
+                [key: string]: {
+                    [key: string]: boolean | number | string | null;
+                };
+            } | null;
             /** Ratio Checks */
             ratio_checks?: components["schemas"]["RatioCheckOut"][] | null;
             /** Status */
@@ -16782,10 +23939,13 @@ export interface components {
         };
         /** TestRunDetailOut */
         TestRunDetailOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /** Adopted Result Id */
             adopted_result_id?: string | null;
             /** Channels */
             channels: string[];
+            /** Code */
+            code: string;
             commission?: components["schemas"]["RunCommissionOut"] | null;
             /** Conditions */
             conditions: {
@@ -16796,10 +23956,26 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Curve Origin
+             * @default measured
+             */
+            curve_origin: string;
+            /**
+             * Curve Origin Label
+             * @default 실측
+             */
+            curve_origin_label: string;
             /** Curves */
             curves: components["schemas"]["CurveOut"][];
             /** Division */
             division?: string | null;
+            /** Held At */
+            held_at?: string | null;
+            /** Held By */
+            held_by?: string | null;
+            /** Hold Reason */
+            hold_reason?: string | null;
             /**
              * Id
              * Format: uuid
@@ -16812,6 +23988,8 @@ export interface components {
              * @default 0
              */
             master_curve_count: number;
+            /** Matched */
+            matched?: string | null;
             /** Material Id */
             material_id: string | null;
             /** Material Name */
@@ -16889,10 +24067,13 @@ export interface components {
         };
         /** TestRunOut */
         TestRunOut: {
+            access?: components["schemas"]["EditAccessOut"] | null;
             /** Adopted Result Id */
             adopted_result_id?: string | null;
             /** Channels */
             channels: string[];
+            /** Code */
+            code: string;
             /** Conditions */
             conditions: {
                 [key: string]: unknown;
@@ -16902,8 +24083,24 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Curve Origin
+             * @default measured
+             */
+            curve_origin: string;
+            /**
+             * Curve Origin Label
+             * @default 실측
+             */
+            curve_origin_label: string;
             /** Division */
             division?: string | null;
+            /** Held At */
+            held_at?: string | null;
+            /** Held By */
+            held_by?: string | null;
+            /** Hold Reason */
+            hold_reason?: string | null;
             /**
              * Id
              * Format: uuid
@@ -16916,6 +24113,8 @@ export interface components {
              * @default 0
              */
             master_curve_count: number;
+            /** Matched */
+            matched?: string | null;
             /** Material Id */
             material_id: string | null;
             /** Material Name */
@@ -16998,6 +24197,8 @@ export interface components {
             conditions?: {
                 [key: string]: unknown;
             } | null;
+            /** Curve Origin */
+            curve_origin?: string | null;
             /** Division */
             division?: string | null;
             /** Instrument */
@@ -17086,6 +24287,7 @@ export interface components {
         TestTypeOut: {
             /** Abbr */
             abbr: string;
+            access?: components["schemas"]["EditAccessOut"] | null;
             /** Channels */
             channels: components["schemas"]["TestChannelOut"][];
             /** Conditions */
@@ -17101,8 +24303,6 @@ export interface components {
             id: string;
             /** Is Active */
             is_active: boolean;
-            /** Is Global */
-            is_global: boolean;
             /** Key */
             key: string;
             /** Label */
@@ -17123,6 +24323,11 @@ export interface components {
             revision: number;
             /** Run Count */
             run_count: number;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order: number;
         };
         /**
          * TestTypeUpdateRequest
@@ -17160,6 +24365,48 @@ export interface components {
             sort_order: number;
         };
         /**
+         * ThicknessGapOut
+         * @description 시편 두께가 재료의 기준 두께와 얼마나 다른가 — **잰 값 가운데 가장 크게 어긋난 것.**
+         *
+         *     두께가 다른 재료에 잘못 넣은 시편을 찾는 표시다(ADR 0042). 시편에 적은 두께와 시험
+         *     파일이 잰 두께를 본다 — 규격 공칭·재료에서 물려받은 두께는 잰 것이 아니라서 안 본다.
+         */
+        ThicknessGapOut: {
+            /** Deviation */
+            deviation: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "measured" | "run";
+            /** Spec */
+            spec: number;
+            /** Value */
+            value: number;
+        };
+        /** TokensOut */
+        TokensOut: {
+            /** Active */
+            active: number;
+            /** Used In Period */
+            used_in_period: number;
+            /** Users */
+            users: number;
+        };
+        /** ToolOut */
+        ToolOut: {
+            /** Average Ms */
+            average_ms: number;
+            /** Calls */
+            calls: number;
+            /** Failures */
+            failures: number;
+            /** Tool */
+            tool: string;
+            /** Users */
+            users: number;
+        };
+        /**
          * TrashDoneOut
          * @description 되살렸거나 영영 지운 결과.
          */
@@ -17168,8 +24415,15 @@ export interface components {
             counts: {
                 [key: string]: number;
             };
+            /**
+             * Files Cleaned
+             * @default 0
+             */
+            files_cleaned: number;
             /** Name */
             name: string;
+            /** Notice */
+            notice?: string | null;
             /** Said */
             said: string;
         };
@@ -17190,6 +24444,11 @@ export interface components {
              */
             deleted_at: string;
             /**
+             * Files Cleaned
+             * @default 0
+             */
+            files_cleaned: number;
+            /**
              * Id
              * Format: uuid
              */
@@ -17200,6 +24459,8 @@ export interface components {
             kind_label: string;
             /** Name */
             name: string;
+            /** Notice */
+            notice?: string | null;
             /** Workspace Id */
             workspace_id: string | null;
         };
@@ -17317,6 +24578,30 @@ export interface components {
             /** Value */
             value: number | null;
         };
+        /**
+         * UnitConversionOut
+         * @description 환산 한 번 — **서버가 곱한다.** AI 가 머릿속으로 곱하지 않게(2026-09-19).
+         *
+         *     MCP 안내가 「환산하지 마라」 고 말해 왔는데 시킬 손잡이가 없었다. 손잡이가 없으면
+         *     말은 지켜지지 않는다 — tonne/mm³ 를 kg/m³ 로 옮기며 10¹² 을 세는 것은 사람도
+         *     자주 틀리는 일이다.
+         */
+        UnitConversionOut: {
+            /** Dimension */
+            dimension: string;
+            /** From Unit */
+            from_unit: string;
+            /** Result */
+            result: number;
+            /** Si Unit */
+            si_unit: string;
+            /** Si Value */
+            si_value: number;
+            /** To Unit */
+            to_unit: string;
+            /** Value */
+            value: number;
+        };
         /** UnitOut */
         UnitOut: {
             /** Factor */
@@ -17422,6 +24707,76 @@ export interface components {
             /** Unread */
             unread: number;
         };
+        /** UsagePersonOut */
+        UsagePersonOut: {
+            /** Active Days */
+            active_days: number;
+            /** Email */
+            email: string | null;
+            /**
+             * Last Day
+             * Format: date
+             */
+            last_day: string;
+            /** Mcp Calls */
+            mcp_calls: number;
+            /** Name */
+            name: string;
+            /**
+             * User Id
+             * Format: uuid
+             */
+            user_id: string;
+            /** Views */
+            views: number;
+            /** Web Requests */
+            web_requests: number;
+            /** Workspace */
+            workspace: string | null;
+            /** Writes */
+            writes: number;
+        };
+        /** UsageSummaryOut */
+        UsageSummaryOut: {
+            activity: components["schemas"]["ActivityOut"];
+            /** Content */
+            content: components["schemas"]["ContentOut"][];
+            mcp: components["schemas"]["McpOut"];
+            /** Measured Since */
+            measured_since: string | null;
+            /** People */
+            people: components["schemas"]["UsagePersonOut"][];
+            period: components["schemas"]["PeriodOut"];
+            requests: components["schemas"]["RequestsOut"];
+            users: components["schemas"]["UsersOut"];
+            views: components["schemas"]["ViewsOut"];
+            /**
+             * Workspaces
+             * @default []
+             */
+            workspaces: components["schemas"]["UsageWorkspaceOut"][];
+        };
+        /**
+         * UsageWorkspaceOut
+         * @description 부서 하나의 몫(2026-10-04). **사람의 지금 대표 부서로** 묶는다 — 쓸 때의 소속은 집계에
+         *     안 남는다(표가 사람 · 라우트만 센다). 옮긴 사람의 지난 사용은 새 부서로 간다.
+         */
+        UsageWorkspaceOut: {
+            /** Mcp Calls */
+            mcp_calls: number;
+            /** People */
+            people: number;
+            /** Person Days */
+            person_days: number;
+            /** Views */
+            views: number;
+            /** Web Requests */
+            web_requests: number;
+            /** Workspace */
+            workspace: string;
+            /** Writes */
+            writes: number;
+        };
         /** UserOut */
         UserOut: {
             /** Display Name */
@@ -17435,6 +24790,11 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Is Data Manager
+             * @default false
+             */
+            is_data_manager: boolean;
             /** Is System Admin */
             is_system_admin: boolean;
             /** Memberships */
@@ -17443,6 +24803,19 @@ export interface components {
             must_change_password: boolean;
             /** Status */
             status: string;
+        };
+        /** UsersOut */
+        UsersOut: {
+            /** Active Accounts */
+            active_accounts: number;
+            /** Pending */
+            pending: number;
+            /** Recent Signups */
+            recent_signups: components["schemas"]["SignupOut"][];
+            /** Signups */
+            signups: number;
+            /** Signups By Day */
+            signups_by_day: components["schemas"]["DayCountOut"][];
         };
         /** ValidationError */
         ValidationError: {
@@ -17466,8 +24839,6 @@ export interface components {
          *     실측 두께가 나란히 있는데 계산에 들어가는 것은 하나뿐이다.
          */
         ValueSourceOut: {
-            /** Display Unit */
-            display_unit: string;
             /** Edit Hint */
             edit_hint?: string | null;
             /** Key */
@@ -17478,12 +24849,42 @@ export interface components {
             level: string;
             /** Origin */
             origin: string | null;
+            /** Si Unit */
+            si_unit: string;
             /** Status */
             status: string;
             /** Used For */
             used_for: string;
             /** Value */
             value: number | null;
+        };
+        /** ViewedOut */
+        ViewedOut: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Mcp Views */
+            mcp_views: number;
+            /** Viewers */
+            viewers: number;
+            /** Views */
+            views: number;
+        };
+        /** ViewsOut */
+        ViewsOut: {
+            /** Cards */
+            cards: components["schemas"]["ViewedOut"][];
+            /** Catalog Materials */
+            catalog_materials: components["schemas"]["ViewedOut"][];
+            /** Guides */
+            guides: components["schemas"]["ViewedOut"][];
+            /** Materials */
+            materials: components["schemas"]["ViewedOut"][];
+            /** Test Runs */
+            test_runs: components["schemas"]["ViewedOut"][];
+            /** Total */
+            total: number;
         };
         /**
          * ViscoelasticCardSaveRequest
@@ -17535,6 +24936,44 @@ export interface components {
             size: number;
             /** Url */
             url: string;
+        };
+        /**
+         * VocContentOut
+         * @description 복사할 글 한 건 — 게시판의 「내용 복사」(2026-11-07).
+         *
+         *     목록(`VocOut`)에는 본문이 없고 상세(`VocDetailOut`)는 한 건씩이라, 범위를 복사하려면
+         *     건마다 상세를 불러야 했다(N+1). 여기는 **읽을 글만** 싣는다 — 고칠 수 있나 · 옮길 곳
+         *     같은 보는 사람 몫의 판정은 복사한 글에 안 들어가므로 계산하지 않는다.
+         */
+        VocContentOut: {
+            /** Attachments */
+            attachments: string[];
+            /** Body */
+            body: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string | null;
+            /** Events */
+            events: components["schemas"]["VocEventOut"][];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Page Path */
+            page_path: string | null;
+            /** Seq */
+            seq: number;
+            /** Status */
+            status: string;
+            /** Status Label */
+            status_label: string;
+            /** Title */
+            title: string;
         };
         /** VocCreateRequest */
         VocCreateRequest: {
@@ -17847,8 +25286,6 @@ export interface components {
             parent_slug: string | null;
             /** Path */
             path: string;
-            /** Restricted */
-            restricted: boolean;
             /** Slug */
             slug: string;
             /** Sort Order */
@@ -17894,8 +25331,6 @@ export interface components {
             is_active?: boolean | null;
             /** Name */
             name?: string | null;
-            /** Restricted */
-            restricted?: boolean | null;
         };
         /**
          * YearTallyOut
@@ -17966,7 +25401,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: string | null;
-                limit?: number;
+                limit?: number | null;
                 offset?: number;
             };
             header?: never;
@@ -17981,7 +25416,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AccountOut"][];
+                    "application/json": components["schemas"]["Page_AccountOut_"];
                 };
             };
             /** @description Validation Error */
@@ -18211,6 +25646,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ApproveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_data_manager_api_accounts__account_id__data_manager_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DataManagerRequest"];
             };
         };
         responses: {
@@ -18468,6 +25938,38 @@ export interface operations {
             };
         };
     };
+    my_data_entries_api_audit_mine_get: {
+        parameters: {
+            query?: {
+                limit?: number | null;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_AuditEntryOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     change_password_api_auth_change_password_post: {
         parameters: {
             query?: never;
@@ -18550,6 +26052,26 @@ export interface operations {
             };
         };
     };
+    mcp_connection_api_auth_mcp_connection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnectionOut"];
+                };
+            };
+        };
+    };
     me_api_auth_me_get: {
         parameters: {
             query?: never;
@@ -18620,6 +26142,64 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LoginResponse"];
                 };
+            };
+        };
+    };
+    gateway_issue_api_auth_sso_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayTokenOut"];
+                };
+            };
+        };
+    };
+    gateway_revoke_api_auth_sso_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayRevokeOut"];
+                };
+            };
+        };
+    };
+    gateway_verify_api_auth_sso_verify_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -18758,6 +26338,127 @@ export interface operations {
             };
         };
     };
+    list_catalog_batches_api_catalog_batches_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogBatchOut"][];
+                };
+            };
+        };
+    };
+    import_catalog_batch_api_catalog_batches_import_post: {
+        parameters: {
+            query?: {
+                /** @description 기본은 미리보기 — 아무것도 남기지 않는다 */
+                dry_run?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogBatchBundleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogBatchImportOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_catalog_batch_api_catalog_batches__key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogBatchOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_catalog_batch_api_catalog_batches__key__delete: {
+        parameters: {
+            query?: {
+                /** @description 기본은 미리보기 — 지울 수만 센다 */
+                dry_run?: boolean;
+            };
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogBatchDeleteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     compare_api_catalog_compare_get: {
         parameters: {
             query: {
@@ -18790,6 +26491,26 @@ export interface operations {
             };
         };
     };
+    list_condition_fields_api_catalog_condition_fields_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogConditionFieldOut"][];
+                };
+            };
+        };
+    };
     coverage_api_catalog_coverage_get: {
         parameters: {
             query?: never;
@@ -18806,6 +26527,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogCoverageOut"];
+                };
+            };
+        };
+    };
+    get_criteria_api_catalog_criteria_get: {
+        parameters: {
+            query?: {
+                catalog_material_id?: string[];
+                /** @description 사내 재료 — 이어진 문헌 재료로 푼다. */
+                material_id?: string | null;
+                /** @description 문헌 재료 이름 · 분류(목록과 같은 검색). */
+                q?: string | null;
+                failure_mode?: string | null;
+                metric?: string | null;
+                property_key?: string[];
+                /** @description 시험규격 · 방법의 글자(포함). */
+                test_method?: string | null;
+                max_tier?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CriteriaOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    criteria_modes_api_catalog_criteria_modes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CriteriaModesOut"];
                 };
             };
         };
@@ -18839,6 +26622,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deck_formats_api_catalog_deck_formats_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeckFormatOut"][];
                 };
             };
         };
@@ -18882,6 +26685,14 @@ export interface operations {
                 q?: string | null;
                 subsystem?: string | null;
                 category?: string | null;
+                manufacturer?: string | null;
+                domain?: string | null;
+                value_key?: string | null;
+                value_unit?: string | null;
+                value_min?: number | null;
+                value_max?: number | null;
+                /** @description 값의 단위계. 비우면 mm·N·tonne(ADR 0036) — SI 는 `si`. */
+                units?: string | null;
             };
             header?: never;
             path?: never;
@@ -18896,6 +26707,133 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    feed_fields_api_catalog_feed_fields_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedFieldPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    feed_groups_api_catalog_feed_groups_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedGroupPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    feed_properties_api_catalog_feed_properties_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedPropertyPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_link_candidates_api_catalog_link_candidates_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkCandidatesPageOut"];
                 };
             };
             /** @description Validation Error */
@@ -19004,12 +26942,53 @@ export interface operations {
             };
         };
     };
+    get_link_candidates_api_catalog_links__material_id__candidates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkCandidateOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_materials_api_catalog_materials_get: {
         parameters: {
             query?: {
                 q?: string | null;
                 subsystem?: string | null;
                 category?: string | null;
+                /** @description 대소문자는 안 가린다 */
+                manufacturer?: string | null;
+                /** @description 이 분야의 값이 있는 재료만 */
+                domain?: string | null;
+                /** @description 값 범위로 거를 물성 키 */
+                value_key?: string | null;
+                /** @description 범위의 단위 — 필수 */
+                value_unit?: string | null;
+                value_min?: number | null;
+                value_max?: number | null;
                 limit?: number | null;
                 offset?: number;
             };
@@ -19072,9 +27051,47 @@ export interface operations {
             };
         };
     };
-    get_material_api_catalog_materials__material_id__get: {
+    preview_catalog_material_api_catalog_materials_preview_post: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogMaterialCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogMaterialPreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_material_api_catalog_materials__material_id__get: {
+        parameters: {
+            query?: {
+                /** @description 참이면 출처를 맨 위 `sources` 에 한 번씩, 값 · 벌에는 `source_id` 만 */
+                source_once?: boolean;
+                /** @description 참이면 벌 머리를 셈에 쓰는 칸만 `series_brief` 에 — 이름 · 메모 · 조건은 `GET /catalog/materials/{id}/series` 로 쪽마다 */
+                series_brief?: boolean;
+            };
             header?: never;
             path: {
                 material_id: string;
@@ -19163,6 +27180,143 @@ export interface operations {
             };
         };
     };
+    list_material_series_api_catalog_materials__material_id__series_get: {
+        parameters: {
+            query?: {
+                /** @description `points`(곡선 · 산점) · `parameter_set`(계수 묶음) */
+                kind?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_CatalogSeriesOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_catalog_series_api_catalog_materials__material_id__series_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogSeriesCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSeriesCreatedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_catalog_series_api_catalog_materials__material_id__series_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogSeriesCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSeriesCreatedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    synthetic_curve_preview_api_catalog_materials__material_id__synthetic_curve_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyntheticCurvePreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     create_catalog_value_api_catalog_materials__material_id__values_post: {
         parameters: {
             query?: never;
@@ -19185,6 +27339,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogValueCreatedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_catalog_value_api_catalog_materials__material_id__values_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogValueCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogValuePreviewOut"];
                 };
             };
             /** @description Validation Error */
@@ -19501,6 +27690,39 @@ export interface operations {
             };
         };
     };
+    preview_property_api_catalog_properties_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogPropertyCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogPropertyPreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     resolve_property_api_catalog_properties_resolve_get: {
         parameters: {
             query: {
@@ -19607,6 +27829,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_property_api_catalog_properties__property_key__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                property_key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogPropertyUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDefinitionOut"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -19786,6 +28043,66 @@ export interface operations {
             };
         };
     };
+    delete_catalog_series_api_catalog_series__series_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                series_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    catalog_series_points_api_catalog_series__series_id__points_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                series_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSeriesPointsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     summary_api_catalog_summary_get: {
         parameters: {
             query?: never;
@@ -19802,6 +28119,228 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogSummaryOut"];
+                };
+            };
+        };
+    };
+    get_taxonomy_api_catalog_taxonomy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxonomyOut"];
+                };
+            };
+        };
+    };
+    create_field_api_catalog_taxonomy_fields_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PropertyFieldCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropertyFieldOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_field_api_catalog_taxonomy_fields__key__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PropertyFieldUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropertyFieldOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_group_api_catalog_taxonomy_groups_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PropertyGroupCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropertyGroupOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_group_api_catalog_taxonomy_groups__key__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PropertyGroupUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropertyGroupOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_taxonomy_api_catalog_taxonomy_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaxonomyImportIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxonomyImportOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assign_members_api_catalog_taxonomy_members_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaxonomyAssignIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxonomyAssignOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -19890,6 +28429,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommissionDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lab_suggestions_api_commissions_lab_suggestions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LabSuggestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LabSuggestionsOut"];
                 };
             };
             /** @description Validation Error */
@@ -20228,12 +28800,65 @@ export interface operations {
             };
         };
     };
-    delete_part_api_equipment_parts__part_id__delete: {
+    list_block_definitions_api_fitting_block_definitions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardBlockOut"][];
+                };
+            };
+        };
+    };
+    create_block_definition_api_fitting_block_definitions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardBlockCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardBlockOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_block_definition_api_fitting_block_definitions__block_id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                part_id: string;
+                block_id: string;
             };
             cookie?: never;
         };
@@ -20257,18 +28882,18 @@ export interface operations {
             };
         };
     };
-    update_part_api_equipment_parts__part_id__patch: {
+    update_block_definition_api_fitting_block_definitions__block_id__patch: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                part_id: string;
+                block_id: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["EquipmentPartUpdate"];
+                "application/json": components["schemas"]["CardBlockUpdate"];
             };
         };
         responses: {
@@ -20278,359 +28903,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EquipmentPartOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    summary_api_equipment_summary_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentSummaryOut"];
-                };
-            };
-        };
-    };
-    list_units_api_equipment_units_get: {
-        parameters: {
-            query?: {
-                q?: string | null;
-                status?: string | null;
-                ownership?: string | null;
-                workspace_id?: string | null;
-                lab_term_id?: string | null;
-                type_term_id?: string | null;
-                calibration_due?: boolean;
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Page_EquipmentUnitOut_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_unit_api_equipment_units_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EquipmentUnitCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentUnitOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    bulk_create_api_equipment_units_bulk_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EquipmentBulkRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentBulkResult"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_unit_api_equipment_units__unit_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentUnitOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_unit_api_equipment_units__unit_id__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_unit_api_equipment_units__unit_id__patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EquipmentUnitUpdate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentUnitOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_calibrations_api_equipment_units__unit_id__calibrations_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentCalibrationOut"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_calibration_api_equipment_units__unit_id__calibrations_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EquipmentCalibrationCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentCalibrationOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_parts_api_equipment_units__unit_id__parts_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentPartOut"][];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_part_api_equipment_units__unit_id__parts_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                unit_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["EquipmentPartCreate"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EquipmentPartOut"];
+                    "application/json": components["schemas"]["CardBlockOut"];
                 };
             };
             /** @description Validation Error */
@@ -20664,6 +28937,90 @@ export interface operations {
             };
         };
     };
+    list_builtin_formats_api_fitting_builtin_formats_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuiltinFormatOut"][];
+                };
+            };
+        };
+    };
+    hold_builtin_format_api_fitting_builtin_formats__key__hold_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FormatHoldIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuiltinFormatOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    release_builtin_format_api_fitting_builtin_formats__key__hold_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_cards_api_fitting_cards_get: {
         parameters: {
             query?: {
@@ -20672,6 +29029,8 @@ export interface operations {
                 test_type_key?: string | null;
                 owner?: string | null;
                 q?: string | null;
+                /** @description 확정 요청이 와 있는 초안만(2026-10-16) — 큐가 아니라 거르기다 */
+                asked?: boolean;
                 limit?: number | null;
                 offset?: number;
             };
@@ -20819,6 +29178,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeclaredCardPreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_dma_temperature_card_api_fitting_cards_dma_temperature_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DmaTemperatureCardSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropertyCardOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_dma_temperature_card_api_fitting_cards_dma_temperature_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DmaTemperatureCardPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DmaTemperaturePreviewOut"];
                 };
             };
             /** @description Validation Error */
@@ -21187,10 +29612,14 @@ export interface operations {
         parameters: {
             query?: {
                 format?: string;
-                /** @description 덱의 단위계. 기본은 SI. */
+                /** @description 덱의 단위계. 기본은 mm·N·tonne(ADR 0036) — SI 는 `si`. */
                 units?: string;
                 /** @description 덱 안의 재료 번호. 비우면 카드 id 에서 만든 수. */
                 mid?: number | null;
+                /** @description 짝 카드 — 이 카드에 없는 블록을 채운다. 같은 재료의 카드만. 이방성(r값) 카드에 MD 카드의 경화 곡선·탄성을 붙여 Hill 재료를 낼 때 쓴다. */
+                with_card?: string | null;
+                /** @description 파단 연신율로 추정한 파단 변형률 ln(1+A) 를 파단 칸(LS-DYNA FAIL · Radioss Eps_p_max)에 넣는다(ADR 0059 후속). 기본은 덱 주석으로만 적는다 — 켜면 그 변형률에서 요소가 지워진다. */
+                fail_from_elongation?: boolean;
             };
             header?: never;
             path: {
@@ -21255,6 +29684,144 @@ export interface operations {
             };
         };
     };
+    card_deck_layout_api_fitting_cards__card_id__export_layout_get: {
+        parameters: {
+            query: {
+                format: string;
+                units?: string;
+                with_card?: string | null;
+                /** @description 파단 연신율로 추정한 파단 변형률 ln(1+A) 를 파단 칸(LS-DYNA FAIL · Radioss Eps_p_max)에 넣는다(ADR 0059 후속). 기본은 덱 주석으로만 적는다 — 켜면 그 변형률에서 요소가 지워진다. */
+                fail_from_elongation?: boolean;
+            };
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeckLayoutOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_card_verify_api_fitting_cards__card_id__export_verify_get: {
+        parameters: {
+            query: {
+                /** @description 키트가 있는 형식 — `GET /formats` 의 `verify_kit`. */
+                format: string;
+                /** @description 짝 카드 — 내보내기와 같다. */
+                with_card?: string | null;
+            };
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    card_lineage_api_fitting_cards__card_id__lineage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardLineageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    paired_formats_api_fitting_cards__card_id__paired_formats_get: {
+        parameters: {
+            query: {
+                /** @description 짝 카드. 같은 재료의 카드만. */
+                with_card: string;
+            };
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PairedFormatsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     publish_api_fitting_cards__card_id__publish_post: {
         parameters: {
             query?: never;
@@ -21273,6 +29840,106 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PropertyCardOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_card_remark_api_fitting_cards__card_id__remarks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardRemarkIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardRemarkOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_card_remark_api_fitting_cards__card_id__remarks__remark_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                card_id: string;
+                remark_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    request_publish_api_fitting_cards__card_id__request_publish_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                card_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublishAskIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublishAskOut"];
                 };
             };
             /** @description Validation Error */
@@ -21350,6 +30017,39 @@ export interface operations {
             };
         };
     };
+    deck_lineage_api_fitting_decks_lineage_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeckLineageIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeckLineageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_export_profiles_api_fitting_export_profiles_get: {
         parameters: {
             query?: never;
@@ -21399,6 +30099,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deck_grammar_api_fitting_export_profiles_grammar_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeckGrammarOut"];
                 };
             };
         };
@@ -21521,6 +30241,41 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_export_profile_active_api_fitting_export_profiles__key__active_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportProfileActiveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportProfileOut"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -23123,6 +31878,123 @@ export interface operations {
             };
         };
     };
+    list_integrations_api_integrations_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationOut"][];
+                };
+            };
+        };
+    };
+    get_integration_api_integrations__system__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                system: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_integration_api_integrations__system__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                system: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IntegrationIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_integration_api_integrations__system__check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                system: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationCheckOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     cleanup_api_maintenance_cleanup_post: {
         parameters: {
             query?: never;
@@ -23190,8 +32062,16 @@ export interface operations {
     list_materials_api_materials_get: {
         parameters: {
             query?: {
-                /** @description 이름·별칭·Family·Category·Grade·Details 부분 일치. 낱말마다 나눠 AND */
+                /** @description 정렬할 열. 기본은 등록 일시 */
+                sort?: string | null;
+                /** @description 내림차순. 기본은 최근 등록순 */
+                desc?: boolean;
+                limit?: number | null;
+                offset?: number;
+                /** @description 이름·별칭·번호·Family·Category(이름이 Grade·Details 를 품는다), 그리고 용도·제조사·거래처·로트. 낱말마다 나눠 AND */
                 q?: string | null;
+                /** @description `exact`(이름·별칭·번호가 정확히) · `contains`(포함, 기본) · `similar`(오타·뜻까지 — 가까운 순으로 서고 줄마다 `matched` 가 붙는다) */
+                mode?: string;
                 /** @description 이름만 부분 일치 */
                 name?: string | null;
                 /** @description 별칭만 부분 일치 */
@@ -23200,14 +32080,33 @@ export interface operations {
                 code?: string | null;
                 family?: string | null;
                 category?: string | null;
-                scope?: string;
                 workspace?: string | null;
-                /** @description 정렬할 열. 기본은 등록 일시 */
-                sort?: string | null;
-                /** @description 내림차순. 기본은 최근 등록순 */
-                desc?: boolean;
-                limit?: number | null;
-                offset?: number;
+                /** @description 적용 제품·부위 부분 일치 */
+                use?: string | null;
+                /** @description 시료의 제조사·유통사·주 벤더 부분 일치(기준정보 별칭 포함) */
+                maker?: string | null;
+                /** @description 시료 로트 번호 부분 일치 */
+                lot?: string | null;
+                /** @description 스펙 두께 하한(그 값 포함) — `thickness_unit` 으로 */
+                thickness_min?: number | null;
+                /** @description 스펙 두께 상한(그 값 포함) */
+                thickness_max?: number | null;
+                /** @description 두께 범위의 단위. 비우면 SI(m) — 화면은 `mm` 를 보낸다 */
+                thickness_unit?: string;
+                /** @description 이 종류(키)의 시험이 있는 재료 */
+                test_type?: string | null;
+                /** @description 물성 카드 — `published` 확정 카드 있음 · `any` 초안 포함 있음 · `none` 없음 */
+                card?: string | null;
+                /** @description 이날 이후 등록(그날 포함, DB 시간대) */
+                registered_from?: string | null;
+                /** @description 이날까지 등록(그날 포함) */
+                registered_to?: string | null;
+                /** @description 이 물성(허브 키)의 값이 범위 안인 재료 — 시험으로 잰 값(채택 결과)이나 선언 물성. 문헌 카탈로그 목록의 값 범위와 같은 규칙 */
+                value_key?: string | null;
+                /** @description 범위의 단위 — 필수 */
+                value_unit?: string | null;
+                value_min?: number | null;
+                value_max?: number | null;
             };
             header?: never;
             path?: never;
@@ -23321,6 +32220,38 @@ export interface operations {
             };
         };
     };
+    declared_review_api_materials_declared_review_get: {
+        parameters: {
+            query?: {
+                limit?: number | null;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_DeclaredReviewOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_materials_api_materials_delete_post: {
         parameters: {
             query?: never;
@@ -23390,14 +32321,47 @@ export interface operations {
     export_materials_api_materials_export_get: {
         parameters: {
             query?: {
+                /** @description 값의 단위계. 비우면 mm·N·tonne(ADR 0036) — SI 는 `si`. */
+                units?: string | null;
+                /** @description 이름·별칭·번호·Family·Category(이름이 Grade·Details 를 품는다), 그리고 용도·제조사·거래처·로트. 낱말마다 나눠 AND */
                 q?: string | null;
+                /** @description `exact`(이름·별칭·번호가 정확히) · `contains`(포함, 기본) · `similar`(오타·뜻까지 — 가까운 순으로 서고 줄마다 `matched` 가 붙는다) */
+                mode?: string;
+                /** @description 이름만 부분 일치 */
                 name?: string | null;
+                /** @description 별칭만 부분 일치 */
                 alias?: string | null;
+                /** @description 재료번호. 패딩 없이 쳐도 된다 */
                 code?: string | null;
                 family?: string | null;
                 category?: string | null;
-                scope?: string;
                 workspace?: string | null;
+                /** @description 적용 제품·부위 부분 일치 */
+                use?: string | null;
+                /** @description 시료의 제조사·유통사·주 벤더 부분 일치(기준정보 별칭 포함) */
+                maker?: string | null;
+                /** @description 시료 로트 번호 부분 일치 */
+                lot?: string | null;
+                /** @description 스펙 두께 하한(그 값 포함) — `thickness_unit` 으로 */
+                thickness_min?: number | null;
+                /** @description 스펙 두께 상한(그 값 포함) */
+                thickness_max?: number | null;
+                /** @description 두께 범위의 단위. 비우면 SI(m) — 화면은 `mm` 를 보낸다 */
+                thickness_unit?: string;
+                /** @description 이 종류(키)의 시험이 있는 재료 */
+                test_type?: string | null;
+                /** @description 물성 카드 — `published` 확정 카드 있음 · `any` 초안 포함 있음 · `none` 없음 */
+                card?: string | null;
+                /** @description 이날 이후 등록(그날 포함, DB 시간대) */
+                registered_from?: string | null;
+                /** @description 이날까지 등록(그날 포함) */
+                registered_to?: string | null;
+                /** @description 이 물성(허브 키)의 값이 범위 안인 재료 — 시험으로 잰 값(채택 결과)이나 선언 물성. 문헌 카탈로그 목록의 값 범위와 같은 규칙 */
+                value_key?: string | null;
+                /** @description 범위의 단위 — 필수 */
+                value_unit?: string | null;
+                value_min?: number | null;
+                value_max?: number | null;
             };
             header?: never;
             path?: never;
@@ -23412,6 +32376,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_bom_api_materials_parts_bom_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BomPartImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BomPartImportOut"];
                 };
             };
             /** @description Validation Error */
@@ -23586,6 +32583,142 @@ export interface operations {
             };
         };
     };
+    declared_approval_status_api_materials__material_id__declared_approval_request_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalAskStatusOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_declared_api_materials__material_id__declared_approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclaredApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    request_declared_approval_api_materials__material_id__declared_request_approval_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalAskIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalAskOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unapprove_declared_api_materials__material_id__declared_unapprove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclaredApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_material_cascade_api_materials__material_id__delete_cascade_post: {
         parameters: {
             query?: never;
@@ -23639,6 +32772,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeletePlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_material_api_materials__material_id__merge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaterialMergeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialMergeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_material_plan_api_materials__material_id__merge_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaterialMergeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialMergePlanOut"];
                 };
             };
             /** @description Validation Error */
@@ -23748,6 +32951,150 @@ export interface operations {
             };
         };
     };
+    list_parts_api_materials__material_id__parts_get: {
+        parameters: {
+            query?: {
+                /** @description 파트명 · 부품코드 · 제품 · 비고의 글자 */
+                q?: string | null;
+                division?: string | null;
+                product?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialPartPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_parts_api_materials__material_id__parts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaterialPartAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialPartPlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_parts_api_materials__material_id__parts_remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaterialPartRemoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialPartRemoveOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_part_api_materials__material_id__parts__part_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+                part_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MaterialPartUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterialPartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     property_coverage_api_materials__material_id__property_coverage_get: {
         parameters: {
             query?: never;
@@ -23766,6 +33113,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PropertyCoverageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    property_coverage_series_api_materials__material_id__property_coverage_series__series_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                material_id: string;
+                series_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoverageSeriesPointsOut"];
                 };
             };
             /** @description Validation Error */
@@ -23938,6 +33317,37 @@ export interface operations {
             };
         };
     };
+    owned_for_property_api_metrology_by_property__key__owned_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     coverage_api_metrology_coverage_get: {
         parameters: {
             query?: never;
@@ -23980,7 +33390,12 @@ export interface operations {
     };
     list_notices_api_notices_get: {
         parameters: {
-            query?: never;
+            query?: {
+                q?: string | null;
+                unread?: boolean;
+                limit?: number | null;
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -23993,7 +33408,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NoticeOut"][];
+                    "application/json": components["schemas"]["Page_NoticeOut_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -24047,6 +33471,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NoticeOut"][];
+                };
+            };
+        };
+    };
+    read_all_api_notices_read_all_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoticeUnreadOut"];
+                };
+            };
+        };
+    };
+    unread_count_api_notices_unread_count_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoticeUnreadOut"];
+                };
+            };
+        };
+    };
+    get_notice_api_notices__notice_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                notice_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoticeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -24396,6 +33891,125 @@ export interface operations {
             };
         };
     };
+    people_api_ownership_people_get: {
+        parameters: {
+            query?: {
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stewards_api_ownership_stewards_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonOut"][];
+                };
+            };
+        };
+    };
+    get_ownership_api_ownership__kind___row_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "material" | "sample" | "specimen" | "test_run" | "property_card" | "group_result" | "test_type" | "format_profile" | "recipe" | "export_profile";
+                row_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnershipOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_ownership_api_ownership__kind___row_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "material" | "sample" | "specimen" | "test_run" | "property_card" | "group_result" | "test_type" | "format_profile" | "recipe" | "export_profile";
+                row_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnershipChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnershipChangeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_connectors_api_pipelines_connectors_get: {
         parameters: {
             query?: never;
@@ -24553,6 +34167,7 @@ export interface operations {
             query?: {
                 status?: string | null;
                 connector_id?: string | null;
+                scope?: string;
                 limit?: number | null;
                 offset?: number;
             };
@@ -24873,6 +34488,39 @@ export interface operations {
             };
         };
     };
+    adopt_many_api_processing_adopt_many_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdoptManyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdoptManyOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     run_batch_api_processing_batch_post: {
         parameters: {
             query?: never;
@@ -24939,6 +34587,37 @@ export interface operations {
             };
         };
     };
+    processing_defaults_api_processing_defaults_get: {
+        parameters: {
+            query: {
+                test_run_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProcessingDefaultsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_inputs_api_processing_inputs_get: {
         parameters: {
             query: {
@@ -24957,6 +34636,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProcessingScalarOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    overview_api_processing_overview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OverviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOverviewOut"][];
                 };
             };
             /** @description Validation Error */
@@ -25200,6 +34912,39 @@ export interface operations {
             };
         };
     };
+    result_curves_api_processing_results_curves_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CurvesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResultLineOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_result_api_processing_results__result_id__delete: {
         parameters: {
             query?: never;
@@ -25231,7 +34976,10 @@ export interface operations {
     };
     adopt_api_processing_results__result_id__adopt_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 경고가 있는 결과도 채택한다 — 사람이 그 경고를 봤다는 뜻. */
+                confirm_warnings?: boolean;
+            };
             header?: never;
             path: {
                 result_id: string;
@@ -25354,6 +35102,105 @@ export interface operations {
             };
         };
     };
+    curve_quality_of_api_processing_test_runs__run_id__curve_quality_get: {
+        parameters: {
+            query?: {
+                result_id?: string | null;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurveQualityOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    move_samples_api_samples_move_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleMoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    move_samples_plan_api_samples_move_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleMoveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocatePlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_sample_api_samples__sample_id__get: {
         parameters: {
             query?: never;
@@ -25436,6 +35283,142 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SampleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_sample_declared_api_samples__sample_id__declared_approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclaredApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SampleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unapprove_sample_declared_api_samples__sample_id__declared_unapprove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclaredApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SampleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_sample_cascade_api_samples__sample_id__delete_cascade_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CascadeDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SampleDeletePlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sample_delete_plan_api_samples__sample_id__delete_plan_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SampleDeletePlanOut"];
                 };
             };
             /** @description Validation Error */
@@ -25622,6 +35605,59 @@ export interface operations {
             };
         };
     };
+    list_exports_api_server_exports_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportOut"][];
+                };
+            };
+        };
+    };
+    create_export_api_server_exports_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportQueuedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     server_info_api_server_info_get: {
         parameters: {
             query?: never;
@@ -25693,6 +35729,298 @@ export interface operations {
             };
         };
     };
+    list_linked_api_sp_core_linked_get: {
+        parameters: {
+            query: {
+                /** @description term · property · property_group · property_field */
+                target: string;
+                /** @description target=term 이면 기준정보 축 slug */
+                vocabulary?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreLinkedPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_links_api_sp_core_links_get: {
+        parameters: {
+            query?: {
+                sp_type?: string | null;
+                target?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreLinkPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_links_api_sp_core_links_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpCoreLinkRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreLinkPlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_links_api_sp_core_links_remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpCoreUnlinkRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreUnlinkOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    match_api_sp_core_match_get: {
+        parameters: {
+            query: {
+                /** @description SP 타입 slug */
+                sp_type: string;
+                /** @description term · property · property_group · property_field */
+                target: string;
+                /** @description target=term 이면 기준정보 축 slug */
+                vocabulary?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreMatchOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_objects_api_sp_core_objects_get: {
+        parameters: {
+            query?: {
+                /** @description SP 타입 slug */
+                type?: string | null;
+                /** @description 이름 · key 에 들어간 글자 */
+                q?: string | null;
+                include_deleted?: boolean;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreObjectPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_object_api_sp_core_objects__type_slug___key__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                type_slug: string;
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreObjectDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    status_api_sp_core_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreStatusOut"];
+                };
+            };
+        };
+    };
+    request_sync_api_sp_core_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpCoreSyncRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpCoreSyncOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_all_specimens_api_specimens_get: {
         parameters: {
             query?: {
@@ -25712,6 +36040,8 @@ export interface operations {
                 standard?: string | null;
                 /** @description 규격 정확히. `__none__` 이면 규격 없는 시편 */
                 standard_exact?: string | null;
+                /** @description 재료의 기준 두께와 이 비율(0.1 = 10%) 이상 다른 시편만. 시편에 적은 두께와 시험 파일이 잰 두께를 본다 */
+                thickness_gap?: number | null;
                 /** @description 정렬할 열. 기본은 등록 일시 */
                 sort?: string | null;
                 /** @description 내림차순. 기본은 최근 등록순 */
@@ -25778,6 +36108,72 @@ export interface operations {
             };
         };
     };
+    delete_specimens_api_specimens_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecimenDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpecimenDeleteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    specimen_delete_plan_api_specimens_delete_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecimenDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpecimenDeleteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     specimen_facets_api_specimens_facets_get: {
         parameters: {
             query?: never;
@@ -25794,6 +36190,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SpecimenFacetsOut"];
+                };
+            };
+        };
+    };
+    relocate_api_specimens_relocate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecimenRelocateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    relocate_plan_api_specimens_relocate_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecimenRelocateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelocatePlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -25959,10 +36421,101 @@ export interface operations {
             };
         };
     };
+    analysis_card_items_api_statistics_analysis_card_items_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardItemSummaryOut"];
+                };
+            };
+        };
+    };
+    analysis_card_item_cell_api_statistics_analysis_card_items_cell_get: {
+        parameters: {
+            query: {
+                material_id: string;
+                item: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardItemCellOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    analysis_card_item_rows_api_statistics_analysis_card_items_materials_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                family?: string | null;
+                category?: string | null;
+                item?: string | null;
+                with_sources?: boolean;
+                limit?: number | null;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardItemRowsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     analysis_compare_api_statistics_analysis_compare_get: {
         parameters: {
             query?: {
                 material_ids?: string[];
+                /** @description 같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54). */
+                unique?: boolean;
             };
             header?: never;
             path?: never;
@@ -26015,6 +36568,8 @@ export interface operations {
             query?: {
                 scalar?: string[];
                 group_by?: string;
+                /** @description 같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54). */
+                unique?: boolean;
             };
             header?: never;
             path?: never;
@@ -26087,6 +36642,8 @@ export interface operations {
             query?: {
                 scalar?: string | null;
                 group_by?: string;
+                /** @description 같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54). */
+                unique?: boolean;
             };
             header?: never;
             path?: never;
@@ -26204,6 +36761,8 @@ export interface operations {
         parameters: {
             query?: {
                 threshold?: number;
+                /** @description 같은 지문의 곡선은 먼저 등록한 시험 하나만 센다(VOC 54). */
+                unique?: boolean;
             };
             header?: never;
             path: {
@@ -26238,6 +36797,8 @@ export interface operations {
             query: {
                 test_type_key: string;
                 orientation: string;
+                /** @description 어느 온도 묶음인가(K, ±2 K). 'none' 이면 온도 미기재 묶음. 안 주면 그 방향의 묶음이 하나일 때만 받는다(둘 이상이면 422). */
+                temperature_k?: string | null;
             };
             header?: never;
             path: {
@@ -26273,6 +36834,8 @@ export interface operations {
                 test_type_key: string;
                 orientation: string;
                 scalar_key: string;
+                /** @description 어느 온도 묶음인가(K, ±2 K). 'none' 이면 온도 미기재 묶음. 안 주면 그 방향의 묶음이 하나일 때만 받는다(둘 이상이면 422). */
+                temperature_k?: string | null;
                 bootstrap?: number;
             };
             header?: never;
@@ -26330,7 +36893,11 @@ export interface operations {
                 workspace?: string | null;
                 specimen_id?: string | null;
                 material_id?: string | null;
+                /** @description 측정 의뢰 id — 그 의뢰의 항목에 붙은 시험만 */
+                commission?: string | null;
                 status?: string | null;
+                /** @description 읽힌 시험만 — 완료(parsed)와 표로 입력(imported). 곡선이 없는 표 입력 시험도 값은 있다(피로 S-N 묶음의 후보) */
+                readable?: boolean;
                 test_type_key?: string | null;
                 orientation?: string | null;
                 registered_by?: string | null;
@@ -26346,6 +36913,22 @@ export interface operations {
                 step?: string | null;
                 /** @description **채택된 결과**에 이 단계가 없는가 */
                 step_missing?: string | null;
+                /** @description `q` 의 방식 — `exact`(이름·파일명이 정확히) · `contains`(포함, 기본) · `similar`(오타·재료의 뜻까지 — 가까운 순으로 서고 줄마다 `matched` 가 붙는다) */
+                mode?: string;
+                /** @description 이날 이후 시험(그날 포함, DB 시간대) */
+                tested_from?: string | null;
+                /** @description 이날까지 시험(그날 포함) */
+                tested_to?: string | null;
+                /** @description 장비 이름 — 정확히. `__none__` 은 장비를 안 적은 것 */
+                instrument?: string | null;
+                /** @description 표준 조건 키 — `temperature` · `strain_rate` … (`GET /test-types/standard-conditions`). 부서마다 칸 이름이 달라도 한 키로 모인다 */
+                condition?: string | null;
+                /** @description **조건 범위의 단위(필수)** — 「degC」·「°C」·「1/s」 */
+                condition_unit?: string | null;
+                /** @description 조건 하한(그 값 포함) */
+                condition_min?: number | null;
+                /** @description 조건 상한(그 값 포함) */
+                condition_max?: number | null;
                 /** @description 정렬할 열. 기본은 등록 일시 */
                 sort?: string | null;
                 /** @description 내림차순. 기본은 최근 등록순 */
@@ -26727,6 +37310,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurvePointsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    hold_run_api_test_runs__run_id__hold_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HoldRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestRunOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    release_run_api_test_runs__run_id__hold_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestRunOut"];
                 };
             };
             /** @description Validation Error */
@@ -27279,6 +37928,131 @@ export interface operations {
             };
         };
     };
+    convert_api_units_convert_get: {
+        parameters: {
+            query: {
+                value: number;
+                from: string;
+                to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnitConversionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_mcp_call_api_usage_mcp_calls_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpCallIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    usage_summary_api_usage_summary_get: {
+        parameters: {
+            query?: {
+                /** @description 오늘까지 며칠 */
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageSummaryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_master_curve_api_viscoelastic_master_curves__master_curve_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                master_curve_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     master_curve_points_api_viscoelastic_master_curves__master_curve_id__points_get: {
         parameters: {
             query?: never;
@@ -27313,6 +38087,37 @@ export interface operations {
         };
     };
     set_primary_api_viscoelastic_master_curves__master_curve_id__primary_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                master_curve_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MasterCurveOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unset_primary_api_viscoelastic_master_curves__master_curve_id__primary_delete: {
         parameters: {
             query?: never;
             header?: never;
@@ -27397,6 +38202,95 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PronyFitOut"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_modulus_table_api_viscoelastic_modulus_tables__table_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_companion_tables_api_viscoelastic_modulus_tables__table_id__companions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                table_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModulusCompanionOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_prony_fit_api_viscoelastic_prony__fit_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fit_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -27541,6 +38435,72 @@ export interface operations {
             };
         };
     };
+    list_modulus_tables_api_viscoelastic_runs__test_run_id__modulus_tables_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                test_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModulusTableOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_modulus_table_api_viscoelastic_runs__test_run_id__modulus_tables_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                test_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModulusTableRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModulusTableOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_sweeps_api_viscoelastic_runs__test_run_id__sweeps_get: {
         parameters: {
             query?: never;
@@ -27627,6 +38587,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VocDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_contents_api_voc_contents_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                q?: string | null;
+                mine?: boolean;
+                seq_from?: number | null;
+                seq_to?: number | null;
+                ids?: string[] | null;
+                limit?: number | null;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_VocContentOut_"];
                 };
             };
             /** @description Validation Error */
@@ -28763,6 +39761,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: string | null;
+                scope?: string;
                 limit?: number;
             };
             header?: never;

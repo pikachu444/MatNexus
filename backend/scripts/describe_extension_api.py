@@ -43,7 +43,12 @@ def _load() -> None:
     # 묶음은 `load_builtin` 이 없다 — app 의 grouping 서비스가 import 로 등록시킨다.
     # 여기는 app 을 안 띄우므로 같은 둘을 직접 읽는다.
     # LS-DYNA 렌더러도 import 로 등록된다(`app/main.py` 와 같은 줄).
+    from matcore.export import ansys as _ansys  # noqa: F401
+    from matcore.export import bulk as _bulk  # noqa: F401
     from matcore.export import dyna as _dyna  # noqa: F401
+    from matcore.export import electronics as _electronics  # noqa: F401
+    from matcore.export import optics as _optics  # noqa: F401
+    from matcore.export import radioss as _radioss  # noqa: F401
     from matcore.groups import prony as _prony  # noqa: F401
     from matcore.groups import rate as _rate  # noqa: F401
 
@@ -120,6 +125,7 @@ def build() -> str:
         "- `StepResult(frame, scalars, notes)`: 곡선을 바꾸지 않아도 된다. **값을 못 내면 실패하지 않고 `notes` 에 이유를 남긴다** — 뒤 단계가 그 값을 가리키면 그 이유가 오류 문구에 실린다.",
         '- 앞 단계가 낸 스칼라는 옵션에 `"@키"` 로 받는다(`{"proof_stress": "@proof_stress"}`). 레시피는 JSON 으로 저장되므로 참조가 보인다.',
         "- `Scalar(key, label, value, si_unit, dimension=None)`. `Produced.property_key` 를 적으면 문헌 물성 키에 이어진다(값으로 찾기가 잰 값을 찾는다).",
+        f"- **`Scalar.key` 는 {processing.SCALAR_KEY_MAX}자 안이다.** 채택하면 요약값 표로 가는데 그 칸 폭이다. 넘으면 그 단계가 실패한다 — 저장한 뒤 채택에서 막히면 그 결과는 불변이라 영영 채택이 안 된다(이슈 #2).",
         "",
         "### 내장·확장 단계가 만드는 것 (이 이름으로 뒤 단계가 받는다)",
         "",
@@ -146,6 +152,7 @@ def build() -> str:
         "- `Member(label, columns, values)`: 시험 하나에서 꺼낸 곡선과 스칼라. 둘 이상이어야 묶인다.",
         "- `GroupOutcome(values, columns, detail, warnings, used)`: 처리 결과와 같은 모양(곡선 하나 + 스칼라). `used` 는 실제로 쓴 구성원.",
         '- **구성원을 모으는 법은 선언한다** — `register(..., members={"from": "adopted_result", "columns": [...], "conditions": [...], "values": [...]})`. 채택된 처리 결과의 곡선 열·시험 조건·스칼라를 그 이름으로 꺼내 준다. 계산이 필요한 것(변형률 속도)은 중심 코드의 `@collector` 다.',
+        '- `"optional": [...]` 은 **있으면 싣고 없으면 비우는 값**이다. `values` 에 적은 것은 없으면 그 시험이 막히지만 이쪽은 안 막는다 — 이방성 묶음이 방향별 항복응력을 이렇게 받는다(없어도 r̄ 는 나온다). 어느 값이 사람이 적은 것인지는 구성원 `meta["stated_keys"]` 에 이름으로 온다.',
         "",
     ]
     rows = []
@@ -211,6 +218,11 @@ def build() -> str:
         )
     lines += _table(["블록", "이름", "값", "표 열", "종류 우선순위"], rows)
     lines += ["", "선언 단위(`DECLARED`): " + ", ".join(f"`{u}`" for u in systems.DECLARED)]
+    lines += [
+        "",
+        "계가 정하지 않는 단위(`UNSCALED` — 어느 계에서나 SI 값 · SI 기호 그대로): "
+        + ", ".join(f"`{u}`" for u in systems.UNSCALED),
+    ]
 
     # ── 렌더러 ───────────────────────────────────────────────────────────
     lines += [
@@ -218,6 +230,8 @@ def build() -> str:
         "## 솔버 렌더러 — `Renderer`",
         "",
         "`needs` 가 먹는 블록과 값을 말한다. 없으면 그 솔버로는 못 내고, 화면이 그 이유를 말한다.",
+        "파일 형식이 단위를 정해 둔 솔버(AEDT · CST · FloXML …)는 `fixed_units` 를 준다 — 고른 "
+        "단위계와 상관없이 그 계의 덱을 받고, 파일 이름도 그 계를 말한다.",
         "",
     ]
     rows = []
@@ -228,10 +242,17 @@ def build() -> str:
             + (" (선택)" if need.optional else "")
             for need in renderer.needs
         )
+        fixed = f"`{renderer.fixed_units.key}`" if renderer.fixed_units else "—"
         rows.append(
-            [f"`{renderer.key}`", renderer.label, f".{renderer.extension}", needs or "—"]
+            [
+                f"`{renderer.key}`",
+                renderer.label,
+                f".{renderer.extension}",
+                needs or "—",
+                fixed,
+            ]
         )
-    lines += _table(["렌더러", "이름", "확장자", "먹는 블록"], rows)
+    lines += _table(["렌더러", "이름", "확장자", "먹는 블록", "단위 고정"], rows)
 
     # ── 확장 폴더 ────────────────────────────────────────────────────────
     lines += ["", "## 지금 붙어 있는 확장 (`backend/extensions/`)", ""]

@@ -8,22 +8,34 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import ColumnElement, Row, func, select
+from sqlalchemy import ColumnElement, Float, Row, case, cast, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app import version
 from app.database import get_db
 from app.modules.accounts.models import User
-from app.modules.catalog import contribute, mapping, parameters
+from app.modules.catalog import (
+    batches,
+    contribute,
+    criteria,
+    links,
+    local_definitions,
+    mapping,
+    material_links,
+    parameters,
+    spans,
+)
 from app.modules.catalog.models import (
+    CatalogBatch,
     CatalogDefinition,
     CatalogLink,
     CatalogMaterial,
+    CatalogSeries,
     CatalogSource,
     CatalogValue,
 )
@@ -41,34 +53,61 @@ from app.modules.catalog.schemas import (
     AshbyAxisOut,
     AshbyOut,
     AshbyPointOut,
+    CatalogBatchBundleIn,
+    CatalogBatchDeleteOut,
+    CatalogBatchImportOut,
+    CatalogBatchOut,
+    CatalogBatchWarningOut,
     CatalogCompareCellOut,
     CatalogCompareOut,
     CatalogCompareRowOut,
+    CatalogConditionFieldOut,
     CatalogCoverageOut,
     CatalogDefinitionOut,
     CatalogLinkIn,
     CatalogLinkOut,
+    CatalogMatchedOut,
     CatalogMaterialCreate,
     CatalogMaterialDetailOut,
     CatalogMaterialOut,
     CatalogMaterialPage,
+    CatalogMaterialPreviewOut,
     CatalogParameterSetOut,
     CatalogParameterTermOut,
     CatalogPropertyCreate,
     CatalogPropertyDeprecate,
     CatalogPropertyMigrateIn,
     CatalogPropertyMigrateOut,
+    CatalogPropertyPreviewOut,
+    CatalogPropertyUpdate,
+    CatalogSeriesBriefOut,
+    CatalogSeriesColumnOut,
+    CatalogSeriesCreate,
+    CatalogSeriesCreatedOut,
+    CatalogSeriesOut,
+    CatalogSeriesPointOut,
+    CatalogSeriesPointsOut,
     CatalogSourceOut,
     CatalogSummaryOut,
     CatalogValueCreate,
     CatalogValueCreatedOut,
     CatalogValueOut,
+    CatalogValuePreviewOut,
+    CriteriaMaterialOut,
+    CriteriaModeOut,
+    CriteriaModesOut,
+    CriteriaOut,
+    CriteriaRowOut,
     DeckBuildIn,
     DeckBuiltOut,
     DeckCandidateOut,
+    DeckFormatOut,
     DeckMatchIn,
     DeckMatchRowOut,
     DeckSkippedOut,
+    LinkCandidateOut,
+    LinkCandidatesPageOut,
+    MaterialLinkCandidatesOut,
     PropertyAdoptableOut,
     PropertyAliasCreate,
     PropertyAliasOut,
@@ -85,23 +124,36 @@ from app.modules.catalog.schemas import (
     PropertySearchOut,
     PropertySuggestionOut,
     PropertyUnlinkedItemOut,
+    SyntheticCurvePreviewOut,
+    SyntheticInputOut,
 )
 from app.modules.materials.models import Material
 from app.modules.vocabulary.models import VocabularyTerm
 from app.shared import (
     alias_candidates,
+    audit,
     exports,
+    permissions,
     property_names,
     property_search,
     representative,
+    unit_systems,
 )
 from app.shared import litdeck as deck_builder
 from app.shared.auth import current_user, require_system_admin
 from app.shared.errors import AppError, NotFound
-from app.shared.pagination import clamp_limit
-from app.shared.permissions import require_owner_edit, visible_material_ids, visible_materials
+from app.shared.pagination import Page, clamp_limit
+from app.shared.permissions import (
+    editor,
+    require_edit,
+    visible_material_ids,
+    visible_materials,
+)
+from app.shared.property_search import ValueRange
+from app.shared.property_search import value_range as _value_range
 from app.shared.text import clean, compare_key
 from matcore import export, registry, units
+from matcore.export.systems import UnitSystem
 
 router = APIRouter(prefix="/catalog", tags=["catalog"])
 
@@ -126,6 +178,29 @@ def summary(
             .group_by(CatalogDefinition.domain)
         )
     }
+    # 목록의 「분야」 거르개는 **재료**를 센다 — 위의 값 수로 적으면 「열 7,859」 를 누르고
+    # 재료 1,528종을 받는다.
+    materials_by_domain: dict[str, int] = {
+        domain: count
+        for domain, count in db.execute(
+            select(
+                CatalogDefinition.domain, func.count(func.distinct(CatalogValue.material_id))
+            )
+            .join(CatalogValue, CatalogValue.property_key == CatalogDefinition.key)
+            .group_by(CatalogDefinition.domain)
+        )
+    }
+    # 제조사는 자유 문장이라 같은 회사가 대소문자만 달리 적혀 있다(「ZEON CORPORATION」 ·
+    # 「ZEON Corporation」) — 하나로 센다. 거르기도 같은 규칙이다(`_catalog_filters`).
+    manufacturers: dict[str, int] = {
+        name: count
+        for name, count in db.execute(
+            select(func.min(CatalogMaterial.manufacturer), func.count())
+            .where(CatalogMaterial.manufacturer.is_not(None))
+            .group_by(func.lower(func.trim(CatalogMaterial.manufacturer)))
+        )
+        if name and name.strip()
+    }
     return CatalogSummaryOut(
         materials=db.scalar(select(func.count()).select_from(CatalogMaterial)) or 0,
         values=db.scalar(select(func.count()).select_from(CatalogValue)) or 0,
@@ -134,6 +209,8 @@ def summary(
         subsystems=counted(CatalogMaterial.subsystem),
         categories=counted(CatalogMaterial.category),
         domains=domains,
+        materials_by_domain=materials_by_domain,
+        manufacturers=manufacturers,
         tiers=counted(CatalogValue.quality_tier),
     )
 
@@ -147,6 +224,16 @@ def export_catalog(
     q: str | None = Query(default=None),
     subsystem: str | None = Query(default=None),
     category: str | None = Query(default=None),
+    manufacturer: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+    value_key: str | None = Query(default=None),
+    value_unit: str | None = Query(default=None),
+    value_min: float | None = Query(default=None),
+    value_max: float | None = Query(default=None),
+    units: str | None = Query(
+        default=None,
+        description="값의 단위계. 비우면 mm·N·tonne(ADR 0036) — SI 는 `si`.",
+    ),
     _user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -167,9 +254,24 @@ def export_catalog(
 
     전부 담으면 값 4만여 건에 20MB 안팎이다. 나눠 받게 하지 않는다 — 이어 붙이는
     일을 사람에게 시키면 그 자리에서 빠뜨린다. 좁혀 받고 싶으면 목록과 같은
-    조건(`q`·`category`·`subsystem`)을 준다.
+    조건(`q`·`category`·`subsystem`·`manufacturer`·`domain`·`value_*`)을 준다.
+
+    ## 값은 고른 단위계로 — 기본 mm·N·tonne (ADR 0036)
+
+    `value_num`·`unit` 이 그 계이고, 저장된 값은 `value_si`·`si_unit` 으로 곁에 둔다. 문헌에는
+    그 계가 기호를 정해 두지 않은 물리량(저항률·에너지·경도 …)이 많다 — 그것은 받은 그대로
+    두고 `kept_units` 에 적는다.
     """
-    conditions = _catalog_filters(q, subsystem, category)
+    system = unit_systems.resolve(db, units, code="MNX-CATALOG-0053")
+    kept: set[str] = set()
+    conditions = _catalog_filters(
+        q,
+        subsystem,
+        category,
+        manufacturer=manufacturer,
+        domain=domain,
+        value_range=_value_range(db, value_key, value_unit, value_min, value_max),
+    )
     materials = list(
         db.scalars(select(CatalogMaterial).where(*conditions).order_by(CatalogMaterial.name))
     )
@@ -203,7 +305,7 @@ def export_catalog(
             if found:
                 sources.setdefault(found["id"], found)
                 said["source_id"] = found["id"]
-            values.append(said)
+            values.append(_value_in_units(said, system, kept))
         rows_out.append(
             {
                 "id": str(item.id),
@@ -232,18 +334,74 @@ def export_catalog(
         },
         "count": len(rows_out),
         "value_count": sum(len(one["values"]) for one in rows_out),
+        # **숫자를 읽기 전에 볼 자리** — 계와, 그 계로 못 옮겨 그대로 둔 단위.
+        "unit_system": unit_systems.describe(system),
+        "units_note": UNITS_NOTE,
+        "kept_units": sorted(kept),
         # 값의 `source_id` 가 여기를 가리킨다. 값마다 통째로 박지 않는 이유는
         # 위 주석에 있다.
         "sources": list(sources.values()),
         "materials": rows_out,
     }
     return exports.json_file(
-        payload, f"matnexus_catalog_{datetime.now(UTC):%Y%m%d}.json", pretty=False
+        payload, f"matnexus_catalog_{datetime.now(UTC):%Y%m%d}_{system.key}.json", pretty=False
     )
 
 
+#: 내보낸 파일이 제 단위를 설명하는 한 줄. 재료 내보내기와 같은 말이다.
+UNITS_NOTE = (
+    "값(`value`·`value_num`·`density`·`spec_thickness`)은 `unit_system` 의 계로 적었고, "
+    "이름에 si 가 든 칸(`value_si`·`density_si`)은 저장된 SI 다. `kept_units` 의 단위는 "
+    "이 계에 기호가 없어 받은 그대로 뒀다. 모델 파라미터의 항(`parameter_sets`·`term`)은 "
+    "자기 단위다."
+)
+
+
+def _value_in_units(
+    said: dict[str, Any], system: UnitSystem, kept: set[str]
+) -> dict[str, Any]:
+    """문헌 값 하나를 고른 계로 — `value_num`·`unit` 이 그 계, `value_si`·`si_unit` 이
+    저장된 값이다.
+
+    **모델 파라미터의 한 항(`term`)은 옮기지 않는다** — 그 값은 정의의 단위가 아니라 제
+    단위(`term_unit`, 대개 MPa·1/s·K)로 적혀 있어, SI 로 여겨 옮기면 틀린다.
+    """
+    value, unit = said.get("value_num"), said.get("unit")
+    said["value_si"], said["si_unit"] = value, unit
+    if value is None or said.get("term"):
+        return said
+    moved = unit_systems.convert(system, float(value), unit)
+    if not moved.converted:
+        # 파일에 적힌 표기 그대로 적는다 — 머리의 목록으로 값을 찾을 수 있게.
+        if unit:
+            kept.add(str(unit))
+        return said
+
+    def scaled(number: Any) -> Any:
+        """같은 단위의 곁값(불확도·요약)도 같은 계로 — 오프셋 단위는 안 옮기니 선형이다."""
+        if not isinstance(number, int | float) or isinstance(number, bool):
+            return number
+        return unit_systems.convert(system, float(number), unit).value
+
+    said["value_num"], said["unit"] = moved.value, moved.unit
+    said["uncertainty"] = scaled(said.get("uncertainty"))
+    summary = said.get("summary")
+    if isinstance(summary, dict):
+        said["summary"] = {
+            key: scaled(number) if key in ("median", "min", "max") else number
+            for key, number in summary.items()
+        }
+    return said
+
+
 def _catalog_filters(
-    q: str | None, subsystem: str | None, category: str | None
+    q: str | None,
+    subsystem: str | None,
+    category: str | None,
+    *,
+    manufacturer: str | None = None,
+    domain: str | None = None,
+    value_range: ValueRange | None = None,
 ) -> list[ColumnElement[bool]]:
     """목록이 거르는 규칙. **내보내기와 한 벌로 쓴다.**
 
@@ -252,7 +410,18 @@ def _catalog_filters(
     """
     conditions: list[ColumnElement[bool]] = []
     if q:
-        conditions.append(CatalogMaterial.name.ilike(f"%{q}%"))
+        # **이름만 보면 긴 이름을 못 찾는다** — 「Ecoflex 00-30 (Smooth-On silicone)」 을
+        # 등급 · 제조사로 찾지 못했다(ADR 0068). 등급 · 코드 · 제조사 · 규격명(속성)도 본다.
+        pattern = f"%{q}%"
+        conditions.append(
+            or_(
+                CatalogMaterial.name.ilike(pattern),
+                CatalogMaterial.grade.ilike(pattern),
+                CatalogMaterial.material_code.ilike(pattern),
+                CatalogMaterial.manufacturer.ilike(pattern),
+                CatalogMaterial.attributes["designation"].astext.ilike(pattern),
+            )
+        )
     if subsystem is not None:
         # 빈 문자열은 「미분류」 를 뜻한다 — 분류 안 된 것을 찾는 것도 일이다.
         conditions.append(
@@ -262,6 +431,26 @@ def _catalog_filters(
         )
     if category:
         conditions.append(CatalogMaterial.category == category)
+    if manufacturer and manufacturer.strip():
+        # 대소문자 · 앞뒤 공백만 다른 것은 같은 회사다 — 요약의 제조사 수와 같은 규칙.
+        conditions.append(
+            func.lower(func.trim(CatalogMaterial.manufacturer)) == manufacturer.strip().lower()
+        )
+    if domain:
+        # **그 분야의 값이 하나라도 있는 재료.** 재료에는 분야가 없다 — 물성이 분야를 갖는다.
+        conditions.append(
+            exists().where(
+                CatalogValue.material_id == CatalogMaterial.id,
+                CatalogValue.property_key == CatalogDefinition.key,
+                CatalogDefinition.domain == domain,
+            )
+        )
+    if value_range is not None:
+        conditions.append(
+            exists().where(
+                CatalogValue.material_id == CatalogMaterial.id, *value_range.clauses()
+            )
+        )
     return conditions
 
 
@@ -270,13 +459,31 @@ def list_materials(
     q: str | None = Query(default=None),
     subsystem: str | None = Query(default=None),
     category: str | None = Query(default=None),
+    manufacturer: str | None = Query(default=None, description="대소문자는 안 가린다"),
+    domain: str | None = Query(default=None, description="이 분야의 값이 있는 재료만"),
+    value_key: str | None = Query(default=None, description="값 범위로 거를 물성 키"),
+    value_unit: str | None = Query(default=None, description="범위의 단위 — 필수"),
+    value_min: float | None = Query(default=None),
+    value_max: float | None = Query(default=None),
     limit: int | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     _user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> CatalogMaterialPage:
-    """카탈로그 재료 목록. 물성 많은 순 — 쓸 것이 많은 재료가 먼저다."""
-    conditions = _catalog_filters(q, subsystem, category)
+    """카탈로그 재료 목록. 물성 많은 순 — 쓸 것이 많은 재료가 먼저다.
+
+    값 범위로 걸렀으면 재료마다 **걸린 값**(몇 건 · 최소~최대, 물은 단위로)을 함께 싣는다 —
+    안 실으면 사람은 왜 이 재료가 섰는지 상세를 하나씩 열어 본다.
+    """
+    value_range = _value_range(db, value_key, value_unit, value_min, value_max)
+    conditions = _catalog_filters(
+        q,
+        subsystem,
+        category,
+        manufacturer=manufacturer,
+        domain=domain,
+        value_range=value_range,
+    )
 
     value_count = (
         select(func.count())
@@ -292,13 +499,40 @@ def list_materials(
     rows = db.execute(
         base.order_by(value_count.desc(), CatalogMaterial.name).limit(limit).offset(offset)
     ).all()
+    matched: dict[uuid.UUID, CatalogMatchedOut] = {}
+    if value_range is not None and rows:
+        # 한 번에 묻는다 — 재료마다 물으면 한 쪽에 50번이다.
+        for material_id, low, high, count in db.execute(
+            select(
+                CatalogValue.material_id,
+                func.min(CatalogValue.value_num),
+                func.max(CatalogValue.value_num),
+                func.count(),
+            )
+            .where(
+                CatalogValue.material_id.in_([one.id for one, _ in rows]),
+                *value_range.clauses(),
+            )
+            .group_by(CatalogValue.material_id)
+        ):
+            matched[material_id] = CatalogMatchedOut(
+                count=count,
+                low=value_range.shown(low),
+                high=value_range.shown(high),
+                unit=value_range.unit,
+            )
     return CatalogMaterialPage(
         total=total,
         limit=limit,
         offset=offset,
         items=[
             CatalogMaterialOut.model_validate(
-                {**one.__dict__, "value_count": count, "origin": contribute.origin_of(one)},
+                {
+                    **one.__dict__,
+                    "value_count": count,
+                    "origin": contribute.origin_of(one),
+                    "matched": matched.get(one.id),
+                },
                 from_attributes=False,
             )
             for one, count in rows
@@ -307,7 +541,7 @@ def list_materials(
 
 
 def _my_material(db: Session, user: User, material_id: uuid.UUID) -> Material:
-    """보이는 사내 재료 — 가시 범위(전역+열린 부서+내 부서)를 지킨다."""
+    """보이는 사내 재료 — 가시 범위(`permissions.visible_materials`)를 지킨다."""
     item = db.scalar(visible_materials(db, user).where(Material.id == material_id))
     if item is None:
         raise NotFound("MNX-CATALOG-0002", "재료를 찾을 수 없습니다.")
@@ -357,27 +591,120 @@ def put_link(
 ) -> CatalogLinkOut:
     """연결하거나 바꾼다 — 재료당 하나라 다시 걸면 교체다.
 
-    권한은 재료 편집과 같다(부서 관리자, 전역은 시스템 관리자) — 연결이 채택의
-    기본 대상이 되므로 아무나 걸면 남의 재료 물성이 엉뚱한 문헌으로 채워진다.
+    권한은 재료 편집과 **같은 함수**다(ADR 0035) — 연결이 채택의 기본 대상이 되므로
+    아무나 걸면 남의 재료 물성이 엉뚱한 문헌으로 채워진다. 전에는 재료 편집(부서
+    멤버)과 규칙이 달라서(부서 관리자), 카탈로그에서 재료를 만들고 연결까지 하면
+    재료만 생기고 연결은 막혔다.
     """
     material = _my_material(db, user, material_id)
-    require_owner_edit(
-        db,
-        user,
-        material.owner_workspace_id,
-        what="재료의 문헌 연결",
-        code="MNX-CATALOG-0003",
-    )
+    require_edit(db, user, material, code="MNX-CATALOG-0003")
     linked = db.get(CatalogMaterial, payload.catalog_material_id)
     if linked is None:
         raise NotFound("MNX-CATALOG-0001", "카탈로그에 없는 재료입니다.")
     row = db.scalar(select(CatalogLink).where(CatalogLink.material_id == material_id))
+    before = row.catalog_material_id if row is not None else None
     if row is None:
         db.add(CatalogLink(material_id=material_id, catalog_material_id=linked.id))
     else:
         row.catalog_material_id = linked.id
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_LINK_SET_BY_CLIENT,
+        actor=user,
+        target_table="materials",
+        target_id=material.id,
+        target_label=material.record_name,
+        changes={
+            "catalog_material_id": {
+                "before": str(before) if before is not None else None,
+                "after": str(linked.id),
+            },
+            "catalog_material": linked.name,
+        },
+    )
     db.commit()
     return get_link(material_id, user, db)
+
+
+def _candidate_out(one: material_links.Candidate) -> LinkCandidateOut:
+    return LinkCandidateOut(
+        catalog_material_id=one.catalog_material_id,
+        name=one.name,
+        category=one.category,
+        manufacturer=one.manufacturer,
+        subsystem=one.subsystem,
+        role=one.role,
+        value_count=one.value_count,
+        matched_by=one.matched_by,
+        matched_on=one.matched_on,
+        matched_text=one.matched_text,
+    )
+
+
+@router.get("/links/{material_id}/candidates", response_model=list[LinkCandidateOut])
+def get_link_candidates(
+    material_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[LinkCandidateOut]:
+    """이 사내 재료에 **이을 만한 문헌 재료** — 등급 · 별칭이 코드 · 이름과 같거나 이름이
+    그것으로 시작하는 것만(`material_links`). 잇지는 않는다. 이미 이어진 문헌 재료는 뺀다."""
+    material = _my_material(db, user, material_id)
+    linked = db.scalar(
+        select(CatalogLink.catalog_material_id).where(CatalogLink.material_id == material_id)
+    )
+    found = material_links.for_materials(db, [material])[material.id]
+    return [_candidate_out(one) for one in found if one.catalog_material_id != linked]
+
+
+#: 연결 후보 목록에 한 번에 싣는 재료 수의 기본 · 상한. 재료마다 후보가 다섯까지라
+#: 행이 다섯 배다.
+LINK_CANDIDATES_DEFAULT = 50
+LINK_CANDIDATES_MAX = 200
+
+
+@router.get("/link-candidates", response_model=LinkCandidatesPageOut)
+def list_link_candidates(
+    limit: int = Query(LINK_CANDIDATES_DEFAULT, ge=1),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> LinkCandidatesPageOut:
+    """**아직 문헌과 안 이어진** 보이는 사내 재료마다 연결 후보. 후보가 있는 재료만 싣는다.
+
+    잇는 것은 사람이 한 건씩 누른다(`PUT /links/{id}`) — 후보가 확실해도 일괄로 잇지 않는다.
+    `prefix` 후보에는 열처리 · 충전재가 다른 재료가 섞이고, 연결은 BOM 덱이 문헌 값을 그대로
+    가져가는 입구라서다. 확정은 운영에서 한다 — 개발 DB 재료로 이은 것은 운영에 안 간다.
+    """
+    cap = min(limit, LINK_CANDIDATES_MAX)
+    linked = select(CatalogLink.material_id)
+    rows = list(
+        db.scalars(
+            visible_materials(db, user)
+            .where(Material.deleted_at.is_(None), Material.id.not_in(linked))
+            .order_by(Material.record_name)
+        )
+    )
+    found = material_links.for_materials(db, rows)
+    who = editor(db, user)
+    with_candidates = [one for one in rows if found[one.id]]
+    return LinkCandidatesPageOut(
+        items=[
+            MaterialLinkCandidatesOut(
+                material_id=one.id,
+                code=one.code,
+                record_name=one.record_name,
+                family=one.family,
+                category=one.category,
+                grade=one.grade,
+                alias=one.alias,
+                can_edit=who.allows(one),
+                candidates=[_candidate_out(each) for each in found[one.id]],
+            )
+            for one in with_candidates[:cap]
+        ],
+        unlinked=len(rows),
+        with_candidates=len(with_candidates),
+    )
 
 
 @router.delete("/links/{material_id}", status_code=204)
@@ -387,13 +714,7 @@ def delete_link(
     db: Session = Depends(get_db),
 ) -> None:
     material = _my_material(db, user, material_id)
-    require_owner_edit(
-        db,
-        user,
-        material.owner_workspace_id,
-        what="재료의 문헌 연결",
-        code="MNX-CATALOG-0003",
-    )
+    require_edit(db, user, material, code="MNX-CATALOG-0003")
     row = db.scalar(select(CatalogLink).where(CatalogLink.material_id == material_id))
     if row is not None:
         db.delete(row)
@@ -411,18 +732,48 @@ def _representative_values(
 
     한 쿼리로 값을 다 받아 재료 단위로 갈라 대표를 고른다 — 재료마다 쿼리를
     치면 Ashby(2,663종)에서 N+1 이 된다.
+
+    산점의 점은 안 읽고 곡선 점은 벌마다 앞선 하나만 넘긴다 — 대표는 같고(ADR 0072), S-N 점
+    수천 개 때문에 비교 · Ashby 피로축이 1 초를 넘었다(2026-10-24 실측).
+
+    벌의 점은 **순위에 드는 칸만 읽어** 앞선 점을 고르고 그 점만 객체로 받는다 — 상세와 같은
+    방법. 점 5천 개를 ORM 으로 지으면 비교 시간의 절반이었다(2026-10-26).
     """
-    query = select(CatalogValue).where(CatalogValue.material_id.in_(material_ids))
+    where = [CatalogValue.material_id.in_(material_ids), CatalogValue.scatter_point.is_(False)]
     if keys is not None:
-        query = query.where(CatalogValue.property_key.in_(keys))
+        where.append(CatalogValue.property_key.in_(keys))
+    loose = list(
+        db.scalars(select(CatalogValue).where(*where, CatalogValue.series_id.is_(None)))
+    )
+    ahead = representative.leaders(
+        db.execute(
+            select(
+                CatalogValue.id,
+                CatalogValue.series_id,
+                CatalogValue.property_key,
+                CatalogValue.conditions,
+                CatalogValue.quality_tier,
+                CatalogValue.value_num,
+                CatalogValue.mt_id,
+                CatalogValue.source_missing_at,
+                CatalogValue.scatter_point,
+            ).where(*where, CatalogValue.series_id.is_not(None))
+        ).all(),
+        lambda one: one.series_id,
+    )
+    if ahead:
+        loose += db.scalars(
+            select(CatalogValue).where(CatalogValue.id.in_([one.id for one in ahead]))
+        )
     by_material: dict[uuid.UUID, list[CatalogValue]] = {}
-    for value in db.scalars(query):
+    for value in loose:
         by_material.setdefault(value.material_id, []).append(value)
     out: dict[tuple[uuid.UUID, str], CatalogValue] = {}
     for material_id, values in by_material.items():
         marks = representative.annotate(values)
         for value in values:
-            if marks[value.id].representative:
+            # 변수 값은 항마다 따로 대표가 선다 — 「그 물성의 값」 자리에는 스칼라만.
+            if marks[value.id].representative and not representative.is_term(value):
                 out[(material_id, value.property_key)] = value
     return out
 
@@ -434,9 +785,21 @@ def _candidate_counts(
         select(
             CatalogValue.material_id,
             CatalogValue.property_key,
-            func.count(),
+            # 곡선 한 벌은 후보 하나로 — 상세가 벌마다 앞선 점 하나로 고르는 것과 같다
+            # (ADR 0072).
+            func.count(func.distinct(func.coalesce(CatalogValue.series_id, CatalogValue.id))),
         )
-        .where(CatalogValue.material_id.in_(material_ids))
+        .where(
+            CatalogValue.material_id.in_(material_ids),
+            # 산점의 점은 대표 후보가 아니다(ADR 0068).
+            CatalogValue.scatter_point.is_(False),
+            # 대표값과 같은 무리만 센다 — 식의 변수 값은 그 칸의 후보가 아니다
+            # (`representative.is_term` 의 SQL: `term` 과 한 벌의 표지가 함께 있을 때).
+            or_(
+                CatalogValue.conditions.is_(None),
+                ~representative.term_clause(CatalogValue.conditions),
+            ),
+        )
         .group_by(CatalogValue.material_id, CatalogValue.property_key)
     )
     return {(material_id, key): count for material_id, key, count in rows}
@@ -614,6 +977,7 @@ def ashby(
                 group=group,
                 x=x_rep.value_num,
                 y=y_rep.value_num,
+                tier=max(x_rep.quality_tier, y_rep.quality_tier),
             )
         )
     return AshbyOut(
@@ -680,14 +1044,37 @@ def deck_match(
     ]
 
 
+@router.get("/deck/formats", response_model=list[DeckFormatOut])
+def deck_formats(
+    _user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> list[DeckFormatOut]:
+    """문헌 재료로 낼 수 있는 형식 — **카드 내보내기와 같은 목록**(코드판 + 해석용 물성
+    정의, 사용 중단 제외)에서 문헌이 채울 수 있는 물성만 요구하는 것.
+
+    전에는 `dyna_elastic`·`dyna_thermal` 둘이 화면과 서버에 따로 박혀 있었다. 지금은
+    판정이라 새 형식·새 정의가 저절로 따라온다. 곡선이 필요한 형식은 여기 없다 — 문헌
+    값에는 곡선이 없다(BOM 덱의 「곡선 합성」 은 따로).
+    """
+    return [
+        DeckFormatOut(
+            key=one.key,
+            label=one.label,
+            solver=deck_builder.solver_of(one),
+            extension=one.extension,
+            describe=one.describe,
+        )
+        for one in deck_builder.literature_formats(db)
+    ]
+
+
 @router.post("/deck/build", response_model=DeckBuiltOut)
 def deck_build(
     payload: DeckBuildIn,
     _user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> DeckBuiltOut:
-    """확정된 목록 → LS-DYNA 덱 한 파일. 쓰인 값마다 출처 각주가 $ 주석으로
-    들어간다. 모자란 재료는 거르지 않고 알린다."""
+    """확정된 목록 → 솔버 덱 한 파일. 문헌 값은 사내 물성 매핑을 거쳐 실리고, 쓰인 값마다
+    출처 각주가 덱 머리에 들어간다. 모자란 재료는 거르지 않고 알린다."""
     try:
         built = deck_builder.build(
             db,
@@ -697,12 +1084,14 @@ def deck_build(
         )
     except export.ExportError as refused:
         raise AppError("MNX-CATALOG-0005", str(refused), status=422) from refused
-    suffix = "" if payload.format == "dyna_elastic" else "_thermal"
-    units_key = payload.units or "si"
+    target = built.target
+    assert target is not None
+    units_key = payload.units or unit_systems.DEFAULT
     return DeckBuiltOut(
-        filename=f"matnexus_catalog{suffix}_{units_key}.k",
+        filename=f"matnexus_catalog{target.suffix}_{units_key}.{target.extension}",
         text=built.text,
         material_count=built.material_count,
+        solver=deck_builder.solver_of(target),
         skipped=[
             DeckSkippedOut(mid=one.mid, name=one.name, missing=list(one.missing))
             for one in built.skipped
@@ -734,15 +1123,28 @@ def _term_name(raw: object) -> str | None:
 def _values_out(
     rows: Sequence[Row[tuple[CatalogValue, CatalogDefinition, CatalogSource]]],
     creators: dict[uuid.UUID, str] | None = None,
+    *,
+    hide_points_of: Collection[uuid.UUID] = (),
 ) -> list[CatalogValueOut]:
     """문헌 값들을 **대표 표시까지 붙여** 낸다. 상세와 내보내기가 한 벌로 쓴다.
 
     대표 표시를 빼고 값만 내보내면, 받은 사람은 같은 물성의 값 여럿 중에서
     **아무거나 고르게 된다** — 이 카탈로그가 `representative` 를 두는 이유가
     바로 그것을 막는 것이다.
+
+    `hide_points_of` 의 벌에 든 점은 **대표를 고르는 데는 쓰고 내지는 않는다** — 대표로 뽑힌
+    점만 낸다(ADR 0072). 빼고 고르면 상세의 대표가 비교 · 덱의 대표와 갈린다. 상세는 벌마다
+    앞선 점 하나만 넘긴다(`representative.leaders`).
     """
     # 같은 물성의 후보들 중 대표를 고르고 — 진 후보는 이유와 함께 그대로 낸다.
     marks = representative.annotate([value for value, _, _ in rows])
+    if hide_points_of:
+        hidden = set(hide_points_of)
+        rows = [
+            row
+            for row in rows
+            if row[0].series_id not in hidden or marks[row[0].id].representative
+        ]
     # 무리 안에서 대표가 먼저 서도록 정렬만 바꾼다(도메인·키 차례는 유지).
     rows = sorted(
         rows,
@@ -767,6 +1169,7 @@ def _values_out(
             unit=value.unit,
             term=_term_name((value.conditions or {}).get(parameters.TERM)),
             term_unit=(value.conditions or {}).get(parameters.UNIT_OF_TERM),
+            formula_term=representative.is_term(value),
             uncertainty=value.uncertainty,
             conditions=value.conditions,
             method=value.method,
@@ -781,12 +1184,16 @@ def _values_out(
             representative=marks[value.id].representative,
             n_candidates=marks[value.id].n_candidates,
             separated_by=marks[value.id].separated_by,
+            bound=marks[value.id].bound,
             distinguishing=marks[value.id].distinguishing,
             summary=marks[value.id].summary,
             origin=contribute.origin_of(value),
+            source_missing_at=value.source_missing_at,
             created_by=(creators or {}).get(value.created_by_id)
             if value.created_by_id
             else None,
+            series_id=value.series_id,
+            source_id=value.source_id,
         )
         for value, definition, source in rows
     ]
@@ -796,6 +1203,17 @@ def _values_out(
 @router.get("/materials/{material_id}", response_model=CatalogMaterialDetailOut)
 def get_material(
     material_id: uuid.UUID,
+    source_once: bool = Query(
+        default=False,
+        description="참이면 출처를 맨 위 `sources` 에 한 번씩, 값 · 벌에는 `source_id` 만",
+    ),
+    series_brief: bool = Query(
+        default=False,
+        description=(
+            "참이면 벌 머리를 셈에 쓰는 칸만 `series_brief` 에 — 이름 · 메모 · 조건은 "
+            "`GET /catalog/materials/{id}/series` 로 쪽마다"
+        ),
+    ),
     _user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> CatalogMaterialDetailOut:
@@ -803,25 +1221,85 @@ def get_material(
 
     **후보를 숨기지 않는다.** 같은 물성에 값이 여럿이면 전부 준다 — 어느 것을
     대표로 볼지는 화면(다음 단계)이 이유와 함께 보여 준다.
+
+    **곡선 · 산점의 점은 싣지 않는다**(ADR 0072) — 대표로 뽑힌 곡선 점만 온다. 점마다
+    출처 · 조건 · 갈리는 조건을 되풀이해 실어, 점 9,105개인 재료(Ti-6Al-4V L-PBF)가
+    16 MB · 1.6 초였다(2026-10-24 실측). 점은 `GET /catalog/series/{id}/points`.
+
+    **`source_once=true` 면 출처를 한 번만 싣는다**(ADR 0073) — 출처 3종이 값 · 벌 1,200개에
+    되풀이돼 2.1 MB 의 490 KB 였다. 안 주면 지금 모양 그대로다(바깥에서 읽는 쪽이 깨지지 않게).
+
+    **`series_brief=true` 면 벌 머리를 셈에 쓰는 칸만 싣는다**(ADR 0073 후속) — 벌 555개의
+    머리가 872 KB 였고 절반이 메모 · 조건이었다. 화면은 벌을 보일 때 머리를 쪽으로 받는다.
     """
     item = db.get(CatalogMaterial, material_id)
     if item is None:
         raise NotFound("MNX-CATALOG-0001", "카탈로그에 없는 재료입니다.")
 
-    rows = db.execute(
+    series = list(
+        db.scalars(
+            select(CatalogSeries)
+            .where(CatalogSeries.material_id == item.id)
+            .order_by(CatalogSeries.created_at, CatalogSeries.id)
+        )
+    )
+    curves = [one.id for one in series if one.kind == "curve"]
+    joined = (
         select(CatalogValue, CatalogDefinition, CatalogSource)
         .join(CatalogDefinition, CatalogDefinition.key == CatalogValue.property_key)
         .outerjoin(CatalogSource, CatalogSource.id == CatalogValue.source_id)
-        .where(CatalogValue.material_id == item.id)
-        .order_by(CatalogDefinition.domain, CatalogDefinition.key, CatalogValue.mt_id)
-    ).all()
-
+    )
+    rows = list(
+        db.execute(
+            joined.outerjoin(CatalogSeries, CatalogSeries.id == CatalogValue.series_id)
+            .where(
+                CatalogValue.material_id == item.id,
+                # 낱값과 계수 묶음의 항만 — 곡선 · 산점의 점은 아래에서.
+                or_(CatalogSeries.kind.is_(None), CatalogSeries.kind == "parameter_set"),
+            )
+            .order_by(CatalogDefinition.domain, CatalogDefinition.key, CatalogValue.mt_id)
+        ).all()
+    )
+    if curves:
+        # **곡선 점은 벌마다 앞선 점 하나만 대표 후보로** — 그 점이 대표면 그것만 실린다.
+        # 순위에 드는 칸만 읽는다(점 5,051개를 ORM 으로 지으면 그것이 시간의 절반이었다).
+        # 산점의 점은 대표가 될 수 없어(ADR 0068) 아예 안 읽는다.
+        ahead = representative.leaders(
+            db.execute(
+                select(
+                    CatalogValue.id,
+                    CatalogValue.series_id,
+                    CatalogValue.property_key,
+                    CatalogValue.conditions,
+                    CatalogValue.quality_tier,
+                    CatalogValue.value_num,
+                    CatalogValue.mt_id,
+                    CatalogValue.source_missing_at,
+                    CatalogValue.scatter_point,
+                ).where(CatalogValue.series_id.in_(curves))
+            ).all(),
+            lambda one: one.series_id,
+        )
+        rows += db.execute(joined.where(CatalogValue.id.in_([one.id for one in ahead]))).all()
     creators = contribute.creator_names(
         db,
         {value.created_by_id for value, _, _ in rows if value.created_by_id}
-        | ({item.created_by_id} if item.created_by_id else set()),
+        | ({item.created_by_id} if item.created_by_id else set())
+        | {one.created_by_id for one in series if one.created_by_id},
     )
-    values = _values_out(rows, creators)
+    values = _values_out(rows, creators, hide_points_of=curves)
+    heads = _series_out(db, series, creators)
+    sources: dict[uuid.UUID, CatalogSourceOut] = {}
+    if source_once:
+        holders: list[CatalogValueOut | CatalogSeriesOut] = [*values, *heads]
+        for one in holders:
+            if one.source is not None:
+                sources.setdefault(one.source.id, one.source)
+                one.source = None
+    brief: list[CatalogSeriesBriefOut] = []
+    if series_brief:
+        brief = [CatalogSeriesBriefOut.model_validate(one.model_dump()) for one in heads]
+        heads = []
     return CatalogMaterialDetailOut(
         id=item.id,
         name=item.name,
@@ -835,8 +1313,61 @@ def get_material(
         grade=item.grade,
         attributes=item.attributes,
         origin=contribute.origin_of(item),
+        source_missing_at=item.source_missing_at,
         created_by=creators.get(item.created_by_id) if item.created_by_id else None,
         values=values,
+        series=heads,
+        series_brief=brief,
+        sources=list(sources.values()),
+    )
+
+
+#: 벌 머리 한 쪽의 상한 — 화면은 20벌씩 받는다.
+SERIES_PAGE_MAX = 100
+
+#: 쪽으로 받는 벌의 묶음 — 점이 상세에 안 실리는 곡선 · 산점, 그리고 계수 묶음.
+SERIES_KINDS = {"points": ("curve", "scatter"), "parameter_set": ("parameter_set",)}
+
+
+@router.get("/materials/{material_id}/series", response_model=Page[CatalogSeriesOut])
+def list_material_series(
+    material_id: uuid.UUID,
+    kind: str = Query(
+        default="points",
+        pattern="^(points|parameter_set)$",
+        description="`points`(곡선 · 산점) · `parameter_set`(계수 묶음)",
+    ),
+    limit: int = Query(default=20, ge=1, le=SERIES_PAGE_MAX),
+    offset: int = Query(default=0, ge=0),
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Page[CatalogSeriesOut]:
+    """이 재료의 **벌 머리를 쪽으로** — 이름 · 메모 · 조건 · 출처까지(ADR 0073 후속).
+
+    상세(`series_brief=true`)는 셈에 쓰는 칸만 싣고, 화면은 벌을 보일 때 이것을 부른다. 차례는
+    상세와 같다(넣은 차례).
+    """
+    if db.get(CatalogMaterial, material_id) is None:
+        raise NotFound("MNX-CATALOG-0001", "카탈로그에 없는 재료입니다.")
+    where = (
+        CatalogSeries.material_id == material_id,
+        CatalogSeries.kind.in_(SERIES_KINDS[kind]),
+    )
+    total = int(db.scalar(select(func.count()).select_from(CatalogSeries).where(*where)) or 0)
+    rows = list(
+        db.scalars(
+            select(CatalogSeries)
+            .where(*where)
+            .order_by(CatalogSeries.created_at, CatalogSeries.id)
+            .offset(offset)
+            .limit(limit)
+        )
+    )
+    creators = contribute.creator_names(
+        db, {one.created_by_id for one in rows if one.created_by_id}
+    )
+    return Page[CatalogSeriesOut](
+        items=_series_out(db, rows, creators), total=total, limit=limit, offset=offset
     )
 
 
@@ -862,21 +1393,75 @@ def _definition_out(db: Session, one: CatalogDefinition) -> CatalogDefinitionOut
         deprecated=one.deprecated,
         superseded_by=one.superseded_by,
         deprecation_note=one.deprecation_note,
+        is_span=spans.is_span(one.key),
     )
+
+
+@router.patch("/properties/{property_key}", response_model=CatalogDefinitionOut)
+def update_property(
+    property_key: str,
+    payload: CatalogPropertyUpdate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogDefinitionOut:
+    """물성의 **정의문**을 고친다(ADR 0050). **자료 관리자 · 시스템 관리자만** —
+    허브 키의 뜻은 사내 항목 · 다른 시스템 · AI 가 함께 읽는다. 카드 확정과 같은 「검토의 뜻이
+    있는 일」 이다(ADR 0035 D4).
+
+    고친 정의문은 배포가 안 덮는다 — 씨앗이 마지막으로 쓴 글과 달라지기 때문이다
+    (`catalog/descriptions.py`). 원본 이관도 빈 정의문으로 안 덮는다.
+    """
+    permissions.require_steward(user, code="MNX-CATALOG-0054", what="물성 정의문 고치기")
+    definition = db.scalar(
+        select(CatalogDefinition).where(CatalogDefinition.key == property_key)
+    )
+    if definition is None:
+        raise NotFound("MNX-CATALOG-0038", "없는 물성입니다.")
+    data = payload.model_dump(exclude_unset=True)
+    if "description" in data:
+        before = definition.description
+        after = (data["description"] or "").strip() or None
+        if after != before:
+            definition.description = after
+            # **허브 키의 뜻이 바뀐 일**이라 사람이 해도 남긴다 — 사전을 받아 간 쪽이
+            # 「언제부터 이 키의 뜻이 이렇게 적혔나」 를 물을 때 이 기록뿐이다.
+            audit.record(
+                db,
+                action=audit.CATALOG_PROPERTY_DESCRIBED,
+                actor=user,
+                target_table="catalog_definitions",
+                target_id=definition.id,
+                target_label=f"{definition.name} ({definition.key})",
+                changes={"description": {"before": before, "after": after}},
+            )
+    db.commit()
+    return _definition_out(db, definition)
 
 
 @router.post("/properties/{property_key}/deprecate", response_model=CatalogDefinitionOut)
 def deprecate_property(
     property_key: str,
     payload: CatalogPropertyDeprecate,
-    _user: User = Depends(require_system_admin),
+    user: User = Depends(require_system_admin),
     db: Session = Depends(get_db),
 ) -> CatalogDefinitionOut:
     """키를 **폐기한다 — 지우지 않는다.** 값·매핑이 걸렸거나 사전이 이미 나간 키를
     물리는 길이다. 새 값을 못 달고, 채우기에서 빠지고, 이름 풀기에서 뒤로 밀리며
-    후속 키를 함께 알려 준다. 사전에 `deprecated`·`superseded_by` 로 실린다."""
+    후속 키를 함께 알려 준다. 사전에 `deprecated`·`superseded_by` 로 실린다.
+
+    되돌릴 수 있어(아래 `undeprecate`) AI 가 한 것만 남긴다."""
     definition = contribute.deprecate_property(
         db, property_key, superseded_by=payload.superseded_by, note=payload.note
+    )
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_PROPERTY_DEPRECATED_BY_CLIENT,
+        actor=user,
+        target_table="catalog_definitions",
+        target_id=definition.id,
+        target_label=definition.key,
+        changes={"superseded_by": payload.superseded_by},
+        reason=payload.note,
     )
     db.commit()
     return _definition_out(db, definition)
@@ -886,7 +1471,7 @@ def deprecate_property(
 def migrate_property(
     property_key: str,
     payload: CatalogPropertyMigrateIn,
-    _user: User = Depends(require_system_admin),
+    user: User = Depends(require_system_admin),
     db: Session = Depends(get_db),
 ) -> CatalogPropertyMigrateOut:
     """폐기된 키에 걸린 값·매핑·별칭을 후속 키로 옮긴다 — **미리보기가 기본이다.**
@@ -898,6 +1483,25 @@ def migrate_property(
         db, property_key, to=payload.to, dry_run=payload.dry_run
     )
     if not payload.dry_run:
+        # **옮긴 일은 사람이 해도 남긴다** — 되돌릴 수 없고, 값이 원래 어느 키에 있었는지가
+        # 이 기록에만 남는다.
+        audit.record(
+            db,
+            action=audit.CATALOG_PROPERTY_MIGRATED,
+            actor=user,
+            target_table="catalog_definitions",
+            target_id=db.scalar(
+                select(CatalogDefinition.id).where(CatalogDefinition.key == plan.from_key)
+            ),
+            target_label=f"{plan.from_key} → {plan.to_key}",
+            changes={
+                "to": plan.to_key,
+                "values": plan.values,
+                "links": plan.links,
+                "aliases": plan.aliases,
+                "converted": plan.converted,
+            },
+        )
         db.commit()
     return CatalogPropertyMigrateOut(
         from_key=plan.from_key,
@@ -923,6 +1527,33 @@ def undeprecate_property(
     return _definition_out(db, definition)
 
 
+@router.post("/properties/preview", response_model=CatalogPropertyPreviewOut)
+def preview_property(
+    payload: CatalogPropertyCreate,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> CatalogPropertyPreviewOut:
+    """만들기 전에 **만들 때와 같은 검사**를 돌린다(2026-10-20) — 생성 코드를 그대로 돌리고
+    되돌린다.
+
+    검사를 두 벌로 두면 언젠가 어긋난다. AI 의 미리보기가 서버에 묻지 않아, 미리보기는 통과하고
+    실제 생성에서 단위로 거절되는 일이 있었다(사용자 보고).
+    """
+    try:
+        definition = contribute.create_property(db, payload, user)
+        return CatalogPropertyPreviewOut(
+            key=definition.key,
+            name=definition.name,
+            domain=definition.domain,
+            si_unit=definition.si_unit,
+            scale=bool(definition.si_unit)
+            and units.canonical(definition.si_unit or "") is None,
+            symbol=definition.symbol,
+        )
+    finally:
+        db.rollback()
+
+
 @router.post("/properties", response_model=CatalogDefinitionOut, status_code=201)
 def create_property(
     payload: CatalogPropertyCreate,
@@ -935,6 +1566,15 @@ def create_property(
     못 바꾼다. 이름·별칭이 같은 물성이 이미 있으면 그 키를 알려 주고 거절한다(409).
     """
     definition = contribute.create_property(db, payload, user)
+    db.flush()
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_PROPERTY_CREATED_BY_CLIENT,
+        actor=user,
+        target_table="catalog_definitions",
+        target_id=definition.id,
+        target_label=definition.key,
+    )
     db.commit()
     return _definition_out(db, definition)
 
@@ -962,10 +1602,57 @@ def create_catalog_material(
     같은 이름이 이미 있으면 그 id 를 알려 주고 거절한다(409) — 값은 그 재료에 더한다.
     """
     material = contribute.create_material(db, payload, user)
+    db.flush()
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_MATERIAL_CREATED_BY_CLIENT,
+        actor=user,
+        target_table="catalog_materials",
+        target_id=material.id,
+        target_label=material.name,
+    )
     db.commit()
     db.refresh(material)  # commit 이 속성을 비운다 — __dict__ 로 읽으려면 다시 채워야 한다
     return CatalogMaterialOut.model_validate(
         {**material.__dict__, "value_count": 0, "origin": "local"}, from_attributes=False
+    )
+
+
+@router.post("/materials/preview", response_model=CatalogMaterialPreviewOut)
+def preview_catalog_material(
+    payload: CatalogMaterialCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogMaterialPreviewOut:
+    """재료를 만들기 전에 **만들 때와 같은 검사**를 돌리고 되돌린다(ADR 0068). 이름 낱말이
+    겹치는 기존 재료를 함께 준다 — 운영에서 잘못 만든 재료는 MCP 로 못 지운다."""
+    similar = contribute.similar_materials(db, payload.name)
+    try:
+        material = contribute.create_material(db, payload, user)
+        out = CatalogMaterialPreviewOut(
+            name=material.name,
+            category=material.category,
+            attributes=material.attributes,
+            similar=[_material_brief(one) for one in similar],
+        )
+    finally:
+        db.rollback()
+    return out
+
+
+def _material_brief(row: CatalogMaterial) -> CatalogMaterialOut:
+    return CatalogMaterialOut(
+        id=row.id,
+        name=row.name,
+        material_code=row.material_code,
+        category=row.category,
+        origin=contribute.origin_of(row),
+        subsystem=row.subsystem,
+        role=row.role,
+        manufacturer=row.manufacturer,
+        material_class=row.material_class,
+        grade=row.grade,
+        source_missing_at=row.source_missing_at,
     )
 
 
@@ -979,6 +1666,43 @@ def delete_catalog_material(
     contribute.delete_material(db, material_id, user)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/materials/{material_id}/values/preview", response_model=CatalogValuePreviewOut)
+def preview_catalog_value(
+    material_id: uuid.UUID,
+    payload: CatalogValueCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogValuePreviewOut:
+    """넣기 전에 **넣을 때와 같은 검사**를 돌린다(2026-10-20) — 단위 환산 · 눈금 일치 · 출처 ·
+    등급. 넣는 코드를 그대로 돌리고 되돌린다(두 벌이면 어긋난다)."""
+    try:
+        row, converted = contribute.create_value(db, material_id, payload, user)
+        definition = db.scalar(
+            select(CatalogDefinition).where(CatalogDefinition.key == row.property_key)
+        )
+        return CatalogValuePreviewOut(
+            property_key=row.property_key,
+            property_name=definition.name if definition else row.property_key,
+            value_num=row.value_num,
+            value_text=row.value_text,
+            unit=row.unit,
+            uncertainty=row.uncertainty,
+            converted=converted,
+            warnings=_value_warnings(db, row.property_key, payload),
+        )
+    finally:
+        db.rollback()
+
+
+def _value_warnings(
+    db: Session, property_key: str, payload: CatalogValueCreate
+) -> list[CatalogBatchWarningOut]:
+    """적은 조건 칸 가운데 목록 밖의 이름 — 반입 묶음과 같은 판정(ADR 0071)."""
+    return batches.condition_warnings(
+        db, [(property_key, [property_key], payload.conditions or {})]
+    )
 
 
 @router.post(
@@ -996,6 +1720,19 @@ def create_catalog_value(
     computed·estimated 는 tier 4 여야 하고, tier 4 는 가정값 표지가 붙는다.
     """
     row, converted = contribute.create_value(db, material_id, payload, user)
+    db.flush()
+    warnings = _value_warnings(db, row.property_key, payload)
+    # **AI 가 넣은 문헌 값은 남긴다.** 출처가 붙어도 「그 출처에 정말 그 값이 있나」 는 사람이
+    # 확인할 일이고, 그 확인이 필요한 값을 여기서 고른다(등록자 칸은 토큰 주인이다).
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_VALUE_ADDED_BY_CLIENT,
+        actor=user,
+        target_table="catalog_values",
+        target_id=row.id,
+        target_label=_value_label(db, row),
+        changes={"tier": row.quality_tier, "method": row.method},
+    )
     db.commit()
     got = db.execute(
         select(CatalogValue, CatalogDefinition, CatalogSource)
@@ -1004,7 +1741,9 @@ def create_catalog_value(
         .where(CatalogValue.id == row.id)
     ).all()
     creators = contribute.creator_names(db, {user.id})
-    return CatalogValueCreatedOut(value=_values_out(got, creators)[0], converted=converted)
+    return CatalogValueCreatedOut(
+        value=_values_out(got, creators)[0], converted=converted, warnings=warnings
+    )
 
 
 @router.delete("/values/{value_id}", status_code=204)
@@ -1013,10 +1752,374 @@ def delete_catalog_value(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    """직접 넣은 값만(넣은 사람·관리자). 이관해 온 값은 원본이 정본이다."""
+    """직접 넣은 값만(넣은 사람·관리자). 이관해 온 값은 원본이 정본이다.
+
+    **지운 일은 사람이 해도 남긴다** — 되살릴 수 없고, 그 값이 이미 덱에 실렸을 수 있다.
+    이름은 지우기 전에 읽어 둔다(지우고 나면 무엇이었는지 알 길이 없다)."""
+    row = db.get(CatalogValue, value_id)
+    label = _value_label(db, row) if row is not None else str(value_id)
+    before: dict[str, Any] = {}
+    if row is not None:
+        before = {
+            "value": row.value_num if row.value_num is not None else row.value_text,
+            "unit": row.unit,
+        }
     contribute.delete_value(db, value_id, user)
+    audit.record(
+        db,
+        action=audit.CATALOG_VALUE_DELETED,
+        actor=user,
+        target_table="catalog_values",
+        target_id=value_id,
+        target_label=label,
+        changes=before,
+    )
     db.commit()
     return Response(status_code=204)
+
+
+# --- 이어진 값 한 벌 (ADR 0067) -------------------------------------------------
+
+
+def _series_out(
+    db: Session, rows: Sequence[CatalogSeries], creators: dict[uuid.UUID, str] | None = None
+) -> list[CatalogSeriesOut]:
+    """묶음 머리들 — 열의 이름 · 단위와 열마다 점 수 · 값 범위, 축 범위까지.
+
+    점은 상세에 안 실리므로(ADR 0072) 요약 화면이 쓸 수 · 범위를 여기서 센다.
+    """
+    if not rows:
+        return []
+    keys = {key for row in rows for key in row.columns or []}
+    definitions = {
+        one.key: one
+        for one in db.scalars(select(CatalogDefinition).where(CatalogDefinition.key.in_(keys)))
+    }
+    sources = {
+        one.id: one
+        for one in db.scalars(
+            select(CatalogSource).where(
+                CatalogSource.id.in_({row.source_id for row in rows if row.source_id})
+            )
+        )
+    }
+    batches = {
+        one.id: one.key
+        for one in db.scalars(
+            select(CatalogBatch).where(
+                CatalogBatch.id.in_({row.batch_id for row in rows if row.batch_id})
+            )
+        )
+    }
+    # 축 값은 점의 조건 칸에 있고 칸 이름(x_key)은 벌마다 다르다 — 벌을 이어 그 칸을 읽는다.
+    # 숫자가 아닌 축 값은 NULL 로 — 캐스트가 터지지 않게 `CASE` 로 먼저 본다.
+    x = case(
+        (
+            func.jsonb_typeof(CatalogValue.conditions.op("->")(CatalogSeries.x_key))
+            == "number",
+            cast(CatalogValue.conditions.op("->>")(CatalogSeries.x_key), Float),
+        ),
+        else_=None,
+    )
+    #: 벌 → 열 → (점 수, 값 최소, 값 최대, 축 최소, 축 최대)
+    stats: dict[uuid.UUID, dict[str, tuple[int, Any, Any, Any, Any]]] = {}
+    for series_id, key, count, low, high, x_low, x_high in db.execute(
+        select(
+            CatalogValue.series_id,
+            CatalogValue.property_key,
+            func.count(),
+            func.min(CatalogValue.value_num),
+            func.max(CatalogValue.value_num),
+            func.min(x),
+            func.max(x),
+        )
+        .join(CatalogSeries, CatalogSeries.id == CatalogValue.series_id)
+        .where(CatalogValue.series_id.in_([row.id for row in rows]))
+        .group_by(CatalogValue.series_id, CatalogValue.property_key)
+    ).all():
+        stats.setdefault(series_id, {})[key] = (int(count), low, high, x_low, x_high)
+    out: list[CatalogSeriesOut] = []
+    for row in rows:
+        source = sources.get(row.source_id) if row.source_id else None
+        mine = stats.get(row.id, {})
+        x_lows = [one[3] for one in mine.values() if one[3] is not None]
+        x_highs = [one[4] for one in mine.values() if one[4] is not None]
+        columns = []
+        for key in row.columns or []:
+            definition = definitions.get(key)
+            count, low, high, _, _ = mine.get(key, (0, None, None, None, None))
+            columns.append(
+                CatalogSeriesColumnOut(
+                    property_key=key,
+                    property_name=definition.name if definition else key,
+                    unit=definition.si_unit if definition else None,
+                    domain=definition.domain if definition else None,
+                    symbol=definition.symbol if definition else None,
+                    count=count,
+                    low=low,
+                    high=high,
+                )
+            )
+        out.append(
+            CatalogSeriesOut(
+                id=row.id,
+                kind=row.kind,
+                label=row.label,
+                x_key=row.x_key,
+                x_unit=contribute.X_AXIS_UNITS.get(row.x_key or ""),
+                x_min=min(x_lows) if x_lows else None,
+                x_max=max(x_highs) if x_highs else None,
+                columns=columns,
+                model=row.model,
+                point_count=sum(one[0] for one in mine.values()),
+                conditions=row.conditions,
+                method=row.method,
+                quality_tier=row.quality_tier,
+                source=(
+                    CatalogSourceOut.model_validate(source, from_attributes=True)
+                    if source is not None
+                    else None
+                ),
+                source_detail=row.source_detail,
+                notes=row.notes,
+                created_by=(creators or {}).get(row.created_by_id)
+                if row.created_by_id
+                else None,
+                created_at=row.created_at,
+                batch_key=batches.get(row.batch_id) if row.batch_id else None,
+                source_id=row.source_id,
+            )
+        )
+    return out
+
+
+def _series_made_out(
+    db: Session, made: contribute.SeriesMade, user: User
+) -> CatalogSeriesCreatedOut:
+    series = made.series
+    if series.created_at is None:  # 미리보기 — 아직 DB 시각이 없다
+        series.created_at = datetime.now(UTC)
+    creators = contribute.creator_names(db, {user.id})
+    return CatalogSeriesCreatedOut(
+        series=_series_out(db, [series], creators)[0],
+        points=[_point_out(point, series.x_key) for point in made.points],
+        converted=made.converted,
+        # 공통 조건만 본다 — 줄 조건(런아웃 · 시편)은 정해진 칸만 받는다(`ROW_CONDITIONS`).
+        warnings=batches.condition_warnings(
+            db, [(series.label, list(series.columns or []), series.conditions or {})]
+        ),
+    )
+
+
+def _point_out(point: CatalogValue, x_key: str | None) -> CatalogSeriesPointOut:
+    conditions = point.conditions or {}
+    row = {key: conditions[key] for key in contribute.ROW_CONDITIONS if key in conditions}
+    return CatalogSeriesPointOut(
+        property_key=point.property_key,
+        value=float(point.value_num or 0.0),
+        unit=point.unit,
+        x=_number(conditions.get(x_key or "")),
+        term=conditions.get(parameters.TERM),
+        term_unit=conditions.get(parameters.UNIT_OF_TERM),
+        row_conditions=row or None,
+    )
+
+
+def _number(raw: Any) -> float | None:
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        return float(raw)
+    return None
+
+
+@router.post("/materials/{material_id}/series/preview", response_model=CatalogSeriesCreatedOut)
+def preview_catalog_series(
+    material_id: uuid.UUID,
+    payload: CatalogSeriesCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogSeriesCreatedOut:
+    """넣기 전에 **넣을 때와 같은 검사**를 돌린다 — 넣는 코드를 그대로 돌리고 되돌린다."""
+    try:
+        made = contribute.create_series(db, material_id, payload, user)
+        return _series_made_out(db, made, user)
+    finally:
+        db.rollback()
+
+
+@router.post(
+    "/materials/{material_id}/series", response_model=CatalogSeriesCreatedOut, status_code=201
+)
+def create_catalog_series(
+    material_id: uuid.UUID,
+    payload: CatalogSeriesCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogSeriesCreatedOut:
+    """**이어진 값 한 벌**을 넣는다(ADR 0067) — 곡선 · 표(축 하나 + 물성 열) 또는 계수 묶음.
+
+    점마다 문헌 값 한 줄이 생기고 묶음 칸으로 머리에 이어진다 — 값 검색 · 물성 지도 · 사내
+    재료 반영 · 덱은 그 점을 낱값처럼 읽는다. 출처 · 등급 · 방법은 벌 전체가 하나다.
+    """
+    made = contribute.create_series(db, material_id, payload, user)
+    material = db.get(CatalogMaterial, material_id)
+    audit.record_by_client(
+        db,
+        action=audit.CATALOG_SERIES_ADDED_BY_CLIENT,
+        actor=user,
+        target_table="catalog_series",
+        target_id=made.series.id,
+        target_label=f"{material.name if material else material_id} · {made.series.label}",
+        changes={
+            "kind": made.series.kind,
+            "points": len(made.points),
+            "tier": made.series.quality_tier,
+            "method": made.series.method,
+        },
+    )
+    db.commit()
+    if made.series.kind == "parameter_set":
+        # 「이 키가 계수 묶음형인가」 는 프로세스 캐시다 — 새 키가 처음 묶음이 됐을 수 있다.
+        parameters.forget()
+    db.refresh(made.series)
+    return _series_made_out(db, made, user)
+
+
+@router.get("/series/{series_id}/points", response_model=CatalogSeriesPointsOut)
+def catalog_series_points(
+    series_id: uuid.UUID,
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogSeriesPointsOut:
+    """벌 하나의 점 — 머리와 함께, 축 차례로(ADR 0072).
+
+    재료 상세는 점을 싣지 않는다. 화면은 그 벌을 펼칠 때 이것을 부른다. 점마다 출처 · 등급 ·
+    방법을 되풀이하지 않는다 — 벌 전체가 하나다.
+    """
+    series = db.get(CatalogSeries, series_id)
+    if series is None:
+        raise NotFound("MNX-CATALOG-0071", "없는 묶음입니다.")
+    points = list(
+        db.scalars(
+            select(CatalogValue)
+            .where(CatalogValue.series_id == series.id)
+            .order_by(
+                CatalogValue.property_key,
+                CatalogValue.conditions[parameters.TERM].astext,
+                CatalogValue.id,
+            )
+        )
+    )
+    shaped = sorted(
+        (_point_out(point, series.x_key) for point in points),
+        key=lambda one: (one.x is None, one.x if one.x is not None else 0.0),
+    )
+    creators = contribute.creator_names(
+        db, {series.created_by_id} if series.created_by_id else set()
+    )
+    return CatalogSeriesPointsOut(series=_series_out(db, [series], creators)[0], points=shaped)
+
+
+@router.delete("/series/{series_id}", status_code=204)
+def delete_catalog_series(
+    series_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """벌을 점과 함께 지운다 — 넣은 사람 · 관리자만. **사람이 해도 남긴다**(값 지우기와
+    같다)."""
+    series = db.get(CatalogSeries, series_id)
+    material = db.get(CatalogMaterial, series.material_id) if series is not None else None
+    label = (
+        f"{material.name if material else ''} · {series.label}"
+        if series is not None
+        else str(series_id)
+    )
+    removed = contribute.delete_series(db, series_id, user)
+    audit.record(
+        db,
+        action=audit.CATALOG_SERIES_DELETED,
+        actor=user,
+        target_table="catalog_series",
+        target_id=series_id,
+        target_label=label,
+        changes={"kind": removed.kind, "columns": list(removed.columns or [])},
+    )
+    db.commit()
+    if removed.kind == "parameter_set":
+        parameters.forget()
+    return Response(status_code=204)
+
+
+# --- 반입 묶음 (ADR 0068) ---------------------------------------------------------
+
+
+@router.get("/condition-fields", response_model=list[CatalogConditionFieldOut])
+def list_condition_fields(
+    _user: User = Depends(current_user),
+) -> list[CatalogConditionFieldOut]:
+    """**문헌 조건 칸 목록** — 낱값 · 반입 묶음의 조건에 쓰는 이름(ADR 0071).
+
+    정의의 조건축 밖이어도 이 이름이면 반입 미리보기가 경고하지 않는다. 같은 뜻을 같은 이름으로
+    적어야 검색 · 비교에서 서로를 찾는다.
+    """
+    return [CatalogConditionFieldOut(**one) for one in local_definitions.condition_fields()]
+
+
+@router.post("/batches/import", response_model=CatalogBatchImportOut)
+def import_catalog_batch(
+    payload: CatalogBatchBundleIn,
+    dry_run: bool = Query(
+        default=True, description="기본은 미리보기 — 아무것도 남기지 않는다"
+    ),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogBatchImportOut:
+    """**묶음 파일 하나를 한 번에 들인다**(자료 관리자) — 전부 되거나 전부 안 된다.
+
+    같은 외부 키 · 같은 내용이면 그대로 두고(`existing`), 내용이 다르면 문제로 낸다. 적용에서
+    문제가 하나라도 있으면 422 와 함께 보고서(`details`)를 돌려주고 아무것도 적지 않는다.
+    감사는 `batches.import_bundle` 이 남긴다.
+    """
+    return batches.import_bundle(db, payload, user, dry_run=dry_run)
+
+
+@router.get("/batches", response_model=list[CatalogBatchOut])
+def list_catalog_batches(
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[CatalogBatchOut]:
+    """반입 묶음 목록 — 최근 것부터. 줄 수 · 라이선스 · 사내가 받아 간 값 수."""
+    return batches.list_batches(db)
+
+
+@router.get("/batches/{key:path}", response_model=CatalogBatchOut)
+def get_catalog_batch(
+    key: str,
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogBatchOut:
+    return batches.summary(db, batches.batch_or_404(db, key))
+
+
+@router.delete("/batches/{key:path}", response_model=CatalogBatchDeleteOut)
+def delete_catalog_batch(
+    key: str,
+    dry_run: bool = Query(default=True, description="기본은 미리보기 — 지울 수만 센다"),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CatalogBatchDeleteOut:
+    """묶음째 지운다(자료 관리자). 사내가 받아 간 값 · 사내와 이은 재료가 있으면 막는다(409).
+    감사는 `batches.delete_batch` 가 남긴다."""
+    return batches.delete_batch(db, key, user, dry_run=dry_run)
+
+
+def _value_label(db: Session, row: CatalogValue) -> str:
+    """감사에 적을 이름 — `SUS304 · mechanical.yield_strength = 205 MPa`."""
+    material = db.get(CatalogMaterial, row.material_id)
+    name = material.name if material else str(row.material_id)
+    shown = row.value_num if row.value_num is not None else (row.value_text or "")
+    unit = f" {row.unit}" if row.unit else ""
+    return f"{name} · {row.property_key} = {shown}{unit}"
 
 
 # --- 물성 이름 사전 -----------------------------------------------------------
@@ -1230,12 +2333,18 @@ def add_property_alias(
 @router.delete("/properties/aliases/{alias_id}", status_code=204)
 def remove_property_alias(
     alias_id: uuid.UUID,
-    _user: User = Depends(current_user),
+    user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> None:
+    """별칭 하나를 지운다 — **넣은 사람과 관리자만**(ADR 0035, 문헌 직접 입력과 같은 규칙).
+
+    전에는 로그인한 누구나 지울 수 있었다. 별칭은 「항복응력」 을 어느 물성으로 읽을지를
+    정하므로, 남이 지우면 그 사람의 질문이 조용히 다른 물성에 답하게 된다.
+    """
     row = db.get(PropertyAlias, alias_id)
     if row is None:
         raise NotFound("MNX-CATALOG-0023", "그 별칭을 찾을 수 없습니다.")
+    contribute.require_contributor(row.created_by_id, user)
     db.delete(row)
     db.commit()
 
@@ -1298,6 +2407,7 @@ def property_dictionary(
                 si_unit=one.si_unit,
                 symbol=one.symbol,
                 test_standard=one.test_standard,
+                description=one.description,
                 aliases=aliases.get(one.key, []),
                 internal_items=items.get(one.key, []),
                 measured_keys=sorted({scalar for _p, scalar in registry.measured_by(one.key)}),
@@ -1388,6 +2498,8 @@ def property_mapping(
             si_unit=one.si_unit,
             symbol=one.symbol,
             test_standard=one.test_standard,
+            description=one.description,
+            is_span=spans.is_span(one.key),
             value_count=counts.get(one.key, 0),
             links=links_by_key.get(one.key, []),
             measured=[
@@ -1481,7 +2593,8 @@ def add_property_link(
     if term is None:
         raise NotFound(
             "MNX-CATALOG-0025",
-            f"'{payload.item}' 이(가) 사내 물성 항목에 없습니다. 기준정보에서 먼저 만드세요.",
+            f"'{payload.item}' 이(가) 사내 물성 항목에 없습니다. 「온톨로지 편집」 에서 먼저 "
+            "만드세요.",
         )
     definition = db.scalar(
         select(CatalogDefinition).where(CatalogDefinition.key == payload.property_key)
@@ -1527,6 +2640,18 @@ def add_property_link(
             created_by_id=user.id,
         )
         db.add(found)
+        db.flush()
+        # **AI 가 이은 것은 남긴다**(2026-09-30). 연결 하나가 모든 재료의 값 찾기 · 카드
+        # 채우기 · 다른 시스템의 매핑에 한꺼번에 먹는다.
+        audit.record_by_client(
+            db,
+            action=audit.PROPERTY_LINKED_BY_CLIENT,
+            actor=user,
+            target_table="property_links",
+            target_id=found.id,
+            target_label=f"{term.value} ↔ {payload.property_key}",
+            changes={"kind": payload.kind, "scale": scale},
+        )
         db.commit()
         db.refresh(found)
     return _link_out(found, term.value)
@@ -1537,33 +2662,15 @@ def _check_same_dimension(
 ) -> None:
     """**차원이 다르면 「같은 것」 으로 못 잇는다.**
 
-    이 매핑은 채우기의 정본이고, 채우기는 SI 값을 환산 없이 옮긴다. 열전도율을 「비열」
-    에 이어 두면 W/(m·K) 숫자가 J/(kg·K) 자리에 조용히 들어간다 — 숫자는 그럴듯하다.
-    표가 모르는 눈금(HV)은 무차원·눈금 항목(경도)에만 간다.
+    규칙 자체는 `catalog/links.py` 에 있다 — 씨앗(기본 연결)이 같은 것을 써야 하고,
+    두 벌이면 씨앗이 심은 것을 화면이 거절하는 상태가 생긴다. 여기서는 그 판정을
+    사람에게 보여 줄 오류로 바꾼다.
     """
     if kind != "same_as":
         return
-    dimension = str((term.attributes or {}).get("dimension") or "dimensionless")
-    has_scales = bool(str((term.attributes or {}).get("scales") or "").strip())
-    symbol = definition.si_unit or ""
-    found = units.canonical(symbol) if symbol else None
-    if found is None:
-        if has_scales:
-            return
-        raise AppError(
-            "MNX-CATALOG-0029",
-            f"'{definition.name}' 의 단위 '{symbol or '(없음)'}' 는 표가 모르는 단위라 "
-            f"눈금 있는 항목에만 이을 수 있습니다 — '{term.value}' 은 눈금이 없습니다.",
-            status=422,
-        )
-    if not units.same_dimension(units.unit_of(found).dimension, dimension):
-        raise AppError(
-            "MNX-CATALOG-0029",
-            f"'{definition.name}' 은 {units.unit_of(found).dimension} 인데 '{term.value}' 은 "
-            f"{dimension} 입니다 — 차원이 달라 같은 것으로 이을 수 없습니다. 담으면 숫자가 "
-            "다른 단위 자리에 그대로 들어갑니다.",
-            status=422,
-        )
+    why = links.dimension_conflict(definition, term)
+    if why is not None:
+        raise AppError("MNX-CATALOG-0029", why, status=422)
 
 
 @router.delete("/properties/links/{link_id}", status_code=204)
@@ -1708,6 +2815,8 @@ def search_by_property(
         near=near,
         convert=not grouped and not raw_scale,
     )
+    # 「근처」 로 물었으면 **가까운 순**이다 — 창의 아래쪽부터 주면 근처를 못 본다(`rank`).
+    center = (low + high) / 2 if near is not None else None
 
     cond: property_search.ConditionFilter | None = None
     if condition is not None:
@@ -1739,6 +2848,8 @@ def search_by_property(
             )
 
     hits: list[property_search.Hit] = []
+    #: 세계마다 자른 수 — 어느 하나라도 `limit` 에 닿았으면 더 있을 수 있다.
+    parts: list[int] = []
     notes: list[str] = []
     if cond is not None:
         std = cond.standard
@@ -1758,7 +2869,7 @@ def search_by_property(
             )
         )
     if scope in ("all", "catalog") and (wanted_worlds is None or "catalog" in wanted_worlds):
-        hits += property_search.catalog_hits(
+        part = property_search.catalog_hits(
             db,
             property_key=chosen.key,
             low=low,
@@ -1768,15 +2879,18 @@ def search_by_property(
             term=term,
             convert=not grouped and not raw_scale,
             condition=cond,
+            center=center,
             min_tier=min_tier,
         )
+        hits += part
+        parts.append(len(part))
     if scope in ("all", "internal") and grouped:
         # 파라미터 집합은 아직 사내로 받아 가는 길이 열리지 않았다(ADR 0029 2단계).
         notes.append("사내 재료는 안 봤습니다 — 모델 파라미터는 아직 채택 경로가 없습니다.")
     elif scope in ("all", "internal"):
         # **시험으로 잰 값이 먼저다.** 셋 중 제일 믿을 만한 값인데 전에는 이것만 빠졌다.
         if chosen.measured and (wanted_worlds is None or "measured" in wanted_worlds):
-            hits += property_search.measured_hits(
+            part = property_search.measured_hits(
                 db,
                 scalar_keys=chosen.measured,
                 low=low,
@@ -1787,10 +2901,39 @@ def search_by_property(
                 convert=not raw_scale,
                 condition=cond,
                 min_tier=min_tier,
+                center=center,
             )
+            hits += part
+            parts.append(len(part))
+            # **묶음 결과도 잰 값이다**(Cowper-Symonds · Basquin · Prony …, 2026-10-08). 시험
+            # 조건으로 거르면 안 본다 — 묶음에는 시험 한 건의 조건이 없다.
+            part = property_search.group_hits(
+                db,
+                scalar_keys=chosen.measured,
+                low=low,
+                high=high,
+                unit=unit,
+                limit=limit,
+                visible=visible_material_ids(db, user),
+                convert=not raw_scale,
+                condition=cond,
+                min_tier=min_tier,
+                center=center,
+            )
+            hits += part
+            parts.append(len(part))
+            grouped_scalars = {
+                scalar
+                for plugin, scalar in registry.measured_by(chosen.key)
+                if registry.get(plugin).kind == "grouping"
+            }
+            if cond is not None and grouped_scalars & set(chosen.measured):
+                notes.append(
+                    "묶음 결과(여러 시험을 묶어 맞춘 값)는 시험 조건이 없어 안 봤습니다."
+                )
         if chosen.item_filters and (wanted_worlds is None or "internal" in wanted_worlds):
             for item, scale in chosen.item_filters:
-                hits += property_search.internal_hits(
+                part = property_search.internal_hits(
                     db,
                     item=item,
                     low=low,
@@ -1802,7 +2945,10 @@ def search_by_property(
                     convert=not raw_scale,
                     condition=cond,
                     min_tier=min_tier,
+                    center=center,
                 )
+                hits += part
+                parts.append(len(part))
         else:
             # **못 찾은 게 아니라 이어져 있지 않은 것이다.** 그 차이를 말한다.
             notes.append(
@@ -1810,13 +2956,14 @@ def search_by_property(
                 "이어져 있지 않습니다(물성 매핑에서 이을 수 있습니다)."
             )
 
-    hits.sort(key=lambda one: one.value_si)
+    hits.sort(key=property_search.rank(center))
     return PropertySearchOut(
         query=q,
         resolved=PropertyCandidateOut(**property_names.describe([chosen])["candidates"][0]),
         unit=unit,
         range_si=[low, high],
         total=len(hits),
+        truncated=any(one >= limit for one in parts),
         hits=[
             PropertyHitOut(
                 world=one.world,
@@ -1835,10 +2982,51 @@ def search_by_property(
                     else one.spread_si
                 ),
                 method=one.method,
+                low=one.low_shown,
+                high=one.high_shown,
+                series=one.series_label,
             )
             for one in hits[:limit]
         ],
         notes=notes,
+    )
+
+
+@router.get(
+    "/materials/{material_id}/synthetic-curve", response_model=SyntheticCurvePreviewOut
+)
+def synthetic_curve_preview(
+    material_id: uuid.UUID,
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> SyntheticCurvePreviewOut:
+    """문헌 스칼라로 지은 σ-ε 곡선 — **덱의 「곡선 합성」 과 같은 계산**(2026-10-03).
+
+    문헌에는 곡선이 없다. 덱은 스칼라(E · 항복 · 인장 · 연신율)로 곡선을 지어 *MAT_024 에
+    싣는데, 덱 파일을 열기 전에는 어떤 곡선인지 볼 길이 없었다. 지어 보고 못 지으면 그
+    이유를 200 으로 돌려준다 — 못 짓는 것은 오류가 아니라 이 재료의 사실이다.
+    """
+    material = db.get(CatalogMaterial, material_id)
+    if material is None:
+        raise NotFound("MNX-CATALOG-0001", "카탈로그에 없는 재료입니다.")
+    made = deck_builder.synthetic_preview(db, material)
+    if isinstance(made, str):
+        return SyntheticCurvePreviewOut(ok=False, why=made)
+    curve = made.curve
+    return SyntheticCurvePreviewOut(
+        ok=True,
+        model=curve.model,
+        note=curve.note,
+        inconsistent=curve.inconsistent,
+        youngs_modulus=made.youngs_modulus,
+        strain=list(curve.strain),
+        stress=list(curve.stress_pa),
+        table_points=len(curve.table_rows),
+        inputs=[
+            SyntheticInputOut(item=item, value_si=value, reference=reference, si_unit=unit)
+            for item, value, reference, unit in made.inputs
+        ],
+        notes=made.notes,
     )
 
 
@@ -1882,3 +3070,140 @@ def catalog_parameter_sets(
                 )
             )
     return made
+
+
+# ── 허용치 조회 (2026-11-17, `criteria`) ─────────────────────────────────────
+
+
+@router.get("/criteria/modes", response_model=CriteriaModesOut)
+def criteria_modes(
+    _: User = Depends(current_user), db: Session = Depends(get_db)
+) -> CriteriaModesOut:
+    """허용치로 읽는 물성과 고장모드 · 지표 · 하중 — `GET /catalog/criteria` 의 거르개 어휘."""
+    names = dict(
+        db.execute(
+            select(CatalogDefinition.key, CatalogDefinition.name).where(
+                CatalogDefinition.key.in_(list(criteria.MODES))
+            )
+        )
+        .tuples()
+        .all()
+    )
+    return CriteriaModesOut(
+        failure_modes=criteria.FAILURE_MODES,
+        metrics=criteria.METRICS,
+        properties=[
+            CriteriaModeOut(
+                property_key=key,
+                property=names.get(key),
+                failure_mode=mode.failure_mode,
+                failure_mode_label=criteria.FAILURE_MODES[mode.failure_mode],
+                metric=mode.metric,
+                metric_label=criteria.METRICS[mode.metric],
+                loading=mode.loading,
+            )
+            for key, mode in criteria.MODES.items()
+        ],
+    )
+
+
+@router.get("/criteria", response_model=CriteriaOut)
+def get_criteria(
+    catalog_material_id: list[uuid.UUID] = Query(default=[]),
+    material_id: uuid.UUID | None = Query(
+        default=None, description="사내 재료 — 이어진 문헌 재료로 푼다."
+    ),
+    q: str | None = Query(
+        default=None, description="문헌 재료 이름 · 분류(목록과 같은 검색)."
+    ),
+    failure_mode: str | None = Query(default=None),
+    metric: str | None = Query(default=None),
+    property_key: list[str] = Query(default=[]),
+    test_method: str | None = Query(default=None, description="시험규격 · 방법의 글자(포함)."),
+    max_tier: int | None = Query(default=None, ge=1, le=4),
+    limit: int = Query(default=200, ge=1),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CriteriaOut:
+    """**허용치** — 문헌 값을 재질 · 고장모드 · 지표 · 시험법으로 묶어 대표 · 하한 · 상한으로.
+
+    한 줄은 한 재료 · 한 물성 · 한 조건(범위 표지를 뺀 조건)이다. 하한 · 상한은 이관이 두 줄로
+    나눈 범위의 끝이고 (`value_bounds`), 대표는 범위의 끝이 아닌 값 중 대표값 순위가 가장 앞선
+    것이다. tier 4 도 뺀다고 하지 않으면 싣는다 — 줄마다 등급 · 출처 · 주의가 붙는다.
+    """
+    if failure_mode is not None and failure_mode not in criteria.FAILURE_MODES:
+        raise AppError(
+            "MNX-CATALOG-0080",
+            f"모르는 고장모드입니다: {failure_mode} — "
+            f"있는 것: {', '.join(criteria.FAILURE_MODES)}",
+            status=422,
+        )
+    if metric is not None and metric not in criteria.METRICS:
+        raise AppError(
+            "MNX-CATALOG-0080",
+            f"모르는 지표입니다: {metric} — 있는 것: {', '.join(criteria.METRICS)}",
+            status=422,
+        )
+    unknown = [key for key in property_key if key not in criteria.MODES]
+    if unknown:
+        raise AppError(
+            "MNX-CATALOG-0080",
+            f"허용치로 읽지 않는 물성입니다: {', '.join(unknown)} — "
+            "GET /catalog/criteria/modes",
+            status=422,
+        )
+    notes: list[str] = []
+    ids = list(dict.fromkeys(catalog_material_id))
+    if material_id is not None:
+        own = _my_material(db, user, material_id)
+        linked = db.scalar(
+            select(CatalogLink.catalog_material_id).where(CatalogLink.material_id == own.id)
+        )
+        if linked is None:
+            notes.append(
+                f"사내 재료 {own.record_name} 에 이어진 문헌 재료가 없습니다 — "
+                "문헌 재료를 먼저 "
+                "연결하거나 catalog_material_id · q 로 주세요."
+            )
+        else:
+            ids.append(linked)
+    if q:
+        found = db.scalars(
+            select(CatalogMaterial.id)
+            .where(*_catalog_filters(q, None, None))
+            .order_by(CatalogMaterial.name)
+            .limit(criteria.MAX_MATERIALS + 1)
+        ).all()
+        if len(found) > criteria.MAX_MATERIALS:
+            notes.append(
+                f"「{q}」 에 걸린 문헌 재료가 {criteria.MAX_MATERIALS}개를 넘어 앞의 "
+                f"{criteria.MAX_MATERIALS}개만 봤습니다 — 좁혀 주세요."
+            )
+        ids.extend(found[: criteria.MAX_MATERIALS])
+    ids = list(dict.fromkeys(ids))[: criteria.MAX_MATERIALS]
+    if not ids and not notes:
+        raise AppError(
+            "MNX-CATALOG-0081",
+            "재질을 주세요 — catalog_material_id · material_id(사내) · q(이름) 중 하나.",
+            status=422,
+        )
+    rows, total = criteria.collect(
+        db,
+        ids,
+        failure_mode=failure_mode,
+        metric=metric,
+        property_keys=property_key or None,
+        test_method=test_method,
+        max_tier=max_tier,
+        limit=min(limit, criteria.MAX_ROWS),
+    )
+    materials = db.scalars(select(CatalogMaterial).where(CatalogMaterial.id.in_(ids))).all()
+    return CriteriaOut(
+        materials=[
+            CriteriaMaterialOut(id=one.id, name=one.name, category=one.category)
+            for one in materials
+        ],
+        rows=[CriteriaRowOut.model_validate(one) for one in rows],
+        total=total,
+        notes=notes,
+    )

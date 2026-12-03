@@ -22,15 +22,17 @@
  * 내보낸다(ADR 0024 ②) — 받은 쪽이 「그때 그 카드가 맞나」 를 검산할 수 있다.
  */
 
-import { AlertTriangle, Globe2, Search } from 'lucide-react'
+import { AlertTriangle, Search, Send } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 
 import { CardFilterPanel } from '@/modules/fitting/CardFilterPanel'
+import { AskedBadge, RemarkBadge } from '@/modules/fitting/CardRemarks'
 import { ExportMenu } from '@/modules/fitting/ExportMenu'
 import { STATUS_LABELS, fittingApi } from '@/modules/fitting/api'
 import type { PropertyCard } from '@/modules/fitting/api'
 import { SelectionBar } from '@/modules/fitting/SelectionBar'
+import { CodeChip } from '@/shared/components/CodeChip'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Badge } from '@/shared/components/ui/badge'
@@ -49,6 +51,9 @@ export default function CardsPage() {
   // **재료로 걸러 들어오는 길.** 재료 화면에서 카드를 만들고 여기로 오면 그 재료의
   // 것만 보여야 한다 — 전에는 이 값을 읽지 않아 전체 목록이 떴다(2026-09-05 실사용).
   const materialId = search.get('material_id')
+  // **부탁받은 초안만**(2026-10-16) — 홈의 「확정 요청 N」 이 `?asked=1` 로 보낸다. 주소에 두는 것은
+  // 알림에서 와서 뒤로 가도 같은 목록이 보이게.
+  const asked = search.get('asked') === '1'
   const [testType, setTestType] = useState<string | null>(null)
   const [owner, setOwner] = useState<string | null>(null)
   const [typed, setTyped] = useState('')
@@ -70,7 +75,7 @@ export default function CardsPage() {
   // 걸었을 때 빈 화면을 본다.**
   useEffect(() => {
     setLimit(PAGE)
-  }, [status, testType, owner, q, materialId])
+  }, [status, testType, owner, q, materialId, asked])
 
   const page = useResource(
     () =>
@@ -80,9 +85,10 @@ export default function CardsPage() {
         test_type_key: testType ?? undefined,
         owner: owner ?? undefined,
         q: q || undefined,
+        asked: asked || undefined,
         limit,
       }),
-    [status, testType, owner, q, limit, materialId]
+    [status, testType, owner, q, limit, materialId, asked]
   )
   // **거르기 목록은 필터와 함께 안 바뀐다.** 「무엇이 있나」를 답하는 자리라
   // 한 번만 읽는다.
@@ -115,7 +121,7 @@ export default function CardsPage() {
           <Input
             className="pl-8"
             value={typed}
-            placeholder="재료 이름 · 카드 이름"
+            placeholder="재료 이름 · 카드 이름 · 번호"
             aria-label="카드 검색"
             onChange={(event) => setTyped(event.target.value)}
           />
@@ -123,6 +129,23 @@ export default function CardsPage() {
         <span className="text-muted-foreground text-sm">
           {page.loading ? '찾는 중…' : `${total}장`}
         </span>
+        <Button
+          size="sm"
+          variant={asked ? 'secondary' : 'outline'}
+          aria-pressed={asked}
+          title="확정 요청이 와 있는 초안만 봅니다 — 큐가 아니라 거르기입니다."
+          onClick={() =>
+            setSearch((now) => {
+              const copy = new URLSearchParams(now)
+              if (asked) copy.delete('asked')
+              else copy.set('asked', '1')
+              return copy
+            })
+          }
+        >
+          <Send className="size-3.5" />
+          확정 요청됨
+        </Button>
         {materialId && (
           // **걸려 있다는 것을 보이고, 풀 수 있게.** 조용히 걸어 두면 「카드가 이것뿐인가」
           // 로 읽힌다.
@@ -160,6 +183,7 @@ export default function CardsPage() {
             key={card.id}
             card={card}
             formats={formats.data ?? []}
+            siblings={rows.filter((one) => one.material_id === card.material_id)}
             onError={setError}
             picked={picked.has(card.id)}
             onPick={(next) =>
@@ -204,12 +228,15 @@ export default function CardsPage() {
 function Row({
   card,
   formats,
+  siblings,
   onError,
   picked,
   onPick,
 }: {
   card: PropertyCard
   formats: Parameters<typeof ExportMenu>[0]['formats']
+  /** 이 쪽에 보이는 같은 재료의 카드 — 짝 카드로 고를 수 있다(ADR 0037). */
+  siblings: PropertyCard[]
   onError: (error: Error) => void
   picked: boolean
   onPick: (next: boolean) => void
@@ -224,6 +251,8 @@ function Row({
         checked={picked}
         onChange={(event) => onPick(event.target.checked)}
       />
+      {/* 번호 — 메신저 · 확정 요청이 한 장을 가리키는 손잡이(2026-10-16). 누르면 복사. */}
+      <CodeChip code={card.code} />
       <span className="font-medium">{card.label}</span>
       <Badge
         variant={
@@ -245,10 +274,8 @@ function Row({
         {card.material_name}
       </Link>
 
-      {card.is_global && (
-        <Globe2 className="text-muted-foreground size-3.5" aria-label="전역" />
-      )}
-      {!card.is_global && card.owner_workspace_name && (
+      {/* 재료의 소속 — 권한이 아니다(ADR 0035). 전에는 부서가 없으면 「전역」 지구본이 섰다. */}
+      {card.owner_workspace_name && (
         <span className="text-muted-foreground text-xs">{card.owner_workspace_name}</span>
       )}
 
@@ -284,9 +311,13 @@ function Row({
           풀 수 없음
         </span>
       )}
+      {/* **근거가 옮겨진 카드를 목록에서 짚는다** — 열어 봐야 아는 표기는 표기가 아니다. */}
+      <RemarkBadge card={card} />
+      {/* 확정을 부탁받은 초안 — 자료 관리자가 여기서 찾는다(2026-10-15). */}
+      <AskedBadge card={card} />
 
       <div className="ml-auto">
-        <ExportMenu card={card} formats={formats} onError={onError} />
+        <ExportMenu card={card} formats={formats} onError={onError} siblings={siblings} />
       </div>
     </div>
   )

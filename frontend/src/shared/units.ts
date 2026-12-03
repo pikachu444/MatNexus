@@ -193,6 +193,42 @@ export function fromDisplay(
 }
 
 /**
+ * 숫자 칸 가운데 **숫자로 못 읽는 칸의 이름** — 비운 칸은 「안 적음」 이라 넣지 않는다.
+ *
+ * 숫자 칸은 글자 칸(`inputMode="decimal"`)이라 「0,3」 · 「1.2mm」 를 칠 수 있다. 그대로
+ * `Number()` 를 거치면 `NaN` 이 되고, `JSON.stringify` 가 그것을 `null` 로 보내 **서버의 값이
+ * 지워진 채 「저장했다」 로 닫혔다**(2026-11-28 전반 점검: 밀도 · 푸아송비 · 두께 · 시편 치수).
+ * 저장하기 전에 이것으로 막는다. 「0,3」 을 0.3 으로 짐작하지 않는다 — 「1,000」 과 갈리지 않는다.
+ */
+export function unreadableNumbers(fields: [label: string, text: string][]): string[] {
+  return fields
+    .filter(([, text]) => text.trim() !== '' && !Number.isFinite(Number(text.trim())))
+    .map(([label]) => label)
+}
+
+/** `unreadableNumbers` 가 찾은 칸을 사람에게 — 무엇을 고치면 되는지까지. */
+export function unreadableMessage(labels: string[]): string {
+  return `숫자로 읽지 못한 칸이 있어 저장하지 않았습니다: ${labels.join(' · ')}. 소수점은 「.」 으로 적고 단위는 빼 주세요(예: 0.3).`
+}
+
+/**
+ * SI 값을 **편집 상자에 넣을 표시 문자열로.** 비었으면 빈 문자열.
+ *
+ * `7850 × 1e-12` 는 `7.8500000000000005e-9` 처럼 부동소수 꼬리를 단다. 그대로 상자에 넣으면
+ * 사람은 없는 자릿수를 보고, 고치지 않고 저장해도 값이 미세하게 바뀐다 — 10자리로 자른다
+ * (`EditSpecimenDialog` 와 같은 규칙). 읽는 자리의 `significant`(4자리)보다 넉넉한 까닭은
+ * 사람이 적은 자릿수를 상자가 지우면 안 되어서다.
+ */
+export function editableText(
+  value: number | null | undefined,
+  siUnit: string | null | undefined,
+  dimension?: string | null
+): string {
+  if (value == null) return ''
+  return String(Number(toDisplay(value, siUnit, dimension).toPrecision(10)))
+}
+
+/**
  * **차이(Δ)는 오프셋을 빼지 않는다.**
  *
  * 온도 차 10 K 는 10 °C 이지 -263 °C 가 아니다. 65도 같은 것을 갖고 있었다
@@ -519,10 +555,44 @@ export function significant(value: number): number {
   return Number(value.toPrecision(SIGNIFICANT_DIGITS))
 }
 
+/**
+ * 선언 물성 점의 **조건을 읽는 글**로 — `1 GHz` · `589 nm` · `23 °C`. 표시 전용(저장은 SI).
+ *
+ * 유전율은 1 MHz 와 10 GHz 에서 값이 다르다(2026-10-01). 요약에 숫자만 서면 그것이 어느
+ * 주파수의 값인지 모른다 — 접두어는 값이 1 이상이 되는 가장 큰 것을 고른다.
+ */
+export function formatCondition(point: {
+  temperature_k?: number | null
+  frequency_hz?: number | null
+  wavelength_m?: number | null
+}): string | null {
+  if (point.frequency_hz != null) {
+    const steps: [number, string][] = [
+      [1e9, 'GHz'],
+      [1e6, 'MHz'],
+      [1e3, 'kHz'],
+    ]
+    for (const [factor, unit] of steps) {
+      if (Math.abs(point.frequency_hz) >= factor) {
+        return `${significant(point.frequency_hz / factor)} ${unit}`
+      }
+    }
+    return `${significant(point.frequency_hz)} Hz`
+  }
+  if (point.wavelength_m != null) return `${significant(point.wavelength_m * 1e9)} nm`
+  if (point.temperature_k != null) {
+    const { unit } = display('K', 'temperature')
+    return `${significant(toDisplay(point.temperature_k, 'K', 'temperature'))} ${unit}`
+  }
+  return null
+}
+
 export function formatScalar(
   value: number,
   siUnit: string | null | undefined,
-  dimension?: string | null
+  dimension?: string | null,
+  /** 차이(폭)인 값 — 오프셋을 빼지 않는다. 표준편차 · WLF C2 가 이쪽이다(`formatSpan`). */
+  span = false
 ): string {
   // 응력만 예외다. GPa 까지 올라가는 것은 탄성계수뿐이고, 그 값을 MPa 로 적으면
   // 205000 이 된다.
@@ -530,7 +600,7 @@ export function formatScalar(
     return `${significant(value / 1e9)} GPa`
   }
   const { unit, factor, offset } = display(siUnit, dimension)
-  const shown = value * factor + offset
+  const shown = value * factor + (span ? 0 : offset)
   const magnitude = Math.abs(shown)
   const text =
     magnitude === 0
@@ -539,4 +609,18 @@ export function formatScalar(
         ? shown.toExponential(3)
         : String(significant(shown))
   return unit ? `${text} ${unit}` : text
+}
+
+/**
+ * **차이(폭)를 사람이 읽는 글자로** — 표준편차 · 온도 폭(WLF C2).
+ *
+ * 실측(2026-11-15 전반 점검): 유리전이온도의 표준편차 2 K 가 「± -271.1」 로, WLF C2
+ * 51.6 K 가 「-221.6 °C」 로 섰다 — 절대값용 서식이 오프셋(−273.15)을 뺐다.
+ */
+export function formatSpan(
+  value: number,
+  siUnit: string | null | undefined,
+  dimension?: string | null
+): string {
+  return formatScalar(value, siUnit, dimension, true)
 }

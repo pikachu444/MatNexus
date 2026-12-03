@@ -58,7 +58,11 @@ class Test형식:
         """**Abaqus 와 OpenRadioss 가 서로 반대다.** 바꿔 적으면 변형률 250000000
         인 재료가 되는데, 솔버는 그것을 오류로 보지 않는다."""
         text = export.render("abaqus", CARD).text
-        assert "*PLASTIC, HARDENING=ISOTROPIC, EXTRAPOLATION=CONSTANT" in text
+        # **`EXTRAPOLATION=` 을 안 붙인다** — 2022 에 생긴 매개변수라 2021 이전 Abaqus 가
+        # 모른다.
+        # 기본(표 밖 응력 일정)과 같은 값이라 적을 까닭도 없다(2026-10-03 대조).
+        assert "*PLASTIC, HARDENING=ISOTROPIC\n" in text
+        assert "EXTRAPOLATION" not in text
         assert "2.500000000000E+08, 0.000000000000E+00" in text
 
     def test_openradioss_는_소성변형률이_먼저다(self) -> None:
@@ -309,9 +313,9 @@ class Test열물성:
         assert "*SPECIFIC HEAT" not in text
 
     def test_기준_온도가_없으면_ZERO_를_안_붙인다(self) -> None:
-        """`ZERO` 는 열변형이 0 이 되는 온도다. 없는데 293.15 를 적어 넣으면
-        **덱은 멀쩡히 돌고 열응력만 통째로 어긋난다.** 안 적으면 Abaqus 가
-        해석의 초기 온도를 쓴다 — 그것이 맞는 기본값이다."""
+        """`ZERO` 는 할선 열팽창계수의 기준 온도다. 없는데 293.15 를 적어 넣으면
+        **덱은 멀쩡히 돌고 열응력만 통째로 어긋난다.** 안 적으면 Abaqus 는 0 을
+        쓰지만, α 가 값 하나면 기준 온도가 결과에 안 들어가 상관없다."""
         text = export.render("abaqus", thermal_deck(thermal_expansion=1.17e-05)).text
         assert "ZERO" not in text
         # **열팽창 자신의 온도에서만 온다.** 블록의 기준 온도를 쓰면 「비열을
@@ -428,6 +432,20 @@ class Test온도의존:
         assert f"{1.17e-05:.12E}, {293.15:.12E}" in body
         assert f"{1.42e-05:.12E}, {673.15:.12E}" in body
 
+    def test_열팽창_표에_기준_온도가_없으면_덱에_적는다(self) -> None:
+        """Abaqus 는 `ZERO` 가 없으면 **0** 을 쓴다 — 해석의 초기 온도가 아니다. 온도별
+        α 표면 0 K 기준 할선값으로 읽혀 열변형이 어긋나는데 덱은 멀쩡히 돈다. 지어
+        넣지는 않고(293.15 가 맞다는 보장이 없다) 받는 사람이 채우도록 적는다 —
+        ANSYS `REFT` · Nastran `TREF` 와 같다. 전에는 아무 말도 없었다(2026-09-30)."""
+        rows = [
+            {"temperature": 293.15, "thermal_expansion": 1.17e-05},
+            {"temperature": 673.15, "thermal_expansion": 1.42e-05},
+        ]
+        text = export.render("abaqus", temperature_deck(thermal_rows=rows)).text
+        head = text[: text.index("*EXPANSION")]
+        assert "ZERO not on the card - Abaqus uses ZERO=0" in head
+        assert "*EXPANSION, TYPE=ISO\n" in text, "기준 온도를 지어 넣었다"
+
     def test_표가_있으면_값을_두_번_안_낸다(self) -> None:
         """**같은 물성이 두 번 실리면 솔버가 뒤엣것으로 덮거나 거절한다.**"""
         rows = [
@@ -447,6 +465,53 @@ class Test온도의존:
                 break
             numbers.append(line)
         assert len(numbers) == 2, numbers
+
+    @pytest.mark.parametrize(
+        ("key", "keyword"), [("dyna", "*MAT_024"), ("openradioss", "LAW36")]
+    )
+    def test_상수만_받는_탄소성_형식은_접었다고_적는다(self, key: str, keyword: str) -> None:
+        """*MAT_024 · LAW36 의 E · ν 는 상수다 — 온도 표를 받고도 첫 줄만 쓰면서 **아무 말을
+        안 했다**(2026-10-07). 덱만 받은 사람이 알게 덱에, 화면이 보이게 각주에 적는다."""
+        rendered = export.render(key, temperature_deck(elastic_rows=self.ROWS))
+        assert f"{keyword} E and" in rendered.text
+        assert "temperature independent" in rendered.text
+        assert [
+            note for note in rendered.notes if keyword in note and "가장 낮은 온도" in note
+        ]
+        # 한 온도짜리에는 안 적는다 — 늘 적으면 경고로 안 읽힌다.
+        single = export.render(key, temperature_deck(elastic_rows=self.ROWS[:1]))
+        assert "temperature independent" not in single.text
+
+    def test_LS_DYNA_열물성_표는_TD_LC_곡선으로_낸다(self) -> None:
+        """*MAT_THERMAL_ISOTROPIC 은 상수다 — 2026-10-07 에는 첫 값만 쓰고 그렇다고 적었고,
+        2026-10-08 부터 표가 있으면 `_TD_LC`(HCLC · TCLC 곡선 번호, x = 온도)로 낸다."""
+        rows = [
+            {"temperature": 300.0, "specific_heat": 462.0, "thermal_conductivity": 45.0},
+            {"temperature": 500.0, "specific_heat": 520.0, "thermal_conductivity": 41.0},
+        ]
+        rendered = export.render("dyna_thermal", heat_deck(values=BASE, rows=rows))
+        lines = [line for line in rendered.text.splitlines() if not line.startswith("$")]
+        at = lines.index("*MAT_THERMAL_ISOTROPIC_TD_LC")
+        hclc, tclc = int(lines[at + 2][:10]), int(lines[at + 2][10:20])
+        curves = {
+            int(lines[index + 1][:10]): [
+                tuple(float(part) for part in (row[:20], row[20:40]))
+                for row in lines[index + 2 : index + 4]
+            ]
+            for index, line in enumerate(lines)
+            if line == "*DEFINE_CURVE"
+        }
+        assert curves[hclc] == [(300.0, 462.0), (500.0, 520.0)]
+        assert curves[tclc] == [(300.0, 45.0), (500.0, 41.0)]
+        assert [note for note in rendered.notes if "_TD_LC 의 곡선으로" in note]
+        # 열팽창만 온도를 타면(비열 · 전도도 표가 아니면) 상수 카드 그대로다.
+        expansion = [
+            {"temperature": 300.0, "thermal_expansion": 1.17e-05},
+            {"temperature": 500.0, "thermal_expansion": 1.42e-05},
+        ]
+        plain = export.render("dyna_thermal", heat_deck(values=BASE, rows=expansion))
+        assert "*MAT_THERMAL_ISOTROPIC\n" in plain.text
+        assert "_TD_LC" not in plain.text
 
     def test_열이_빠진_줄은_그_키워드에_안_실린다(self) -> None:
         """열팽창만 온도를 타고 비열은 상수인 것이 흔하다. 빈 칸을 0 으로
@@ -609,3 +674,367 @@ def test_형식마다_파일_이름이_다르다() -> None:
             f"`suffix` 로 갈라 주세요 — 받는 쪽이 어느 쪽인지 알 방법이 없습니다."
         )
         seen[key] = renderer.key
+
+
+class Test말없이_접은_표:
+    """**표를 첫 줄 하나로 접고 말하지 않으면 `render` 가 말한다**(2026-10-07).
+
+    모든 형식에서 표의 둘째 줄을 바꿔 보니 열둘이 온도별 탄성 · 열물성 표를 받고도 첫 줄만
+    쓰면서 아무 말을 안 했다(LS-DYNA *MAT_024 · Radioss LAW36 · 확장의 Hill · Johnson-Cook ·
+    온도 의존). 그물을 `render` 한 곳에 둬서 확장 · 화면에서 만든 정의까지 걸린다.
+    """
+
+    ROWS: ClassVar[list[dict[str, Any]]] = Test온도의존.ROWS
+
+    @staticmethod
+    def _target(render: Any) -> export.Renderer:
+        return export.Renderer(
+            key="probe", label="시험 형식", extension="txt", describe="", render=render
+        )
+
+    def test_말없이_접으면_각주를_단다(self) -> None:
+        def silent(deck: export.Deck) -> export.Rendered:
+            return export.Rendered(text=f"E={deck.number('elastic', 'youngs_modulus')}\n")
+
+        rendered = export.render(
+            self._target(silent), temperature_deck(elastic_rows=self.ROWS)
+        )
+        said = [note for note in rendered.notes if "한 값만" in note]
+        assert said and "탄성계수" in said[0] and "가장 낮은 온도" in said[0], rendered.notes
+        # 칸 배치처럼 각주가 필요 없는 부름은 건너뛴다.
+        quiet = export.render(
+            self._target(silent), temperature_deck(elastic_rows=self.ROWS), check_folds=False
+        )
+        assert quiet.notes == ()
+
+    def test_이미_말했으면_더하지_않는다(self) -> None:
+        def honest(deck: export.Deck) -> export.Rendered:
+            return export.Rendered(
+                text=f"E={deck.number('elastic', 'youngs_modulus')}\n",
+                notes=(
+                    "온도별 탄성 표가 있는데 이 키워드는 상수 하나입니다 — 가장 낮은 온도.",
+                ),
+            )
+
+        rendered = export.render(
+            self._target(honest), temperature_deck(elastic_rows=self.ROWS)
+        )
+        assert len(rendered.notes) == 1
+
+    def test_표를_다_쓰거나_그_값을_안_쓰면_말하지_않는다(self) -> None:
+        def table(deck: export.Deck) -> export.Rendered:
+            rows = deck.rows("elastic")
+            return export.Rendered(
+                text="".join(
+                    f"{row['youngs_modulus']} {row['poisson_ratio']}\n" for row in rows
+                )
+            )
+
+        def unrelated(deck: export.Deck) -> export.Rendered:
+            return export.Rendered(text="no elastic here\n")
+
+        for render in (table, unrelated):
+            rendered = export.render(
+                self._target(render), temperature_deck(elastic_rows=self.ROWS)
+            )
+            assert rendered.notes == (), render.__name__
+
+
+def visco_deck(**shift: object) -> export.Deck:
+    """점탄성 카드 — 기준 23 °C, Prony 세 항. `shift` 는 점탄성 블록 값에 얹는다."""
+    return export.Deck(
+        name="EPDM",
+        solver_id=7,
+        blocks={
+            "elastic": {
+                "values": {"youngs_modulus": 2.4e9, "poisson_ratio": 0.35, "density": 1200.0}
+            },
+            "viscoelastic": {
+                "values": {"reference_temperature_k": 296.15, **shift},
+                "rows": [
+                    {"relative_modulus": 0.3, "relaxation_time_s": 0.01},
+                    {"relative_modulus": 0.2, "relaxation_time_s": 1.0},
+                    {"relative_modulus": 0.1, "relaxation_time_s": 100.0},
+                ],
+            },
+        },
+    )
+
+
+class TestAbaqus온도이동:
+    """**점탄성 덱이 기준 온도 밖에서도 맞게** — `*TRS`(2026-10-07).
+
+    매뉴얼의 식이 우리 것과 같다: WLF `log10 A = -C1(θ-θ0)/(C2+θ-θ0)` → C1 · C2 그대로,
+    Arrhenius `ln A = (E0/R)(1/(θ-θZ) - 1/(θ0-θZ))` → E0 = Ea(θZ = 0, K). 데이터 줄은 WLF 가
+    θ0 · C1 · C2, Arrhenius 가 θ0 · E0.
+    """
+
+    WLF: ClassVar[dict[str, float]] = {
+        "shift_c1": 12.5,
+        "shift_c2": 105.0,
+        "shift_temperature_min_k": 253.15,
+        "shift_temperature_max_k": 353.15,
+        "shift_max_residual": 0.08,
+    }
+
+    def test_WLF_는_Prony_바로_뒤에_TRS_로_간다(self) -> None:
+        rendered = export.render("abaqus_viscoelastic", visco_deck(**self.WLF))
+        lines = rendered.text.splitlines()
+        at = lines.index("*TRS, DEFINITION=WLF")
+        assert lines[at - 1].endswith(f"{100.0:.12E}"), "Prony 마지막 행 바로 뒤가 아니다"
+        assert lines[at + 1] == f"{296.15:.12E}, {12.5:.12E}, {105.0:.12E}"
+        assert "Shift measured over 253.15~353.15 K" in rendered.text
+        # 「기준 온도에서만 유효」 는 이제 거짓말이다 — 안 적는다.
+        assert "Add *TRS for other temperatures" not in rendered.text
+        said = [note for note in rendered.notes if "*TRS" in note]
+        assert said and "-20.0~80.0 °C" in said[0], rendered.notes
+
+    def test_Arrhenius_는_E0_와_모델_상수를_말한다(self) -> None:
+        rendered = export.render(
+            "abaqus_viscoelastic",
+            visco_deck(shift_activation_energy=152000.0, shift_max_residual=0.9),
+        )
+        lines = rendered.text.splitlines()
+        at = lines.index("*TRS, DEFINITION=ARRHENIUS")
+        assert lines[at + 1] == f"{296.15:.12E}, {152000.0:.12E}"
+        # *PHYSICAL CONSTANTS 는 모델 전체 설정이라 재료 덱에 안 넣고 말한다.
+        assert "*PHYSICAL CONSTANTS" in rendered.text
+        assert not any(line.startswith("*PHYSICAL CONSTANTS") for line in lines)
+        assert any("8.31446" in note for note in rendered.notes)
+        # 맞춘 이동이 관측과 0.9 자릿수 어긋났다 — 말한다.
+        assert any("0.90 자릿수" in note for note in rendered.notes)
+
+    def test_상수가_없으면_전처럼_기준_온도에서만이라고_한다(self) -> None:
+        rendered = export.render("abaqus_viscoelastic", visco_deck(shift_method="manual"))
+        assert "*TRS" not in rendered.text.replace("Add *TRS", "")
+        assert "Add *TRS for other temperatures" in rendered.text
+
+
+class TestOptiStruct온도이동:
+    """**MATTVE**(2026-10-07) — 매뉴얼의 식이 우리 것과 같다(WLF
+    `log10 A = -C1(T-T0)/(C2+T-T0)`, Arrhenius `ln A = (E0/R)(1/(T-Tz) - 1/(T0-Tz))`).
+    자리: MID · WLF · C1 · C2 / T0, Arrhenius 는 MID · ARRHENIU · E0 · R / T0 · Tz.
+    매뉴얼상 비선형 정적 · 과도 해석에서만 쓰인다."""
+
+    def test_WLF_는_MATVE_뒤에_MATTVE_로_간다(self) -> None:
+        rendered = export.render(
+            "optistruct_viscoelastic", visco_deck(**TestAbaqus온도이동.WLF)
+        )
+        lines = rendered.text.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("MATTVE*"))
+        assert at > max(i for i, line in enumerate(lines) if line.startswith("MATVE*"))
+        assert lines[at] == (
+            f"MATTVE* {7:<16d}{'WLF':<16}{12.5:<16.8E}{105.0:<16.8E}".rstrip()
+        )
+        assert lines[at + 1] == f"*       {296.15:<16.8E}".rstrip()
+        assert "nonlinear static / nonlinear transient" in rendered.text
+        assert any("MATTVE" in note and "-20.0~80.0 °C" in note for note in rendered.notes)
+        assert "$ Valid at" not in rendered.text
+
+    def test_Arrhenius_는_E0_와_R_을_같은_단위로(self) -> None:
+        rendered = export.render(
+            "optistruct_viscoelastic", visco_deck(shift_activation_energy=152000.0)
+        )
+        lines = rendered.text.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("MATTVE*"))
+        head = f"MATTVE* {7:<16d}{'ARRHENIU':<16}"
+        assert lines[at] == f"{head}{152000.0:<16.8E}{8.31446261815324:<16.8E}".rstrip()
+        assert lines[at + 1] == f"*       {296.15:<16.8E}{0.0:<16.8E}".rstrip()
+
+    def test_상수가_없으면_MATTVE_를_안_쓴다(self) -> None:
+        rendered = export.render("optistruct_viscoelastic", visco_deck())
+        assert "MATTVE" not in rendered.text
+        assert "$ Valid at 296.15 K only" in rendered.text
+
+
+class Test나머지_솔버_온도이동:
+    """매뉴얼 원문으로 확인한 것만 싣는다(2026-10-07).
+
+    ANSYS     TB,SHIFT — 시간을 A 로 **곱한다**(ξ = A·t) → A = 1/a_T. 매뉴얼의 WLF
+              `log10 A = C1(T-Tr)/(C2+T-Tr)` 에 마이너스가 없어도 C1 · C2 그대로.
+              Arrhenius 는 TN `ln A = (H/R)(1/Tr - 1/T)` → H/R = Ea/R.
+              TBDATA 1=Tr, 2=C1, 3=C2 / 1=Tr, 2=H/R.
+    Nastran   MATTVE(SOL 400) — `log10 a_T = -A1(T-T0)/(A2+T-T0)` 우리와 같다. Arrhenius 꼴
+              없음.
+    LS-DYNA   *MAT_076 1번 카드 TREF · A · B — Arrhenius `Φ = exp[-A(1/T - 1/TREF)]`, B = 0.
+              WLF 는 매뉴얼의 두 식 부호가 어긋나 **싣지 않는다.**
+    """
+
+    ARRHENIUS: ClassVar[dict[str, float]] = {
+        "shift_activation_energy": 152000.0,
+        "shift_temperature_min_k": 263.15,
+        "shift_temperature_max_k": 333.15,
+    }
+
+    def test_ANSYS_WLF_와_TN(self) -> None:
+        wlf = export.render("ansys_viscoelastic", visco_deck(**TestAbaqus온도이동.WLF)).text
+        lines = wlf.splitlines()
+        at = lines.index("TB,SHIFT,MNX_MAT,1,3,WLF")
+        assert lines[at + 1] == f"TBDATA,1,{296.15:.12E},{12.5:.12E},{105.0:.12E}"
+        assert at > max(i for i, line in enumerate(lines) if line.startswith("TB,PRONY"))
+        assert "no TB,SHIFT" not in wlf
+
+        tn = export.render(
+            "ansys_viscoelastic", visco_deck(**self.ARRHENIUS)
+        ).text.splitlines()
+        at = tn.index("TB,SHIFT,MNX_MAT,1,2,TN")
+        assert tn[at + 1] == f"TBDATA,1,{296.15:.12E},{152000.0 / 8.31446261815324:.12E}"
+
+    def test_Nastran_은_WLF_만_MATTVE_로(self) -> None:
+        wlf = export.render(
+            "nastran_viscoelastic", visco_deck(**TestAbaqus온도이동.WLF)
+        ).text.splitlines()
+        at = next(i for i, line in enumerate(wlf) if line.startswith("MATTVE*"))
+        assert wlf[at] == f"MATTVE* {7:<16d}{'WLF':<16}{296.15:<16.8E}".rstrip()
+        # 둘째 반 줄(FRACT · TDIF · TREF · NP)은 비고, 다음 논리 줄이 A1 · A2 다.
+        assert wlf[at + 1] == "*"
+        assert wlf[at + 2] == f"*       {12.5:<16.8E}{105.0:<16.8E}".rstrip()
+
+        arrhenius = export.render("nastran_viscoelastic", visco_deck(**self.ARRHENIUS))
+        assert "MATTVE*" not in arrhenius.text
+        assert "$ Valid at 296.15 K only" in arrhenius.text
+        assert any("Arrhenius 식이 없어" in note for note in arrhenius.notes)
+
+    def test_LS_DYNA_는_Arrhenius_만_1번_카드에(self) -> None:
+        rendered = export.render("dyna_viscoelastic", visco_deck(**self.ARRHENIUS))
+        lines = rendered.text.splitlines()
+        card = lines[lines.index("*MAT_GENERAL_VISCOELASTIC") + 2]
+        # MID RO BULK PCF EF TREF A B — 10칸씩. PCF · EF 는 비운다.
+        assert card[50:60].strip() == "296.15"
+        assert float(card[60:70]) == pytest.approx(152000.0 / 8.31446261815324, rel=1e-6)
+        assert float(card[70:80]) == 0.0, "B = 0 이어야 Arrhenius 다"
+        assert card[30:50].strip() == "", "PCF · EF 는 비운다"
+
+        wlf = export.render("dyna_viscoelastic", visco_deck(**TestAbaqus온도이동.WLF))
+        assert "WLF shift not written" in wlf.text
+        assert "$ Valid at 296.15 K only" in wlf.text
+        first = wlf.text.splitlines()
+        assert len(first[first.index("*MAT_GENERAL_VISCOELASTIC") + 2].rstrip()) <= 30
+
+
+# ── 선언 물성의 자리(2026-10-08) — G 일치 검사 · 파단 연신율 → 파단 추정 ──────────────────
+
+
+def _with(base: export.Deck, block: str, **values: object) -> export.Deck:
+    blocks = {key: dict(value) for key, value in base.blocks.items()}
+    blocks[block] = {
+        **blocks.get(block, {}),
+        "values": {**blocks.get(block, {}).get("values", {}), **values},
+    }
+    return export.Deck(name=base.name, solver_id=base.solver_id, blocks=blocks)
+
+
+class Test전단탄성계수:
+    """덱은 E·ν 를 쓴다(셋 중 둘). 적어 둔 G 가 E/2(1+ν) 와 5% 넘게 어긋나면 말한다."""
+
+    def test_어긋나면_말한다(self) -> None:
+        notes = export.render("abaqus", _with(CARD, "elastic", shear_modulus=60e9)).notes
+        assert any("전단탄성계수 G" in one and "E·ν 를 씁니다" in one for one in notes)
+
+    def test_맞으면_조용하다(self) -> None:
+        # 200 GPa · 0.3 → 76.9 GPa. 2% 차이는 데이터시트의 반올림이다.
+        notes = export.render("abaqus", _with(CARD, "elastic", shear_modulus=78.5e9)).notes
+        assert not any("전단탄성계수" in one for one in notes)
+
+    def test_점탄성_카드는_안_견준다(self) -> None:
+        """그 E 는 DMA 의 순간 탄성률이라 정적 G 와 늘 어긋난다."""
+        visco = _with(visco_deck(), "elastic", shear_modulus=1e6)
+        notes = export.render("abaqus_viscoelastic", visco).notes
+        assert not any("전단탄성계수" in one for one in notes)
+
+
+class Test탄성계수의_온도:
+    """상온 밖의 한 점에서 잰 E(2026-11-15) — 블록이 그 온도를 들면
+    (`youngs_modulus_temperature`) 덱 각주가 말한다. 덱은 그 E 하나를 모든 온도에 쓰는데
+    숫자만으로는 상온 값과 구별이 안 된다."""
+
+    HOT = _with(CARD, "elastic", youngs_modulus_temperature=811.15)
+
+    @pytest.mark.parametrize("key", ["abaqus", "dyna", "openradioss", "abaqus_elastic"])
+    def test_E_를_읽는_형식은_그_온도를_각주로_남긴다(self, key: str) -> None:
+        notes = export.render(key, self.HOT).notes
+        said = [one for one in notes if "탄성계수는" in one]
+        assert len(said) == 1, notes
+        assert "538 °C 의 값" in said[0] and "모든 온도" in said[0]
+
+    def test_덱_글자는_그대로다(self) -> None:
+        """값은 그대로 두고 말한다 — 온도 칸이 덱 줄을 바꾸지 않는다(단위계를 바꿔도)."""
+        plain = _with(CARD, "elastic")  # 같은 길로 만든 덱(근거 줄이 없다)
+        for system in export.SYSTEMS:
+            assert (
+                export.render("abaqus", self.HOT, system).text
+                == export.render("abaqus", plain, system).text
+            )
+
+    def test_온도가_없으면_조용하다(self) -> None:
+        assert not any("탄성계수는" in one for one in export.render("abaqus", CARD).notes)
+
+    def test_E_를_안_읽는_형식에는_안_단다(self) -> None:
+        """중립 JSON 은 블록을 그대로 싣는다 — 칸 이름과 단위가 파일 안에 있다."""
+        made = export.render("json", self.HOT)
+        assert not any("탄성계수는" in one for one in made.notes)
+        assert "탄성계수의 온도" in made.text
+
+    def test_온도별_표가_있으면_표가_말한다(self) -> None:
+        table = export.Deck(
+            name="T",
+            solver_id=1,
+            blocks={
+                **self.HOT.blocks,
+                "elastic": {
+                    **self.HOT.blocks["elastic"],
+                    "rows": [
+                        {"temperature": 293.15, "youngs_modulus": 200e9, "poisson_ratio": 0.3},
+                        {"temperature": 673.15, "youngs_modulus": 170e9, "poisson_ratio": 0.3},
+                    ],
+                },
+            },
+        )
+        assert not any("탄성계수는" in one for one in export.render("abaqus", table).notes)
+
+
+class Test파단_연신율:
+    """ADR 0059 — ln(1+A) 를 **주석으로만** 적는다. 파단 칸을 켜면 요소가 지워진다."""
+
+    CARD_A = _with(CARD, "table", elongation_at_break=0.25)
+
+    def test_추정은_ln_1_더하기_A(self) -> None:
+        assert export.failure_estimate(self.CARD_A) == pytest.approx(
+            (0.25, 0.22314355), rel=1e-6
+        )
+        assert export.failure_estimate(CARD) is None
+
+    def test_LS_DYNA_는_FAIL_칸을_비우고_주석에_적는다(self) -> None:
+        made = export.render("dyna", self.CARD_A)
+        lines = made.text.splitlines()
+        assert "$   ln(1+A) = 0.2231 (uniform strain, gauge-length dependent)." in lines
+        card1 = lines[lines.index("*MAT_PIECEWISE_LINEAR_PLASTICITY") + 2]
+        assert card1[60:70].strip() in ("", "0", "0.0")  # FAIL — 켜지 않는다
+        assert any("FAIL 칸은 비워 두었습니다" in one for one in made.notes)
+        assert all(len(line) <= 80 for line in lines if line.startswith("$"))
+
+    def test_Radioss_는_Eps_p_max_를_비운다(self) -> None:
+        lines = export.render("openradioss", self.CARD_A).text.splitlines()
+        assert any(line.startswith("# Eps_p_max not set") for line in lines)
+        values = lines[
+            lines.index(f"#{'E':>19}{'nu':>20}{'Eps_p_max':>20}{'Eps_t':>20}{'Eps_m':>20}") + 1
+        ]
+        assert values[40:60].strip() == ""  # Eps_p_max — 켜지 않는다
+
+    def test_연신율이_없으면_아무_말도_없다(self) -> None:
+        assert "not set - estimate" not in export.render("dyna", CARD).text
+
+
+class Test한글_이름:
+    """VOC 47(2026-11-14) — 한글만 있는 이름이 모두 「MATERIAL」 이 되어 원래 이름이 사라지고
+    파일 이름이 겹쳤다. 독스트링은 「주석에 남긴다」 였지만 실제로는 안 남겼다."""
+
+    def test_영문_숫자가_없으면_넘겨준_번호를_쓴다(self) -> None:
+        assert export.sanitize_name("칩모듈", fallback="M-000123") == "M-000123"
+        assert export.sanitize_name("칩모듈 A1", fallback="M-000123") == "A1"
+
+    def test_글자를_잃었을_때만_원래_이름을_남긴다(self) -> None:
+        note = export.renamed_note("칩모듈", "M-000123")
+        assert note is not None and "「칩모듈」" in note and "M-000123" in note
+        # 점이 밑줄로 바뀐 것만으로는 적지 않는다 — 모든 덱에 같은 줄이 붙는다.
+        assert export.renamed_note("SECC_MDOI_1.0", "SECC_MDOI_1_0") is None

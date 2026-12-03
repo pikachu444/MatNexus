@@ -36,8 +36,9 @@ TA TRIOS 가 TTS 를 계산해 준다(`TTS - master curve (20.0 °C)`). 그것�
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 from scipy.optimize import least_squares, minimize_scalar
@@ -66,6 +67,52 @@ MIN_TEMPERATURES = 3
 #: 장비가 온도를 잡는 동안 0.1 K 안팎으로 흔들리고, 같은 단을 두 번 잰 파일도
 #: 있다. 1 K 는 그 흔들림보다 크고, 실제 스윕 간격(보통 5~10 K)보다 한참 작다.
 LEVEL_GAP_K = 1.0
+
+
+#: DMA 변형 모드 — **클램프가 무엇을 재는지 정한다.** 캔틸레버 · 굽힘 · 인장 · 압축은
+#: 영률 계열(E′ · E″)을, 전단 샌드위치 · 비틀림 · 평행판은 전단 탄성률(G′ · G″)을 낸다.
+#: 장비 파일의 열 이름은 둘 다 「저장 탄성률」 이라 곡선만 봐서는 못 가른다.
+DMA_MODES = (
+    "이중 캔틸레버",
+    "단일 캔틸레버",
+    "3점 굽힘",
+    "인장",
+    "압축",
+    "전단 샌드위치",
+    "비틀림",
+    "평행판",
+)
+SHEAR_MODES = frozenset({"전단 샌드위치", "비틀림", "평행판"})
+
+#: 저장 · 손실 탄성률 채널 한 쌍과 **그것이 무엇을 잰 것인가**(2026-10-20). 인장 · 굽힘 계열은
+#: E′ · E″, 전단(레오미터 진동 · 비틀림)은 G′ · G″. 앞에 있는 것이 먼저다.
+#:
+#: 사용자 보고: 레오미터 진동 온도 스윕을 전단 채널(`shear_storage_modulus`)로 올렸더니 마스터
+#: 커브가 「겹칠 수 있는 온도 스윕 0개」 로 거절했다 — 저장 탄성률을 `storage_modulus` 이름
+#: 하나로만 찾았다. **채널 이름이 G 라고 말하면 변형 모드를 안 적어도 G 다.**
+MODULUS_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("storage_modulus", "loss_modulus", "E"),
+    ("shear_storage_modulus", "shear_loss_modulus", "G"),
+)
+SHEAR_STORAGE = "shear_storage_modulus"
+
+
+def measures_shear(mode: object) -> bool | None:
+    """그 모드가 전단 탄성률을 재는가. **모르는 모드는 `None`** — 짐작하지 않는다."""
+    if not isinstance(mode, str) or mode not in DMA_MODES:
+        return None
+    return mode in SHEAR_MODES
+
+
+def youngs_from_shear(poisson_ratio: float) -> float:
+    """E = 2(1+ν)G 의 배수. 등방 · 선형 탄성을 가정한다(`dma.to_shear` 의 거꾸로).
+
+    덱은 카드의 E 와 같은 ν 로 G = E/2(1+ν) 를 다시 만드므로, 전단으로 잰 값은 이
+    배수를 거쳐도 **잰 G 그대로** 덱에 실린다.
+    """
+    if not -1.0 < poisson_ratio <= 0.5:
+        raise ViscoelasticError(f"포아송비는 -1 과 0.5 사이여야 합니다: {poisson_ratio}")
+    return 2.0 * (1.0 + poisson_ratio)
 
 
 def count_temperature_levels(temperatures: Iterable[float]) -> int:
@@ -252,6 +299,58 @@ def _observed_all(
     return found
 
 
+def wlf_from_points(
+    temperatures: np.ndarray, targets: np.ndarray, reference_temperature_k: float
+) -> tuple[float, float]:
+    """관측 이동인자 `(온도, log10 a_T)` 점들에 WLF 를 맞춘다 → `(c1, c2)`.
+
+    마스터커브 하나(`fit_wlf`)와 시편 여럿의 점을 모은 것(`pooled_shift`)이 같은 식을 쓴다.
+    """
+    deltas = np.asarray(temperatures, dtype=float) - reference_temperature_k
+    goal = np.asarray(targets, dtype=float)
+    # `c2 + ΔT` 가 0 이 되면 발산한다. 가장 낮은 온도에서도 양수이게 아래를 막는다.
+    lower_c2 = max(1e-3, -float(np.min(deltas)) + 1e-3)
+
+    def residual(parameters: np.ndarray) -> np.ndarray:
+        c1, c2 = float(parameters[0]), float(parameters[1])
+        return np.asarray(-c1 * deltas / (c2 + deltas) - goal, dtype=float)
+
+    outcome = least_squares(
+        residual,
+        # 고분자의 흔한 보편값에서 출발한다(c1≈17.44, c2≈51.6).
+        x0=np.asarray([17.44, max(51.6, lower_c2 + 1.0)]),
+        bounds=(np.asarray([1e-8, lower_c2]), np.asarray([1000.0, 5000.0])),
+        method="trf",
+        max_nfev=5000,
+    )
+    if not outcome.success or not np.all(np.isfinite(outcome.x)):
+        raise ViscoelasticError("WLF 계수를 맞추지 못했습니다. 관측 이동인자를 확인하세요.")
+    return float(outcome.x[0]), float(outcome.x[1])
+
+
+def arrhenius_from_points(
+    temperatures: np.ndarray, targets: np.ndarray, reference_temperature_k: float
+) -> float:
+    """관측 이동인자 점들에 Arrhenius 를 맞춘다 → 활성화 에너지(J/mol). 원점을 지나는 직선."""
+    inverse_delta = 1.0 / np.asarray(temperatures, dtype=float) - 1.0 / reference_temperature_k
+    goal = np.asarray(targets, dtype=float)
+    denominator = float(np.dot(inverse_delta, inverse_delta))
+    if denominator <= np.finfo(float).tiny:
+        raise ViscoelasticError("온도 범위가 너무 좁아 Arrhenius 기울기를 낼 수 없습니다.")
+    slope = float(np.dot(inverse_delta, goal) / denominator)
+    activation_energy = slope * math.log(10.0) * GAS_CONSTANT
+    if not math.isfinite(activation_energy) or activation_energy <= 0:
+        # **음의 활성화 에너지는 물리가 아니다** — 온도가 올라갈수록 느려진다는
+        # 뜻이 된다. 그래도 숫자는 나오고 마스터커브도 그려지므로, 여기서 안
+        # 막으면 뒤집힌 곡선 위에서 Prony 를 맞추게 된다.
+        raise ViscoelasticError(
+            f"활성화 에너지가 양수가 아닙니다({activation_energy / 1000:.4g} kJ/mol). "
+            f"온도가 올라갈수록 느려진다는 뜻이라 물리가 아닙니다 — 이동인자의 "
+            f"부호나 온도 라벨을 확인하세요."
+        )
+    return activation_energy
+
+
 def fit_wlf(
     sweeps: list[Sweep], reference_temperature_k: float
 ) -> tuple[tuple[ShiftFactor, ...], float, float]:
@@ -272,25 +371,7 @@ def fit_wlf(
     temperatures = np.asarray(sorted(observed), dtype=float)
     deltas = temperatures - reference_temperature_k
     targets = np.asarray([observed[float(value)][0] for value in temperatures])
-
-    # `c2 + ΔT` 가 0 이 되면 발산한다. 가장 낮은 온도에서도 양수이게 아래를 막는다.
-    lower_c2 = max(1e-3, -float(np.min(deltas)) + 1e-3)
-
-    def residual(parameters: np.ndarray) -> np.ndarray:
-        c1, c2 = float(parameters[0]), float(parameters[1])
-        return np.asarray(-c1 * deltas / (c2 + deltas) - targets, dtype=float)
-
-    outcome = least_squares(
-        residual,
-        # 고분자의 흔한 보편값에서 출발한다(c1≈17.44, c2≈51.6).
-        x0=np.asarray([17.44, max(51.6, lower_c2 + 1.0)]),
-        bounds=(np.asarray([1e-8, lower_c2]), np.asarray([1000.0, 5000.0])),
-        method="trf",
-        max_nfev=5000,
-    )
-    if not outcome.success or not np.all(np.isfinite(outcome.x)):
-        raise ViscoelasticError("WLF 계수를 맞추지 못했습니다. 관측 이동인자를 확인하세요.")
-    c1, c2 = float(outcome.x[0]), float(outcome.x[1])
+    c1, c2 = wlf_from_points(temperatures, targets, reference_temperature_k)
 
     shifts = tuple(
         ShiftFactor(
@@ -323,21 +404,8 @@ def fit_arrhenius(
     temperatures = np.asarray(sorted(observed), dtype=float)
     inverse_delta = 1.0 / temperatures - 1.0 / reference_temperature_k
     targets = np.asarray([observed[float(value)][0] for value in temperatures])
-
-    denominator = float(np.dot(inverse_delta, inverse_delta))
-    if denominator <= np.finfo(float).tiny:
-        raise ViscoelasticError("온도 범위가 너무 좁아 Arrhenius 기울기를 낼 수 없습니다.")
-    slope = float(np.dot(inverse_delta, targets) / denominator)
-    activation_energy = slope * math.log(10.0) * GAS_CONSTANT
-    if not math.isfinite(activation_energy) or activation_energy <= 0:
-        # **음의 활성화 에너지는 물리가 아니다** — 온도가 올라갈수록 느려진다는
-        # 뜻이 된다. 그래도 숫자는 나오고 마스터커브도 그려지므로, 여기서 안
-        # 막으면 뒤집힌 곡선 위에서 Prony 를 맞추게 된다.
-        raise ViscoelasticError(
-            f"활성화 에너지가 양수가 아닙니다({activation_energy / 1000:.4g} kJ/mol). "
-            f"온도가 올라갈수록 느려진다는 뜻이라 물리가 아닙니다 — 이동인자의 "
-            f"부호나 온도 라벨을 확인하세요."
-        )
+    activation_energy = arrhenius_from_points(temperatures, targets, reference_temperature_k)
+    slope = activation_energy / (math.log(10.0) * GAS_CONSTANT)
 
     predicted = slope * inverse_delta
     shifts = tuple(
@@ -509,3 +577,516 @@ def _blend(grid: np.ndarray, curves: list[tuple[np.ndarray, np.ndarray]]) -> np.
         )
     blended: np.ndarray = np.power(10.0, total / count)
     return blended
+
+
+# --- 카드에 싣는 온도 이동 (2026-10-07) ----------------------------------------
+#
+# 맞춘 이동 상수(WLF c1 · c2, Arrhenius Ea)가 마스터커브 기록에만 남고 카드 · 덱으로 안
+# 갔다 — 점탄성 덱은 「기준 온도에서만 유효」 라고 적을 수밖에 없었고, 해석자가 솔버의
+# 이동 키워드(`*TRS` · `TB,SHIFT`)를 손으로 넣으려 해도 덱만 봐서는 값을 몰랐다. 이제 카드가
+# 상수와 **맞춘 온도 범위**를 든다 — 그 범위 밖은 외삽이다.
+
+#: 점탄성 블록에 싣는 이동 칸. 렌더러가 이 이름으로 읽는다.
+SHIFT_KEYS = (
+    "shift_c1",
+    "shift_c2",
+    "shift_activation_energy",
+    "shift_temperature_min_k",
+    "shift_temperature_max_k",
+    "shift_max_residual",
+)
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(float(value)) else None
+
+
+def shift_card_values(
+    method: str, parameters: Mapping[str, Any], shifts: Sequence[Mapping[str, Any]]
+) -> dict[str, float]:
+    """마스터커브 하나의 온도 이동 → 카드 값. 저장된 모양(`MasterCurve.shifts` 의 dict)
+    그대로 받는다.
+
+    수동 이동인자(장비가 준 값)는 식이 없어 상수가 없다 — 온도 범위만 든다. 맞춘 값과 관측값의
+    차가 크면 그 식이 이 재료 · 이 온도 범위에 안 맞는다는 뜻이라 가장 큰 차(자릿수)를
+    함께 든다.
+    """
+    out: dict[str, float] = {}
+    temperatures = [
+        value
+        for value in (_number(one.get("temperature_k")) for one in shifts)
+        if value is not None
+    ]
+    if temperatures:
+        out["shift_temperature_min_k"] = min(temperatures)
+        out["shift_temperature_max_k"] = max(temperatures)
+    residuals = [
+        abs(value)
+        for value in (_number(one.get("residual")) for one in shifts)
+        if value is not None
+    ]
+    if residuals:
+        out["shift_max_residual"] = max(residuals)
+    if method == "wlf":
+        c1, c2 = _number(parameters.get("c1")), _number(parameters.get("c2"))
+        if c1 is not None and c2 is not None:
+            out["shift_c1"], out["shift_c2"] = c1, c2
+    elif method == "arrhenius":
+        energy = _number(parameters.get("activation_energy_j_per_mol"))
+        if energy is not None:
+            out["shift_activation_energy"] = energy
+    return out
+
+
+def pooled_shift_values(
+    method: str,
+    reference_temperature_k: float,
+    members: Sequence[Sequence[Mapping[str, Any]]],
+) -> dict[str, float]:
+    """시편 여럿의 **관측** 이동인자를 모아 식 하나를 다시 맞춘다 → 카드 값.
+
+    시편마다 맞춘 c1 · c2 를 평균 내지 않는다 — 두 상수는 함께 움직여서(한쪽이 커지면 다른
+    쪽도 커진다) 평균한 짝은 어느 시편에도 안 맞을 수 있다. 관측점을 모아 맞추면 시편 사이의
+    흩어짐이 잔차로 남는다(묶음 Prony 의 pooled 와 같은 판단). 기준 온도는 묶음이 하나로
+    맞춰 뒀다.
+    """
+    points: list[tuple[float, float]] = []
+    for shifts in members:
+        for one in shifts:
+            temperature = _number(one.get("temperature_k"))
+            # 관측값이 없으면(기준 온도 · 수동) 적힌 이동인자가 곧 관측이다.
+            observed = _number(one.get("observed_log10_a_t"))
+            if observed is None:
+                observed = _number(one.get("log10_a_t"))
+            if temperature is not None and observed is not None:
+                points.append((temperature, observed))
+    temperatures = np.asarray([one for one, _ in points], dtype=float)
+    targets = np.asarray([one for _, one in points], dtype=float)
+    if len({round(float(one), 6) for one in temperatures}) < MIN_TEMPERATURES:
+        raise ViscoelasticError(
+            f"모은 이동인자의 온도가 {MIN_TEMPERATURES}개보다 적습니다 — 식을 맞출 수 "
+            "없습니다."
+        )
+    if method == "wlf":
+        c1, c2 = wlf_from_points(temperatures, targets, reference_temperature_k)
+        deltas = temperatures - reference_temperature_k
+        fitted = -c1 * deltas / (c2 + deltas)
+        parameters: dict[str, float] = {"c1": c1, "c2": c2}
+    elif method == "arrhenius":
+        energy = arrhenius_from_points(temperatures, targets, reference_temperature_k)
+        fitted = (
+            energy
+            / (math.log(10.0) * GAS_CONSTANT)
+            * (1.0 / temperatures - 1.0 / reference_temperature_k)
+        )
+        parameters = {"activation_energy_j_per_mol": energy}
+    else:
+        raise ViscoelasticError(f"{method} 이동은 식이 없어 다시 맞출 수 없습니다.")
+    shifts = [
+        {"temperature_k": float(temperature), "residual": float(model - observed)}
+        for temperature, model, observed in zip(temperatures, fitted, targets, strict=True)
+    ]
+    return shift_card_values(method, parameters, shifts)
+
+
+# ── 주파수 하나에서 본 온도별 탄성률 표 (2026-10-22) ──────────────────────────────
+#
+# DMA 온도별 E′ 를 잰 물성으로 넘길 길이 없었다(v1.285.0 보고). 다온도 파일은 온도마다 곡선이
+# 따로(등온 주파수 스윕)이고, 1 Hz 온도 스윕은 한 곡선에 온도축이 있다 — 둘 다 받는다.
+
+#: 램프 곡선에서 「그 주파수의 점」 으로 보는 상대 차이. 장비가 1 Hz 를 0.9999 로 적는다.
+FREQUENCY_MATCH = 0.01
+
+#: 이보다 가까운 온도는 한 줄로 합친다(K) — 같은 온도를 두 번 잰 것을 둘로 세지 않는다.
+TEMPERATURE_MERGE_K = 0.1
+
+
+@dataclass(frozen=True)
+class Segment:
+    """곡선 하나 — 온도 · 주파수 · 저장(· 손실) 탄성률. 온도가 흔들리면 램프, 아니면 등온
+    스윕."""
+
+    label: str
+    temperature_k: np.ndarray
+    frequency_hz: np.ndarray
+    storage_pa: np.ndarray
+    loss_pa: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class TableRow:
+    temperature_k: float
+    storage_pa: float
+    loss_pa: float | None
+    tan_delta: float | None
+
+
+def _row(temperature_k: float, storage: float, loss: float | None) -> TableRow:
+    tan = loss / storage if loss is not None and storage > 0 else None
+    return TableRow(temperature_k, storage, loss, tan)
+
+
+def modulus_table(
+    segments: Sequence[Segment],
+    frequency_hz: float,
+    *,
+    spread_limit_k: float = 1.0,
+) -> tuple[list[TableRow], list[str]]:
+    """고른 주파수에서 **온도별** 저장 · 손실 탄성률과 tan δ. `(줄, 메모)`.
+
+    - **등온 스윕**(곡선 안 온도 흔들림 ≤ `spread_limit_k`): 온도는 중앙값, 값은 log f 대 log E
+      로 보간한다. 그 주파수가 스윕 범위 밖이면 **그 온도는 뺀다** — 외삽하지 않는다.
+    - **램프**(흔들림이 크다): 그 주파수(상대 1%)의 점을 고른다. 주파수 사이를 보간하지
+      않는다 — 램프에서는 이웃 점이 다른 온도라, 보간하면 두 온도를 섞는다.
+
+    가까운 온도(≤ 0.1 K)는 한 줄로 합친다. 줄이 하나도 없으면 빈 목록과 까닭을 돌려준다.
+    """
+    if not math.isfinite(frequency_hz) or frequency_hz <= 0:
+        raise ViscoelasticError(f"주파수가 양수가 아닙니다: {frequency_hz}")
+    target = math.log10(frequency_hz)
+    rows: list[TableRow] = []
+    notes: list[str] = []
+    for segment in segments:
+        temperature = np.asarray(segment.temperature_k, dtype=np.float64)
+        frequency = np.asarray(segment.frequency_hz, dtype=np.float64)
+        storage = np.asarray(segment.storage_pa, dtype=np.float64)
+        loss = (
+            np.asarray(segment.loss_pa, dtype=np.float64)
+            if segment.loss_pa is not None
+            else None
+        )
+        usable = (
+            np.isfinite(temperature)
+            & np.isfinite(frequency)
+            & np.isfinite(storage)
+            & (frequency > 0)
+            & (storage > 0)
+        )
+        if not usable.any():
+            notes.append(f"'{segment.label}' 에 쓸 점이 없어 뺐습니다.")
+            continue
+        spread = float(np.ptp(temperature[usable]))
+        if spread <= spread_limit_k:
+            log_f = np.log10(frequency[usable])
+            order = np.argsort(log_f)
+            log_f = log_f[order]
+            if target < log_f[0] - 1e-12 or target > log_f[-1] + 1e-12:
+                notes.append(
+                    f"'{segment.label}' 은 {10 ** log_f[0]:.4g}~{10 ** log_f[-1]:.4g} Hz 를 "
+                    "쟀습니다 "
+                    f"— {frequency_hz:g} Hz 가 범위 밖이라 그 온도를 뺐습니다(외삽하지 "
+                    "않습니다)."
+                )
+                continue
+            log_e = np.log10(storage[usable][order])
+            value = float(10 ** np.interp(target, log_f, log_e))
+            loss_value = None
+            if loss is not None:
+                lossy = loss[usable][order]
+                if np.all(np.isfinite(lossy)) and np.all(lossy > 0):
+                    loss_value = float(10 ** np.interp(target, log_f, np.log10(lossy)))
+            rows.append(_row(float(np.median(temperature[usable])), value, loss_value))
+            continue
+        near = usable & (np.abs(frequency - frequency_hz) <= FREQUENCY_MATCH * frequency_hz)
+        if not near.any():
+            measured = sorted({float(f"{one:.4g}") for one in frequency[usable]})[:8]
+            notes.append(
+                f"'{segment.label}' 은 온도를 올리며 잰 곡선인데 {frequency_hz:g} Hz 점이 "
+                "없습니다 "
+                f"(있는 주파수: {', '.join(f'{one:g}' for one in measured)} Hz)."
+            )
+            continue
+        for index in np.flatnonzero(near):
+            loss_value = None
+            if loss is not None and math.isfinite(float(loss[index])) and loss[index] > 0:
+                loss_value = float(loss[index])
+            rows.append(_row(float(temperature[index]), float(storage[index]), loss_value))
+
+    rows.sort(key=lambda one: one.temperature_k)
+    merged: list[TableRow] = []
+    bunch: list[TableRow] = []
+    joined = 0
+
+    def flush() -> None:
+        nonlocal joined
+        if not bunch:
+            return
+        if len(bunch) > 1:
+            joined += len(bunch) - 1
+        losses = [one.loss_pa for one in bunch if one.loss_pa is not None]
+        merged.append(
+            _row(
+                float(np.mean([one.temperature_k for one in bunch])),
+                float(np.mean([one.storage_pa for one in bunch])),
+                float(np.mean(losses)) if len(losses) == len(bunch) else None,
+            )
+        )
+        bunch.clear()
+
+    for row in rows:
+        if bunch and row.temperature_k - bunch[0].temperature_k > TEMPERATURE_MERGE_K:
+            flush()
+        bunch.append(row)
+    flush()
+    if joined:
+        notes.append(f"{TEMPERATURE_MERGE_K} K 안의 같은 온도 {joined}점을 평균해 합쳤습니다.")
+    return merged, notes
+
+
+#: 시편 여럿의 표에서 **같은 온도**로 보는 어긋남(K). 등온 단의 실제 온도는 시편마다 이만큼
+#: 흔들린다 — 넓히면 전이 구간에서 다른 온도의 값을 섞는다(E′ 가 몇 K 에 열 배 변한다).
+AVERAGE_MATCH_K = 0.5
+
+
+@dataclass(frozen=True)
+class AveragedRow:
+    temperature_k: float
+    storage_pa: float
+    loss_pa: float | None
+    tan_delta: float | None
+    storage_cv: float | None
+    """E′ 의 변동계수(표준편차 ÷ 평균). 표가 하나면 없다."""
+    count: int
+
+
+def average_tables(
+    tables: Sequence[Sequence[TableRow]], *, match_k: float = AVERAGE_MATCH_K
+) -> tuple[list[AveragedRow], list[str]]:
+    """시편 여럿의 온도별 표를 **온도마다 평균**한다. `(줄, 메모)`.
+
+    첫 표의 줄과 다른 표의 줄을 ±`match_k` 안에서 짝짓는다 — 표마다 **어긋남이 작은 짝부터**
+    정하고 한 줄은 한 번만 쓴다(첫 표의 차례대로 정하면 앞 줄이 옆 줄의 더 가까운 짝을
+    가로챈다). **모든 표에 짝이 있는 온도만 남긴다** — 한 시편에만 있는 온도를 남기면 그
+    시편의 값이 평균 행세를 한다. 온도 · E′ · E″ · tan δ 는 열마다 산술 평균이고, E″ · tan δ 는
+    한 표라도 없으면 비운다. 표가 하나면 그 표 그대로다.
+    """
+    if not tables:
+        raise ViscoelasticError("평균할 표가 없습니다.")
+    reference, *others = [sorted(one, key=lambda row: row.temperature_k) for one in tables]
+    partner: list[dict[int, int]] = []
+    for table in others:
+        pairs = sorted(
+            (abs(row.temperature_k - anchor.temperature_k), mine, index)
+            for mine, anchor in enumerate(reference)
+            for index, row in enumerate(table)
+            if abs(row.temperature_k - anchor.temperature_k) <= match_k
+        )
+        found: dict[int, int] = {}
+        taken: set[int] = set()
+        for _, mine, index in pairs:
+            if mine in found or index in taken:
+                continue
+            found[mine] = index
+            taken.add(index)
+        partner.append(found)
+    rows: list[AveragedRow] = []
+    dropped: list[float] = []
+    used: list[set[int]] = [set() for _ in others]
+    for mine, anchor in enumerate(reference):
+        if any(mine not in found for found in partner):
+            dropped.append(anchor.temperature_k)
+            continue
+        for position, found in enumerate(partner):
+            used[position].add(found[mine])
+        bunch = [
+            anchor,
+            *(others[position][found[mine]] for position, found in enumerate(partner)),
+        ]
+        storage = np.array([one.storage_pa for one in bunch])
+        losses = [one.loss_pa for one in bunch if one.loss_pa is not None]
+        tans = [one.tan_delta for one in bunch if one.tan_delta is not None]
+        rows.append(
+            AveragedRow(
+                temperature_k=float(np.mean([one.temperature_k for one in bunch])),
+                storage_pa=float(np.mean(storage)),
+                loss_pa=float(np.mean(losses)) if len(losses) == len(bunch) else None,
+                tan_delta=float(np.mean(tans)) if len(tans) == len(bunch) else None,
+                storage_cv=(
+                    float(np.std(storage, ddof=1) / np.mean(storage))
+                    if len(bunch) > 1
+                    else None
+                ),
+                count=len(bunch),
+            )
+        )
+    notes: list[str] = []
+    if dropped:
+        shown = ", ".join(f"{one - 273.15:.1f}" for one in dropped[:8])
+        more = f" 외 {len(dropped) - 8}개" if len(dropped) > 8 else ""
+        notes.append(
+            f"시편 {len(tables)}개 모두에 ±{match_k:g} K 안으로 있지 않은 온도 "
+            f"{len(dropped)}개를 뺐습니다({shown} °C{more})."
+        )
+    extra = sum(len(table) - len(used[position]) for position, table in enumerate(others))
+    if extra:
+        notes.append(f"다른 시편의 줄 중 모든 시편과 짝이 맞지 않은 {extra}개도 뺐습니다.")
+    return rows, notes
+
+
+#: 격자 평균의 기본 간격(K) — 2026-11-14, VOC 48.
+GRID_STEP_K = 1.0
+#: 합집합에서 같은 온도로 보는 폭(K).
+UNION_MATCH_K = 0.5
+#: 표의 점 간격이 격자의 이만큼(배) 넘게 넓으면 「잰 온도 사이는 보간」 이라고 말한다.
+GRID_SPARSE_RATIO = 5.0
+#: 평균하는 방식 — `matched`(지금 · 모든 시편에 짝이 있는 온도만) · `grid` · `union`.
+AVERAGE_METHODS = ("matched", "grid", "union")
+
+
+def _log_mean(values: Sequence[float]) -> float:
+    """로그 평균(기하 평균). E′ 는 전이 구간에서 몇 자릿수가 바뀌어, 그냥 평균하면 큰 값 쪽으로
+    쏠리고 전이가 넓어진다."""
+    return float(np.exp(np.mean(np.log(np.asarray(values, dtype=float)))))
+
+
+def _merged(temperature: float, bunch: Sequence[TableRow]) -> AveragedRow:
+    storage = [one.storage_pa for one in bunch]
+    losses = [one.loss_pa for one in bunch if one.loss_pa is not None and one.loss_pa > 0]
+    loss = _log_mean(losses) if len(losses) == len(bunch) else None
+    mean_storage = _log_mean(storage)
+    return AveragedRow(
+        temperature_k=temperature,
+        storage_pa=mean_storage,
+        loss_pa=loss,
+        tan_delta=loss / mean_storage if loss is not None else None,
+        storage_cv=(
+            float(np.std(storage, ddof=1) / np.mean(storage)) if len(bunch) > 1 else None
+        ),
+        count=len(bunch),
+    )
+
+
+def _thin_rows_note(rows: Sequence[AveragedRow], tables: int) -> list[str]:
+    thin = [one for one in rows if one.count < 2]
+    if tables < 2 or not thin:
+        return []
+    return [
+        f"기여 시편이 2개 미만인 온도 {len(thin)}개가 있습니다 — 그 줄은 한 시편의 값입니다"
+        "(줄마다 「시편 수」 를 보세요)."
+    ]
+
+
+def average_grid(
+    tables: Sequence[Sequence[TableRow]], *, step_k: float = GRID_STEP_K
+) -> tuple[list[AveragedRow], list[str]]:
+    """**공통 온도 격자**에서 평균한다(2026-11-14, VOC 48). `(줄, 메모)`.
+
+    시편마다 **자기가 잰 온도 범위 안에서만** log E′ · log E″ 를 선형 보간하고(잰 범위 밖으로
+    늘이지 않는다), 격자 온도마다 기여한 시편으로 로그 평균한다. 온도를 올리며 잰 시험은
+    시편마다 점이 찍힌 온도가 조금씩 달라 짝짓기(`average_tables`)로는 거의 다 빠졌다(간격 1.5
+    K 이상이면 0줄). 줄마다 기여 시편 수(`count`)를 단다.
+    """
+    if not tables:
+        raise ViscoelasticError("평균할 표가 없습니다.")
+    if not step_k > 0:
+        raise ViscoelasticError("격자 간격은 0 보다 커야 합니다.")
+    usable = [
+        sorted((row for row in one if row.storage_pa > 0), key=lambda row: row.temperature_k)
+        for one in tables
+    ]
+    usable = [one for one in usable if len(one) >= 2]
+    if not usable:
+        raise ViscoelasticError("보간할 표가 없습니다 — 표마다 온도가 둘 이상이어야 합니다.")
+    low = min(one[0].temperature_k for one in usable)
+    high = max(one[-1].temperature_k for one in usable)
+    grid = np.arange(np.ceil(low / step_k) * step_k, high + 1e-9, step_k)
+    rows: list[AveragedRow] = []
+    for temperature in grid:
+        bunch: list[TableRow] = []
+        for table in usable:
+            xs = np.array([row.temperature_k for row in table])
+            if not xs[0] <= temperature <= xs[-1]:
+                continue  # 이 시편이 안 잰 온도 — 늘이지 않는다
+            storage = float(
+                np.exp(np.interp(temperature, xs, np.log([r.storage_pa for r in table])))
+            )
+            losses = [
+                row.loss_pa for row in table if row.loss_pa is not None and row.loss_pa > 0
+            ]
+            loss = (
+                float(np.exp(np.interp(temperature, xs, np.log(losses))))
+                if len(losses) == len(table)
+                else None
+            )
+            bunch.append(_row(float(temperature), storage, loss))
+        if bunch:
+            rows.append(_merged(float(temperature), bunch))
+    # 「외삽 없음」 이라 쓰면 카드 각주 판정(`app.shared.card_notes`)이 「외삽」 표지로 경고로
+    # 셌다 — 시편 평균 격자 카드가 전부 워크벤치 경고 카드로 섰다(2026-11-14 검토).
+    notes = [
+        f"{step_k:g} K 격자에서 시편마다 잰 범위 안에서만 log E′ 를 보간해 평균했습니다"
+        "(로그 평균 · 잰 범위 밖으로 늘이지 않음)."
+    ]
+    # **한 온도씩 잰 시험에 격자를 쓰면 줄을 지어낸다**(2026-11-14 검토) — 20 K 간격으로 잰 표
+    # 셋을 1 K 격자로 평균하면 잰 온도 사이 줄이 보간으로 생기고 「시편 3」 이 찍힌다. 전이
+    # 구간에서는 그 줄이 참값의 0.70배였다(실측). 막지 않고 말한다.
+    steps = [
+        float(np.median(np.diff([row.temperature_k for row in one])))
+        for one in usable
+        if len(one) >= 2
+    ]
+    widest = max(steps, default=0.0)
+    if widest > GRID_SPARSE_RATIO * step_k:
+        notes.append(
+            f"표의 점 간격이 {widest:.3g} K 로 격자({step_k:g} K)보다 훨씬 넓습니다 — 잰 온도 "
+            "사이의 줄은 보간한 값입니다. 한 온도씩 잰 시험이면 「온도 모으기」 로 평균하세요."
+        )
+    return rows, [*notes, *_thin_rows_note(rows, len(tables))]
+
+
+def average_union(
+    tables: Sequence[Sequence[TableRow]], *, match_k: float = UNION_MATCH_K
+) -> tuple[list[AveragedRow], list[str]]:
+    """시편마다 잰 온도를 **모두 모은 표**(2026-11-14, VOC 48). `(줄, 메모)`.
+
+    한 온도씩 잰 시험(25 · 50 · 75 °C 를 시편마다 따로)은 짝짓기로는 한 표로 못 합쳤다. 온도
+    차례로 늘어놓고 ±`match_k` 안의 줄을 같은 온도로 보아 로그 평균한다. 줄마다 기여 시편 수를
+    단다.
+
+    **시편마다 먼저 평균한 뒤 시편끼리 평균한다**(2026-11-14 검토). 묶인 점을 모두 한데 로그
+    평균했더니 촘촘하게 잰 시편 하나가 평균을 끌었다 — E′ 가 20 % 낮은 시편이 0.3 K 간격으로
+    세 점을 넣자 0.928 이어야 할 평균이 0.898 이 됐고, 변동계수도 시편이 아니라 점으로 셌다.
+    """
+    if not tables:
+        raise ViscoelasticError("평균할 표가 없습니다.")
+    pooled = sorted(
+        (
+            (row.temperature_k, index, row)
+            for index, one in enumerate(tables)
+            for row in one
+            if row.storage_pa > 0
+        ),
+        key=lambda one: one[0],
+    )
+    rows: list[AveragedRow] = []
+    bunch: list[tuple[float, int, TableRow]] = []
+
+    def flush() -> None:
+        if not bunch:
+            return
+        per_specimen: list[TableRow] = []
+        for index in dict.fromkeys(one[1] for one in bunch):
+            mine = [one[2] for one in bunch if one[1] == index]
+            losses = [r.loss_pa for r in mine if r.loss_pa is not None and r.loss_pa > 0]
+            per_specimen.append(
+                _row(
+                    float(np.mean([r.temperature_k for r in mine])),
+                    _log_mean([r.storage_pa for r in mine]),
+                    _log_mean(losses) if len(losses) == len(mine) else None,
+                )
+            )
+        temperature = float(np.mean([one.temperature_k for one in per_specimen]))
+        rows.append(_merged(temperature, per_specimen))
+        bunch.clear()
+
+    for item in pooled:
+        if bunch and item[0] - bunch[0][0] > match_k:
+            flush()
+        bunch.append(item)
+    flush()
+    notes = [
+        f"시편마다 잰 온도를 모두 모아 ±{match_k:g} K 안을 같은 온도로 보고 로그 평균했습니다."
+    ]
+    return rows, [*notes, *_thin_rows_note(rows, len(tables))]

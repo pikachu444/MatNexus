@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.modules.workbench.models import ITEM_KINDS
+from app.shared.access import EditAccessOut
 
 #: 한 작업에 담을 수 있는 수. **막는 값이 아니라 사고를 막는 값이다** — 실수로
 #: 전부 고른 채 담으면 화면이 수백 줄을 그린다.
@@ -61,6 +62,8 @@ class ItemOut(BaseModel):
     """이 대상이 딸린 재료. **주소가 아니라 id 다** — 화면이 「그 재료로 가기」 를
     그린다. 글로벌 피팅은 재료 화면에 있는데(ADR 0020) 바구니에는 시험이 담기므로,
     이것이 없으면 사람이 재료를 이름으로 찾아 들어가야 한다."""
+    material_label: str | None = None
+    """그 재료의 이름. 「담은 시험의 재료로 카드 만들기」 가 이름으로 권한다(ADR 0058)."""
 
     missing: bool = False
     """**가리키던 것이 사라졌다.** 담아 두는 것은 메모라서 대상이 지워질 수 있고,
@@ -84,6 +87,9 @@ class RunOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    access: EditAccessOut | None = None
+    """**이 사람이** 이어 할 수 있나(ADR 0035 3단계). 보기는 전원이다 — 못 하면 화면은
+    읽기로만 열고, 누구의 작업인지 말한다."""
 
 
 class RunDetailOut(RunOut):

@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { DIMENSIONS, SIGNIFICANT_DIGITS, SI_BY_DIMENSION, UNITS_BY_DIMENSION, axisLabel, conditionUnits, display, formatScalar, formatValue, fromDisplay, significant, spanToDisplay, toDisplay } from '@/shared/units'
+import { DIMENSIONS, SIGNIFICANT_DIGITS, SI_BY_DIMENSION, UNITS_BY_DIMENSION, axisLabel, conditionUnits, display, formatCondition, formatScalar, formatSpan, formatValue, fromDisplay, significant, spanToDisplay, toDisplay, unreadableNumbers } from '@/shared/units'
 
 describe('저장 단위와 표시 단위', () => {
   it('저장은 SI, 표시는 실무 단위', () => {
@@ -155,6 +155,15 @@ describe('온도 — 원점이 다른 유일한 단위', () => {
   })
 })
 
+describe('차이(폭)의 표시', () => {
+  it('온도 폭은 오프셋을 빼지 않는다 — 표준편차 · WLF C2', () => {
+    // 2026-11-15 전반 점검: 51.6 K 가 「-221.6 °C」 로 섰다.
+    expect(formatSpan(51.6, 'K')).toBe('51.6 °C')
+    expect(formatScalar(324.75, 'K')).toBe('51.6 °C') // 절대온도는 그대로 뺀다
+    expect(formatSpan(3e6, 'Pa')).toBe('3 MPa') // 오프셋이 없는 단위는 같다
+  })
+})
+
 describe('스칼라 표시 — 환산이 한 곳에만 있어야 한다', () => {
   it('응력은 크기에 따라 MPa·GPa 를 오간다', () => {
     // 205000 MPa 로 적힌 탄성계수는 아무도 안 읽는다.
@@ -212,5 +221,35 @@ describe('유효숫자', () => {
     // 그때 사람은 둘 중 어느 것이 진짜인지 묻는다. 실제로 그랬다(5·4·무제한).
     expect(significant(77.748477312)).toBe(77.75)
     expect(SIGNIFICANT_DIGITS).toBe(4)
+  })
+})
+
+describe('선언 물성 점의 조건 글', () => {
+  // 유전율은 주파수, 굴절률은 파장, 나머지는 온도(2026-10-01). 표시 전용 — 저장은 SI.
+  it('주파수는 값이 1 이상이 되는 가장 큰 접두어로', () => {
+    expect(formatCondition({ frequency_hz: 1e9 })).toBe('1 GHz')
+    expect(formatCondition({ frequency_hz: 2.5e6 })).toBe('2.5 MHz')
+    expect(formatCondition({ frequency_hz: 50 })).toBe('50 Hz')
+  })
+
+  it('파장은 nm, 온도는 표의 표시 단위로', () => {
+    expect(formatCondition({ wavelength_m: 589e-9 })).toBe('589 nm')
+    expect(formatCondition({ temperature_k: 296.15 })).toBe(`23 ${display('K', 'temperature').unit}`)
+    expect(formatCondition({})).toBeNull()
+  })
+})
+
+describe('숫자 칸 읽기', () => {
+  it('비운 칸은 「안 적음」 이고, 숫자가 아닌 글자만 댄다', () => {
+    // 2026-11-28: 「0,3」 이 NaN → null 로 가서 서버 값이 지워졌다.
+    expect(
+      unreadableNumbers([
+        ['밀도', '7.85e-9'],
+        ['푸아송비', '0,3'],
+        ['두께', ''],
+        ['폭', ' 1.2mm '],
+        ['길이', ' 12 '],
+      ])
+    ).toEqual(['푸아송비', '폭'])
   })
 })

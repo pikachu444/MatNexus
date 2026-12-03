@@ -538,6 +538,176 @@ class Test눈금_매핑:
         internal = [one for one in got.json()["hits"] if one["world"] == "internal"]
         assert [one["value"] for one in internal] == [60.0]
 
+    def test_상한은_범위_안의_것에_건다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        hardness: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """그 항목을 든 시료가 상한보다 많아도 범위 안의 것은 온다(2026-10-04).
+
+        전에는 상한을 「그 항목을 든 시료」 에 걸고 범위는 나중에 봐서, 범위 밖 시료가 상한을
+        채우면 범위 안의 것이 빠졌다 — 검색이 「없다」 고 틀리게 답했다.
+        """
+        from app.shared import property_search
+
+        made = client.post(
+            "/api/catalog/properties/links",
+            json={
+                "property_key": "mechanical.hardness_vickers",
+                "item": "경도",
+                "scale": "HV",
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        material = client.post(
+            "/api/materials",
+            json={
+                "family": "Metal",
+                "category": "Steel",
+                "grade": "CAP",
+                "spec_thickness": 1.0,
+            },
+            headers=admin_headers,
+        ).json()
+        # 범위 밖(900)을 먼저 넣는다 — 상한 1 이면 그것이 자리를 채운다.
+        for lot, value in (("C-1", 900), ("C-2", 200)):
+            sample = client.post(
+                f"/api/materials/{material['id']}/samples",
+                json={"lot_no": lot},
+                headers=admin_headers,
+            ).json()
+            saved = client.patch(
+                f"/api/samples/{sample['id']}",
+                json={
+                    "declared_properties": [
+                        {
+                            "item": "경도",
+                            "points": [{"value": value}],
+                            "scale": "HV",
+                            "source": "datasheet",
+                            "reference": "MTC-CAP",
+                        }
+                    ]
+                },
+                headers=admin_headers,
+            )
+            assert saved.status_code == 200, saved.text
+
+        monkeypatch.setattr(property_search, "MAX_ROWS", 1)
+        got = client.get(
+            SEARCH,
+            params={"q": "mechanical.hardness_vickers", "unit": "HV", "min": 20, "max": 300},
+            headers=admin_headers,
+        )
+        assert got.status_code == 200, got.text
+        internal = [one for one in got.json()["hits"] if one["world"] == "internal"]
+        assert [one["value"] for one in internal] == [200.0]
+
+    def test_물성_지도와_카드도_눈금으로_고른다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], hardness: None
+    ) -> None:
+        """검색은 눈금을 가렸는데 **물성 지도 · 카드 채우기는 안 가렸다**(2026-10-04).
+
+        항목 → 키를 사전에 접어 넣어서, 연결이 여럿인 「경도」 는 DB 가 마지막에 준 줄의 키
+        하나로 갔다 — HV 200 과 HRC 60 이 한 키 아래 섰다. 「관련」 연결도 같은 물성으로
+        읽었다.
+        """
+        import uuid
+
+        from app.shared import coverage
+
+        for key, scale in (
+            ("mechanical.hardness_vickers", "HV"),
+            ("mechanical.hardness_rockwell", "HRC"),
+        ):
+            made = client.post(
+                "/api/catalog/properties/links",
+                json={"property_key": key, "item": "경도", "scale": scale},
+                headers=admin_headers,
+            )
+            assert made.status_code == 201, made.text
+        # 「관련」 연결은 같은 물성이 아니다 — 이것까지 읽으면 HRC 가 두 키로 갈려 못 잇는다.
+        term = db.scalar(select(VocabularyTerm).where(VocabularyTerm.value == "경도"))
+        assert term is not None
+        db.add(
+            PropertyLink(
+                property_key="mechanical.hardness_vickers",
+                term_id=term.id,
+                kind="related",
+                scale="HRC",
+            )
+        )
+        db.commit()
+        material = client.post(
+            "/api/materials",
+            json={
+                "family": "Metal",
+                "category": "Steel",
+                "grade": "MAP",
+                "spec_thickness": 1.0,
+            },
+            headers=admin_headers,
+        ).json()
+        for lot, scale, value in (("M-1", "HV", 200), ("M-2", "HRC", 60)):
+            sample = client.post(
+                f"/api/materials/{material['id']}/samples",
+                json={"lot_no": lot},
+                headers=admin_headers,
+            ).json()
+            saved = client.patch(
+                f"/api/samples/{sample['id']}",
+                json={
+                    "declared_properties": [
+                        {
+                            "item": "경도",
+                            "points": [{"value": value}],
+                            "scale": scale,
+                            "source": "datasheet",
+                            "reference": "MTC-MAP",
+                        }
+                    ]
+                },
+                headers=admin_headers,
+            )
+            assert saved.status_code == 200, saved.text
+
+        found = coverage.collect(db, uuid.UUID(material["id"]))
+        by_key = {
+            row.key: sorted(one.value_si for one in row.entries if one.origin == "internal")
+            for row in found.properties
+        }
+        assert by_key.get("mechanical.hardness_vickers") == [200.0], by_key
+        assert by_key.get("mechanical.hardness_rockwell") == [60.0], by_key
+
+        links = coverage.item_links(db)
+        assert links.key_of("경도", "HRC") == "mechanical.hardness_rockwell"
+        # 눈금을 모르면 넷 중 하나를 짐작하지 않는다.
+        assert links.key_of("경도") is None
+
+    def test_같은_물성_연결이_둘이면_잇지_않는다(self) -> None:
+        """눈금 없는 항목이 같은 물성으로 두 키에 이어졌으면(사람의 실수다) 하나를 짐작하지
+        않는다.
+
+        짐작하면 밀도 자리에 겉보기 밀도가 실리고 숫자는 그럴듯하다 — 안 실리고 「안 이어진
+        것」 에 서야 사람이 연결 화면을 본다.
+        """
+        from app.shared.coverage import ItemLinks
+
+        links = ItemLinks(
+            {
+                "밀도": {None: frozenset({"physical.density", "physical.bulk_density"})},
+                "비열": {None: frozenset({"thermal.specific_heat"})},
+            }
+        )
+        assert links.key_of("밀도") is None
+        assert links.keys_of("밀도") == {"physical.density", "physical.bulk_density"}
+        # 눈금 없이 이은 연결은 어느 눈금의 값이든 받는다.
+        assert links.key_of("비열", "HV") == "thermal.specific_heat"
+        assert links.key_of("없는 항목") is None
+
 
 class Test값으로_찾기:
     """**「항복응력이 200MPa 근처인 재료」** — 이름 해소 + 단위 환산 + 범위."""
@@ -603,8 +773,9 @@ class Test값으로_찾기:
         ).json()
         assert got["resolved"]["key"] == YIELD_STRENGTH[0]
         assert got["range_si"] == pytest.approx([180e6, 220e6]), "±10% 로 편다"
-        assert [one["value"] for one in got["hits"]] == [180.0, 200.0], (
-            "300 MPa 는 범위 밖이다"
+        # **가까운 순이다**(2026-09-20) — 200 근처를 물었으니 200 이 먼저, 300 은 범위 밖.
+        assert [one["value"] for one in got["hits"]] == [200.0, 180.0], (
+            "300 MPa 는 범위 밖이고, near 는 가까운 것부터다"
         )
         assert got["hits"][0]["unit"] == "MPa", "물어본 단위로 되돌려 준다"
 
@@ -954,3 +1125,42 @@ class Test축_칸_맞추기:
         assert fields["measured_key"]["choices"]  # 레지스트리에서 채운다
         # 두 번째는 할 일이 없다.
         assert refresh_builtin_axis_fields(db) == []
+
+
+@pytest.mark.usefixtures("definitions")
+class Test뜻_검색은_글자가_못_맞힐_때만:
+    """**글자가 정확히 맞으면 임베딩을 안 부른다**(2026-10-26) — 값 검색마다 0.4~0.6 초였다."""
+
+    def _asked(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        from app.shared import semantic
+
+        asked: list[str] = []
+
+        def search(_db: Any, text: str, *_args: Any, **_kwargs: Any) -> list[Any]:
+            asked.append(text)
+            return []
+
+        monkeypatch.setattr(semantic, "search", search)
+        return asked
+
+    def test_키_이름이_맞으면_뜻을_묻지_않는다(
+        self, db: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.shared import property_names
+
+        asked = self._asked(monkeypatch)
+        for text in ("mechanical.yield_strength", "항복강도"):
+            found = property_names.resolve(db, text, limit=5)
+            assert found[0].key == "mechanical.yield_strength"
+        assert asked == []
+
+    def test_글자가_못_맞히면_여전히_뜻을_묻는다(
+        self, db: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.shared import property_names
+
+        asked = self._asked(monkeypatch)
+        # 「항복」 은 두 물성에 부분으로만 걸린다 — 통째로 맞은 것이 없다.
+        property_names.resolve(db, "항복", limit=5)
+        property_names.resolve(db, "무르는 온도", limit=5)
+        assert asked == ["항복", "무르는 온도"]

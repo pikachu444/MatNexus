@@ -6,7 +6,7 @@
  * 다음에 뽑는 덱이 달라지는데, 파일은 사람 컴퓨터에 있고 서버에는 흔적이 없다.
  */
 
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -15,16 +15,20 @@ import ExportProfilesPage from '@/modules/fitting/ExportProfilesPage'
 import { makeFile, toFileEntry } from '@/modules/fitting/profileFile'
 
 const exportProfiles = vi.fn()
+const formats = vi.fn()
 const createExportProfile = vi.fn()
 const saveExportProfile = vi.fn()
+const setExportProfileActive = vi.fn()
 
 vi.mock('@/modules/fitting/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/fitting/api')>()),
   fittingApi: {
     exportProfiles: () => exportProfiles(),
+    builtinFormats: () => formats(),
     createExportProfile: (...args: unknown[]) => createExportProfile(...args),
     saveExportProfile: (...args: unknown[]) => saveExportProfile(...args),
     removeExportProfile: vi.fn(),
+    setExportProfileActive: (...args: unknown[]) => setExportProfileActive(...args),
     unitSystems: () =>
       Promise.resolve([
         {
@@ -73,8 +77,22 @@ function show() {
   )
 }
 
+//: 기본 제공 형식 — 하나는 **내려져 있다**(사연과 함께 선다).
+const FORMATS = [
+  { key: 'ansys_elastic', label: 'ANSYS (선형)', extension: 'mac', describe: 'MP,EX', hold: null },
+  {
+    key: 'ansys_plastic',
+    label: 'ANSYS (탄소성)',
+    extension: 'mac',
+    describe: 'TB,PLASTIC',
+    hold: { reason: '표가 한 칸 밀렸다', held_by_name: '관리자', held_at: '2026-09-27T00:00:00Z' },
+  },
+]
+
 beforeEach(() => {
   exportProfiles.mockReset()
+  formats.mockReset()
+  formats.mockResolvedValue(FORMATS)
   createExportProfile.mockReset()
   saveExportProfile.mockReset()
   exportProfiles.mockResolvedValue([LSDYNA])
@@ -206,5 +224,108 @@ describe('내보내기', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: '전부 내보내기' })).toBeDisabled()
     )
+  })
+})
+
+describe('기본 제공 형식', () => {
+  it('코드 형식을 솔버로 묶어 보인다', async () => {
+    // 이 화면에 정의만 뜨니 「ANSYS 는 정의 하나뿐」 으로 읽혔다(2026-09-27).
+    show()
+    expect(await screen.findByText('ANSYS (탄소성)')).toBeInTheDocument()
+    expect(screen.getByText('ANSYS (선형)')).toBeInTheDocument()
+    expect(screen.getAllByText('ANSYS')).toHaveLength(1)
+  })
+
+  it('내려진 형식은 사연과 함께 서고 시스템 관리자가 다시 쓸 수 있다', async () => {
+    // 내보내기 메뉴에서는 사라진다 — 「어제 있던 형식이 왜 없나」 를 여기서 본다.
+    show()
+    // **사연(데이터)을 기다린다.** 「사용 중단」 은 머리 설명글에도 있어서 데이터보다 먼저
+    // 선다 — 전에는 그것을 기다린 뒤 사연을 곧바로 찾아서, 부하가 걸린 실행에서 아직 안
+    // 그려진 표를 봤다(2026-09-29, 여러 파일을 함께 돌릴 때만 떨어졌다).
+    const reason = await screen.findByText(/표가 한 칸 밀렸다/)
+    // 표시와 「다시 쓰기」 는 **그 형식의 줄에** 선다.
+    const row = reason.closest('tr') as HTMLElement
+    expect(within(row).getByText('사용 중단')).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: '다시 쓰기' })).toBeInTheDocument()
+    // 내려지지 않은 것에는 「사용 중단」 단추가 선다.
+    expect(screen.getAllByRole('button', { name: '사용 중단' })).toHaveLength(1)
+  })
+})
+
+/**
+ * 정의판 켜기 · 끄기(2026-10-02) — 설계는 「코드판을 사용 중단하고 정의판을 켠다」 였는데 화면에
+ * 켜는 단추가 없었다.
+ */
+describe('정의판 켜기 · 끄기', () => {
+  /** 내려진 `ansys_plastic` 의 정의판 — 꺼져 있다. */
+  const HELD_TWIN = {
+    ...LSDYNA,
+    id: 'p2',
+    key: 'ansys_plastic_def',
+    label: 'ANSYS (탄소성) · 정의',
+    owner_workspace_slug: null,
+    owner_workspace_name: null,
+    is_active: false,
+    twin_of: 'ansys_plastic',
+    twin_held: true,
+  }
+  /** 살아 있는 `ansys_elastic` 의 정의판 — 꺼져 있다. */
+  const LIVE_TWIN = {
+    ...HELD_TWIN,
+    id: 'p3',
+    key: 'ansys_elastic_def',
+    label: 'ANSYS (선형) · 정의',
+    twin_of: 'ansys_elastic',
+    twin_held: false,
+  }
+
+  beforeEach(() => {
+    setExportProfileActive.mockReset()
+    setExportProfileActive.mockResolvedValue({})
+    exportProfiles.mockResolvedValue([LSDYNA, HELD_TWIN, LIVE_TWIN])
+  })
+
+  it('꺼진 정의는 「꺼짐」, 정의판은 짝인 형식과 함께 선다', async () => {
+    show()
+    const row = (await screen.findByText('ANSYS (탄소성) · 정의')).closest('tr') as HTMLElement
+    expect(within(row).getByText('꺼짐')).toBeInTheDocument()
+    expect(within(row).getByText('정의판 · ansys_plastic')).toBeInTheDocument()
+  })
+
+  it('목록의 단추로 켜고 끈다', async () => {
+    const user = userEvent.setup()
+    show()
+    await user.click(await screen.findByRole('button', { name: 'ANSYS (탄소성) · 정의 켜기' }))
+    expect(setExportProfileActive).toHaveBeenCalledWith('ansys_plastic_def', true)
+
+    await user.click(screen.getByRole('button', { name: 'LS-DYNA 끄기' }))
+    expect(setExportProfileActive).toHaveBeenLastCalledWith('lsdyna', false)
+  })
+
+  it('짝인 형식이 살아 있으면 켜기 전에 묻고, 거절하면 안 켠다', async () => {
+    const user = userEvent.setup()
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    show()
+
+    await user.click(await screen.findByRole('button', { name: 'ANSYS (선형) · 정의 켜기' }))
+
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('두 줄'))
+    expect(setExportProfileActive).not.toHaveBeenCalled()
+    confirm.mockRestore()
+  })
+
+  it('내린 형식의 줄에서 바로 그 정의판을 켠다', async () => {
+    const user = userEvent.setup()
+    show()
+    const held = (await screen.findByText('표가 한 칸 밀렸다', { exact: false })).closest(
+      'tr'
+    ) as HTMLElement
+
+    await user.click(await within(held).findByRole('button', { name: '정의판 켜기' }))
+
+    expect(setExportProfileActive).toHaveBeenCalledWith('ansys_plastic_def', true)
+    // 살아 있는 형식의 줄에는 정의판 단추가 없다 — 평소에는 만질 일이 없다.
+    const live = screen.getByText('MP,EX').closest('tr') as HTMLElement
+    expect(within(live).queryByRole('button', { name: /정의판/ })).not.toBeInTheDocument()
   })
 })

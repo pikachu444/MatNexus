@@ -117,6 +117,30 @@ class Test칸_폭:
         assert len(line) == 40, f"20칸 둘이어야 하는데 {len(line)}칸입니다: {line!r}"
         assert line == f"{200e9:>20.9E}{0.3:>20.9E}"
 
+    def test_fit_은_칸을_늘_채우고_칸에_드는_만큼_정확하다(self) -> None:
+        """LS-DYNA 10칸. 폭이 하나라도 넘치면 뒤 칸이 밀리고, 자릿수가 모자라면 고무의 ν 가
+        반올림되어 체적 탄성률이 달라진다(`template.fit` 주석)."""
+        values = [
+            0.49925, 0.49999, 193050.0, 7.9164e-9, 1 / 3, -1.2345678e-5, 0.0, -12.9,
+            2.8e9 / 0.6, 123456789012.0, 1e20,
+        ]  # fmt: skip
+        for value in values:
+            text = template.fit(value, 10)
+            assert len(text) == 10, (value, text)
+            assert abs(float(text) - value) <= 5e-5 * abs(value), (value, text)
+        # 지수가 세 자리인 음수도 칸을 넘지 않는다 — 자릿수를 덜 싣는다.
+        assert len(template.fit(-1.23456789e-100, 10)) == 10
+        # 되읽으면 같은 값이 되는 짧은 표기가 들어가면 그것이다.
+        assert template.fit(0.49925, 10) == "   0.49925"
+        assert template.fit(7.9164e-9, 10) == " 7.9164E-9"
+        assert template.fit(200e9, 10) == "   2.0E+11"
+        spec: dict[str, Any] = {
+            "lines": [{"fields": [{"value": "elastic.density", "format": ["fit", 10]}]}]
+        }
+        assert template.render(spec, deck()).text == "    7850.0\n"
+        with pytest.raises(export.ExportError, match="숫자가 아닙니다"):
+            template.fit(float("nan"), 10)
+
     def test_모르는_형식은_거절한다(self) -> None:
         """**조용히 자유 형식으로 떨어지면 안 된다** — 고정폭 솔버가 말없이 틀린
         덱을 받는다."""
@@ -308,3 +332,41 @@ class Test정의_줄과_덱_줄을_잇는다:
         }
         made = template.render(spec, deck(density=None, points=((0.0, 2.5e8), (0.1, 3.0e8))))
         assert made.spans == ((0, 0, 1), (1, 1, 2), (2, 2, 2), (3, 2, 4))
+
+
+#: 필수 요구 없이 유전율만 적는 사람 정의 — VOC 47 의 ADS · PowerSI 와 같은 꼴.
+ADS_LIKE: dict[str, Any] = {
+    "key": "deck_ads_like",
+    "label": "ADS 비슷한 정의",
+    "extension": "txt",
+    "describe": "유전율만 적는 사람 정의",
+    "lines": [{"text": "Er = {electrical.relative_permittivity}"}],
+}
+
+
+class Test필수_요구가_없는_정의:
+    """VOC 47(2026-11-14) — 사람이 만든 ADS · PowerSI 정의가 `needs` 없이 저장돼 모든 카드의
+    형식 목록에 떴고, 전기 블록이 없는 카드로 내면 빈 파일이 나왔다."""
+
+    def test_읽는_블록을_줄에서_모은다(self) -> None:
+        from matcore import cards
+
+        cards.load_builtin()
+        assert template.reads(ADS_LIKE) == ("electrical",)
+        assert template.reads(ABAQUS_DEFINITION)  # 씨앗 정의도 읽는 블록이 있다
+
+    def test_읽는_블록이_카드에_없으면_목록에_안_뜬다(self) -> None:
+        from matcore import cards
+
+        cards.load_builtin()
+        made = template.renderer_from_definition(ADS_LIKE)
+        missing = export.missing_for(deck(), made)
+        assert missing and "중 하나" in missing[0]
+        electrical = export.Deck(
+            name="CHIP",
+            solver_id=1,
+            blocks={"electrical": {"values": {"relative_permittivity": 4.2}}},
+        )
+        assert export.missing_for(electrical, made) == ()
+        # 읽는 블록을 모르는 형식(중립 JSON)은 그대로 — 무엇이든 싣는다.
+        assert export.missing_for(deck(), "json") == ()

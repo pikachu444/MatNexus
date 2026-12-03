@@ -4,16 +4,19 @@
  * 메뉴를 컴포넌트에서 분리해 두는 이유: 어떤 화면이 있어야 하는지가 한 곳에
  * 적혀 있어야 라우터·사이드바·권한이 서로 어긋나지 않는다. RA도 같은 형태다.
  *
- * `resolve` 는 부서(workspace) 스코프 경로다. 부서 모델은 Phase 1에서 들어오고,
- * 그전까지는 DEFAULT_WORKSPACE 를 쓴다.
+ * **부서가 주소를 정하지 않는다**(ADR 0035 3단계). 전에는 `resolve` 가 「지금 부서」 로
+ * `/w/<부서>/…` 를 지었고, 그 부서는 상단 선택기가 정했다. 보기는 전원이고 고칠 권한은
+ * 사람이 정하니 그 선택이 정하는 것이 없어져 둘 다 걷었다 — 메뉴는 전부 고정 주소다.
  */
 
 import {
+  BadgeCheck,
   Bell,
   BookOpen,
   Boxes,
   BookMarked,
   Building2,
+  ChartLine,
   ClipboardCheck,
   ClipboardList,
   FileCode2,
@@ -22,13 +25,16 @@ import {
   FlaskConical,
   Gauge,
   GitCompare,
+  History,
   Home,
   Layers,
+  Link2,
   ListTree,
   Lock,
   Megaphone,
   Package,
   Plug,
+  Rows3,
   Ruler,
   ScrollText,
   Server,
@@ -37,16 +43,13 @@ import {
   SlidersHorizontal,
   Split,
   Tags,
+  Trash2,
   Waypoints,
   UserCog,
-  Wrench,
   Users,
   Workflow,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-
-/** 부서 모델이 없는 동안 쓰는 임시 slug. Phase 1에서 실제 소속 부서로 대체된다. */
-export const DEFAULT_WORKSPACE = 'default'
 
 /**
  * 영역 — 사이드바 맨 위에서 갈라지는 두 세계.
@@ -67,19 +70,16 @@ export type NavRealm = 'material' | 'composite'
 
 export const REALM_ORDER: NavRealm[] = ['material', 'composite']
 
-export const REALMS: Record<
-  NavRealm,
-  { label: string; hint: string; home: (slug: string) => string }
-> = {
+export const REALMS: Record<NavRealm, { label: string; hint: string; home: string }> = {
   material: {
     label: '재료 물성',
     hint: '재료 → 시료 → 시편 → 시험 — 잰 값',
-    home: (slug) => `/w/${slug}`,
+    home: '/',
   },
   composite: {
     label: '복합 물성',
     hint: '부품 → 구성체 → 시험법 → 역공학 — 추정값',
-    home: () => '/composite',
+    home: '/composite',
   },
 }
 
@@ -98,10 +98,8 @@ export type NavAudience = 'everyone' | 'manager' | 'system_admin'
 export interface NavItem {
   label: string
   icon: LucideIcon
-  /** 고정 경로 */
-  to?: string
-  /** 부서 스코프 경로 */
-  resolve?: (slug: string) => string
+  /** 경로. **부서를 담지 않는다** — 「지금 부서」 가 없어졌다(ADR 0035 3단계). */
+  to: string
   /** NavLink 의 end 옵션 (부모 경로가 자식에도 활성화되지 않게) */
   end?: boolean
   /** 기본은 `everyone`. */
@@ -114,7 +112,12 @@ export interface NavItem {
   phase?: string
   /** 한 줄 설명. 개요 화면과 stub 화면이 같은 말을 하도록 여기 한 번만 적는다. */
   summary?: string
+  /** 사이드바가 이 항목 옆에 다는 수. 지금은 안 읽은 공지 하나뿐이다 — 팝업은 중요한
+   *  공지에만 켜므로, 나머지는 이 수가 아니면 게시판에 들어가 봐야 안다. */
+  counter?: NavCounter
 }
+
+export type NavCounter = 'unreadNotices'
 
 export interface NavGroup {
   /** 없으면 제목 없이 항목만 선다. **한 항목짜리 그룹에는 제목을 안 단다** —
@@ -134,7 +137,7 @@ export const NAV_GROUPS: NavGroup[] = [
     // 둘을 옮기고 나니 홈만 남았고, 하나짜리에 제목을 달면 「여기 더 있다」 로
     // 읽힌다.
     realm: 'material',
-    items: [{ label: '홈', icon: Home, resolve: (s) => `/w/${s}`, end: true }],
+    items: [{ label: '홈', icon: Home, to: '/', end: true }],
   },
   {
     // **데이터 사슬.** 재료 → 시편 → 시험 → 물성 카드 순으로 선다 — 화면의
@@ -159,6 +162,9 @@ export const NAV_GROUPS: NavGroup[] = [
       // 재료의 것만 보므로, "그 카드가 어느 재료였더라" 에 답할 데가 없었다.
       { label: '물성 카드', icon: FileDown, to: '/cards' },
       { label: '물성 분석', icon: GitCompare, to: '/compare' },
+      // **승인하면 등급이 오르는 선언 값**(2026-10-04, ADR 0049 의 열린 것). 재료마다 열어 봐야
+      // 알던 것을 한 목록으로 — 승인은 그 값의 화면에서 한다. 보기는 누구나다(ADR 0035).
+      { label: '승인 대기 값', icon: BadgeCheck, to: '/materials/declared-review' },
       // **사슬(재료→시편→시험→카드) 뒤, 사슬 밖의 절차.** 「이 시료의 이 물성을 재 달라」
       // 를 낸 부서와 받는 부서가 번호로 부르며 접수 → 시험 중 → 결과 전달 → 완료 로
       // 옮긴다. 항목에 시험이 붙고 결과가 채택되면 진행률이 저절로 오른다 — 사슬의
@@ -331,8 +337,16 @@ export const NAV_GROUPS: NavGroup[] = [
       //
       // **「미구현」 배지를 뗐다.** 목록에서 담을 수 있게 된 뒤에도 배지가 남아
       // 있어서, 담고 나서 **돌아올 자리로 안 읽혔다** — 실제로 그 자리에서 걸렸다.
-      { label: '워크벤치', icon: SlidersHorizontal, resolve: (s) => `/w/${s}/workbench` },
+      { label: '워크벤치', icon: SlidersHorizontal, to: '/workbench' },
       { label: '알림', icon: Bell, to: '/notifications' },
+      // **지운 것을 제 손으로 되살린다**(ADR 0035 3단계). 전에는 시스템 관리자만 봤다 —
+      // 잘못 누른 사람이 되돌릴 길이 없어서 부탁이 관리자에게 갔다. 내가 되살릴 수
+      // 있는 것만 보인다.
+      { label: '휴지통', icon: Trash2, to: '/trash' },
+      // **내 자료에 남이 한 일**(2026-09-25, ADR 0035 남은 것). 고칠 권한이 등록자 밖으로
+      // 넓어진 대가다 — 누가 손댔는지 등록자가 물을 자리가 없었다. 변경 이력(관리자)과 달리
+      // 제 자료의 기록만 보인다.
+      { label: '내 자료 변경 이력', icon: History, to: '/audit/mine' },
       // 팝업이었다가 화면이 됐다 — 액세스 토큰까지 붙자 팝업이 좁았다.
       { label: '내 정보', icon: UserCog, to: '/me' },
     ],
@@ -343,19 +357,25 @@ export const NAV_GROUPS: NavGroup[] = [
       // **한 진입점이다.** 둘로 서 있으면 「어느 쪽에 쓰지」 를 매번 묻는다 —
       // 위에서 내려오는 글과 아래에서 올라가는 글일 뿐, 사람에게는 같은
       // 게시판이다. 화면 안에서 탭으로 갈리고 주소는 그대로다(`SubTabs`).
-      { label: '공지 · VOC', icon: Megaphone, to: '/notices' },
+      { label: '공지 · VOC', icon: Megaphone, to: '/notices', counter: 'unreadNotices' },
       { label: '가이드', icon: BookOpen, to: '/guide' },
       // **고르는 사람이 목록을 볼 수 있어야 한다.** 기준정보는 시스템 관리자에게만
       // 보였는데, 그 값을 매일 드롭다운에서 고르는 것은 멤버다. 못 보면 찾는 값이
       // 없을 때 「아직 없다」 인지 「이름이 다르다」 인지 구별할 수 없다.
       //
       // 서버는 이미 열려 있었다(`GET /vocabularies` 는 `current_user`) — 막고
-      // 있던 것은 화면뿐이었다. 고치는 자리는 '관리' 의 「기준정보 편집」 이다.
+      // 있던 것은 화면뿐이었다. 고치는 자리는 '관리' 의 「온톨로지 편집」 이다.
       // **단위도 이 안에 있다.** 따로 세웠다가 넣었다 — 사람이 폼에서 고르는
       // 목록이라는 점에서 기준정보와 같은 것이고, 메뉴에 둘로 서면 「단위가
       // 기준정보가 아닌가」 를 묻게 된다. 화면 왼쪽 축 목록에서 「고칠 수 없는
       // 것」 으로 따로 세운다 — 축은 값을 더할 수 있고 단위는 못 고친다.
-      { label: '기준정보', icon: Tags, to: '/vocabulary' },
+      //
+      // **메뉴 이름은 「온톨로지 조회」 다**(2026-09-25, 사용자 요청 — 전에는 「기준정보」).
+      // 코드·API·화면 안의 개념 이름은 그대로 `vocabulary`·기준정보다.
+      { label: '온톨로지 조회', icon: Tags, to: '/vocabulary' },
+      // **분야 ⊃ 물성군 ⊃ 물성**(ADR 0054). 물성 목록의 정본이 여기라, 바깥 시스템(SP)이 이
+      // 분류 그대로 읽어 간다. 보기는 누구나, 고치기 · 밀어 넣기는 자료 관리자다.
+      { label: '물성 분류', icon: ListTree, to: '/catalog/taxonomy' },
       // **기준정보가 「무엇이 있나」 라면 지식 그래프는 「무엇이 무엇과 이어지나」.** 구조(종류와
       // 관계 종류)와 탐색(하나의 주변) — TestScope·StandardPlatform 의 것을 옮겨 왔다(2026-09-18).
       // 「전부」 를 그리는 단추는 없다: 상한을 서버가 강제하고, 잘린 자리에 「+N」 이 붙는다.
@@ -380,30 +400,18 @@ export const NAV_GROUPS: NavGroup[] = [
     //
     // **모두가 본다.** 서버의 읽기 엔드포인트는 넷 다 이미 `current_user` 였다 —
     // 막고 있던 것은 사이드바뿐이었고, 그래서 실험한 사람이 「내 파일이 왜 안
-    // 들어왔나」·「이 장비 형식이 뭘로 잡혀 있나」 를 물을 데가 없었다. 고치는
-    // 것은 여전히 부서 관리자다(화면이 쓰기 단추를 가린다, `shared/auth/roles`).
+    // 들어왔나」·「이 장비 형식이 뭘로 잡혀 있나」 를 물을 데가 없었다. **만드는 것도
+    // 누구나**, 고치는 것은 정의마다 등록자 · 편집을 받은 부서 · 자료 관리자다(ADR 0035
+    // 3단계 — 전에는 부서 관리자). 화면은 서버가 줄마다 싣는 `access` 로 단추를 가린다.
     // **'수집' 을 뗐다**(2026-08-30). 솔버 덱 정의가 들어오면서 이 그룹이 더는
     // 들어오는 쪽만이 아니게 됐다 — 장비 파일 정의가 「어떻게 읽나」 라면 덱 정의는
     // 「어떻게 쓰나」 다. 둘 다 **데이터를 무엇으로 다루나** 라는 한 가지 일이고,
     // 쓰는 사람도 같다. 그룹을 하나 더 두는 대신 이름을 넓혔다.
     title: '데이터 체계',
     items: [
-      {
-        // **사슬의 첫 마디다.** 아래 넷이 「장비가 낸 파일이 어떻게 물성이
-        // 되는가」 인데, 그 앞에 **파일을 내는 실물 장비**가 빠져 있었다.
-        // 「장비 파일 정의」 가 장비를 대신 가리키고 있었지만 그건 형식이지
-        // 장비가 아니다.
-        //
-        // **카탈로그 그룹(측정법 옆)에 두지 않았다.** 그 그룹은 `realm: 'material'`
-        // 이라 복합 물성 영역에서 안 보이는데, 복합 쪽도 부품 시험에 같은 장비를
-        // 쓴다 — 영역 하나에만 있는 자산 목록은 「우리 장비가 이것뿐인가」 로 읽힌다.
-        //
-        // **'관리' 에도 두지 않았다.** 장비 목록은 실험하는 사람이 매일 보는
-        // 것이다. 권한을 이름으로 삼는 실수는 이 그룹이 이미 한 번 되돌렸다.
-        label: '보유 장비',
-        icon: Wrench,
-        to: '/settings/equipment',
-      },
+      // 「보유 장비」 가 맨 앞에 있었다(2026-09-08 ~ 10-23). 장비 자산 · 교정은 TestScope 가
+      // 정본이 되어 지웠다 — 장비는 거기서 보고, MatNexus 는 「외부 연동」 으로 읽어 온다.
+      //
       // **차례는 정의 → 정의 → 정의 → 운영이다.** 앞 셋은 「무엇을 어떻게 받고
       // 처리할지」 를 미리 적어 두는 자리고, 커넥터는 그 정의를 따라 **실제로
       // 들어온 파일**을 다루는 자리다. 새로 붙이는 사람은 위 셋을 갖춰 놓고
@@ -457,7 +465,7 @@ export const NAV_GROUPS: NavGroup[] = [
     title: '내 부서',
     audience: 'manager',
     items: [
-      { label: '부서 멤버', icon: Users, resolve: (s) => `/w/${s}/members`, audience: 'manager' },
+      { label: '부서 멤버', icon: Users, to: '/members', audience: 'manager' },
       {
         // **기록만 쌓이고 볼 자리가 없으면 자산이 아니다.** 레시피·프로파일에서
         // 같은 판단을 했다. 여기에는 만들기·고치기·지우기가 없다 — 고칠 수
@@ -473,18 +481,35 @@ export const NAV_GROUPS: NavGroup[] = [
     title: '관리',
     audience: 'system_admin',
     items: [
+      {
+        // **얼마나 잘 쓰고 있나**(2026-10-02) — 쓴 사람 · 기능 · AI(MCP) 도구 호출 · 가입. 사람마다의
+        // 사용량이 보이므로 시스템 관리자만 연다(서버도 같은 판정을 한다).
+        label: '사용 현황',
+        icon: ChartLine,
+        to: '/admin/usage',
+        audience: 'system_admin',
+      },
       { label: '계정', icon: UserCog, to: '/admin/accounts', audience: 'system_admin' },
       // **전사 부서 목록이다.** 위 '내 부서' 와 헷갈리지 않게 이름을 가른다 —
       // 이쪽은 부서를 만들고 고치는 자리고, 저쪽은 내 부서의 일이다.
       { label: '부서 정보', icon: Building2, to: '/admin/workspaces', audience: 'system_admin' },
       {
+        // **바깥 시스템에 닿는 주소와 토큰**(2026-10-23). `.env` 에 두면 서버 파일을 고치고
+        // 서비스를 다시 띄워야 바뀐다 — 시스템 관리자가 화면에서 넣는다. 지금은 TestScope 하나.
+        label: '외부 연동',
+        icon: Link2,
+        to: '/admin/integrations',
+        audience: 'system_admin',
+      },
+      {
         // **기준정보를 켜 두고 고칠 데가 없으면 절반만 한 것이다.** 오타가 값이
         // 되면 그것을 고르는 다음 사람이 생기고, 오염이 자기 강화된다.
         //
         // **이름에 「편집」 을 붙였다.** 보는 화면이 '공통' 에 따로 생겼는데 둘 다
-        // 「기준정보」 면 관리자는 어느 쪽이 진짜인지 모른다 — 전에 '통계'·
-        // '내보내기' 를 stub 으로 두었다가 같은 일이 났다.
-        label: '기준정보 편집',
+        // 같은 이름이면 관리자는 어느 쪽이 진짜인지 모른다 — 전에 '통계'·
+        // '내보내기' 를 stub 으로 두었다가 같은 일이 났다. 「조회」 와 「편집」 으로
+        // 가른다(2026-09-25, 전에는 「기준정보」 · 「기준정보 편집」).
+        label: '온톨로지 편집',
         icon: Tags,
         to: '/admin/vocabulary',
         audience: 'system_admin',
@@ -497,6 +522,15 @@ export const NAV_GROUPS: NavGroup[] = [
         label: '계산식',
         icon: Sigma,
         to: '/admin/formulas',
+        audience: 'system_admin',
+      },
+      {
+        // **카드가 담는 칸을 화면에서 만든다**(ADR 0033). 계산식 바로 밑에 둔다 —
+        // 식이 「넣을 블록」 을 고르는데 그 블록을 만드는 자리가 여기다. 떨어뜨려
+        // 두면 식을 짓다가 갈 곳이 없다는 것을 알고도 어디로 갈지 모른다.
+        label: '카드 항목란',
+        icon: Rows3,
+        to: '/admin/card-blocks',
         audience: 'system_admin',
       },
       {
@@ -515,8 +549,8 @@ export const NAV_GROUPS: NavGroup[] = [
   },
 ]
 
-export function itemHref(item: NavItem, slug: string): string {
-  return item.to ?? item.resolve?.(slug) ?? '/'
+export function itemHref(item: NavItem): string {
+  return item.to
 }
 
 /** 이 사람에게 보이는가. 서버가 최종 판정을 한다 — 여기는 표시일 뿐이다. */

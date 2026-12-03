@@ -44,12 +44,15 @@ DMA 는 읽히기는 하지만 담을 시험 종류가 없다 — 정의만 있�
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.modules.tests.models import FormatProfile, TestType
+
+log = logging.getLogger(__name__)
 
 #: 옛 앱의 인장 결과 파일. 시험 종류는 `tensile`.
 LEGACY_TENSILE_KEY = "legacy_mtet"
@@ -228,6 +231,99 @@ TA_HR_FLOW_DEFINITION: dict[str, Any] = {
     ],
 }
 
+#: **MatNexus 표준 CSV — 크리프 · 응력완화**(2026-10-12). 두 시험 종류는 장비마다 파일이 달라
+#: 받은 실파일이 아직 없다 — 그래도 목록에 서는 종류는 읽혀야 한다(정의만 있고 못 읽는 종류를
+#: 보이면 사용자가 올렸다가 실패한다). 그래서 **우리가 정한 꼴**을 하나 읽는다: 첫 줄 열 이름,
+#: 둘째 줄 단위(`s, 1, K` 처럼 — 단위 줄이 없으면 멈춘다). 지문은 다른 장비 파일에 안 나올
+#: 이름(`Creep strain` · `Relaxation stress`)이다. 장비 파일은 형식 정의에서 열을 이어 준다.
+MNX_CREEP_CSV_KEY = "mnx_creep_csv"
+MNX_CREEP_CSV_DEFINITION: dict[str, Any] = {
+    "match": {"extensions": [".csv", ".txt"], "header_any": ["Creep strain"]},
+    "columns": {
+        "Time": {"channel": "time"},
+        "Creep strain": {"channel": "strain"},
+        "Temperature": {"channel": "temperature"},
+    },
+}
+MNX_RELAXATION_CSV_KEY = "mnx_relaxation_csv"
+MNX_RELAXATION_CSV_DEFINITION: dict[str, Any] = {
+    "match": {"extensions": [".csv", ".txt"], "header_any": ["Relaxation stress"]},
+    "columns": {
+        "Time": {"channel": "time"},
+        "Relaxation stress": {"channel": "stress"},
+        "Strain": {"channel": "strain"},
+        "Temperature": {"channel": "temperature"},
+    },
+}
+
+#: **Instron Bluehill 원시 데이터 CSV — 굽힘 · 압축**(2026-10-16). 받은 실파일이 아직 없어
+#: Bluehill 이 쓰는 이름으로 적었다 — 첫 줄 열 이름, 둘째 줄 괄호 단위(`(mm)` · `(N)` · `(s)`),
+#: 또는 이름 안의 단위(`Load (N)`). 굽힘 방법은 `Flexure …`, 압축 방법은 `Compressive …` 로
+#: 이름을 바꿔 적는 것이 지문이다. `Time · Extension · Load` 뿐인 파일은 종류를 못 가르므로
+#: 지문으로 잡지 않는다 — 시험 종류를 고르고 올리면 Zwick 파서가 같은 꼴로 읽는다.
+#:
+#: `Extension` 은 크로스헤드다. 신율계 · 압축계는 `Strain 1`, 처짐계는 `Deflection`.
+_INSTRON_COMMON: dict[str, Any] = {
+    "Time": {"channel": "time"},
+    "Time (s)": {"channel": "time", "unit": "s"},
+    "Extension": {"channel": "displacement"},
+    "Extension (mm)": {"channel": "displacement", "unit": "mm"},
+    "Load": {"channel": "force"},
+    "Load (N)": {"channel": "force", "unit": "N"},
+    "Load (kN)": {"channel": "force", "unit": "kN"},
+}
+INSTRON_FLEXURAL_KEY = "instron_bluehill_flexural"
+INSTRON_FLEXURAL_DEFINITION: dict[str, Any] = {
+    "match": {
+        "extensions": [".csv", ".txt"],
+        "header_any": [
+            "Flexure extension",
+            "Flexure load",
+            "Flexure stress",
+            "Flexure strain",
+            "Flexure extension (mm)",
+            "Flexure load (N)",
+            # `Deflection` 하나로는 잡지 않는다 — DMA 3점 굽힘 CSV 에도 나올 수 있는 이름이다.
+        ],
+    },
+    "columns": {
+        **_INSTRON_COMMON,
+        "Flexure extension": {"channel": "displacement"},
+        "Flexure extension (mm)": {"channel": "displacement", "unit": "mm"},
+        "Flexure load": {"channel": "force"},
+        "Flexure load (N)": {"channel": "force", "unit": "N"},
+        "Flexure load (kN)": {"channel": "force", "unit": "kN"},
+        "Deflection": {"channel": "deflection"},
+        "Deflection (mm)": {"channel": "deflection", "unit": "mm"},
+    },
+}
+INSTRON_COMPRESSION_KEY = "instron_bluehill_compression"
+INSTRON_COMPRESSION_DEFINITION: dict[str, Any] = {
+    "match": {
+        "extensions": [".csv", ".txt"],
+        "header_any": [
+            "Compressive extension",
+            "Compressive load",
+            "Compressive stress",
+            "Compressive strain (Strain 1)",
+            "Compressive extension (mm)",
+            "Compressive load (N)",
+            "Compressive load (kN)",
+        ],
+    },
+    "columns": {
+        **_INSTRON_COMMON,
+        "Compressive extension": {"channel": "displacement"},
+        "Compressive extension (mm)": {"channel": "displacement", "unit": "mm"},
+        "Compressive load": {"channel": "force"},
+        "Compressive load (N)": {"channel": "force", "unit": "N"},
+        "Compressive load (kN)": {"channel": "force", "unit": "kN"},
+        "Strain 1": {"channel": "strain"},
+        "Strain 1 (%)": {"channel": "strain", "unit": "%"},
+        "Compressive strain (Strain 1)": {"channel": "strain"},
+    },
+}
+
 #: (key, label, 시험 종류 key, description, definition)
 BUILTIN_FORMAT_PROFILES: list[tuple[str, str, str, str, dict[str, Any]]] = [
     (
@@ -251,6 +347,38 @@ BUILTIN_FORMAT_PROFILES: list[tuple[str, str, str, str, dict[str, Any]]] = [
         "Flow sweep 단의 전단율·점도·전단응력이 들어온다. "
         "Peak hold·Amplitude sweep 은 건너뛴다.",
         TA_HR_FLOW_DEFINITION,
+    ),
+    (
+        MNX_CREEP_CSV_KEY,
+        "MatNexus 표준 CSV — 크리프",
+        "creep",
+        "첫 줄 열 이름 Time · Creep strain(· Temperature), 둘째 줄 단위(s · 1 · K 처럼). "
+        "장비 파일은 이 꼴로 옮기거나 형식 정의에서 열을 이어 준다.",
+        MNX_CREEP_CSV_DEFINITION,
+    ),
+    (
+        MNX_RELAXATION_CSV_KEY,
+        "MatNexus 표준 CSV — 응력완화",
+        "stress_relaxation",
+        "첫 줄 열 이름 Time · Relaxation stress(· Strain · Temperature), 둘째 줄 단위"
+        "(s · MPa · 1 · K 처럼). 장비 파일은 이 꼴로 옮기거나 형식 정의에서 열을 이어 준다.",
+        MNX_RELAXATION_CSV_DEFINITION,
+    ),
+    (
+        INSTRON_FLEXURAL_KEY,
+        "Instron Bluehill 굽힘 (원시 데이터 CSV)",
+        "flexural",
+        "Flexure extension · Flexure load(· Deflection) 와 괄호 단위 줄. 실파일로 확인 전이라 "
+        "열 이름이 다르면 형식 정의에서 이어 준다.",
+        INSTRON_FLEXURAL_DEFINITION,
+    ),
+    (
+        INSTRON_COMPRESSION_KEY,
+        "Instron Bluehill 압축 (원시 데이터 CSV)",
+        "compression",
+        "Compressive extension · Compressive load(· Strain 1) 와 괄호 단위 줄. 실파일로 확인 "
+        "전이라 열 이름이 다르면 형식 정의에서 이어 준다.",
+        INSTRON_COMPRESSION_DEFINITION,
     ),
 ]
 
@@ -324,8 +452,19 @@ def ensure_builtin_format_profiles(db: Session) -> list[str]:
         )
         if existing is not None:
             continue
+        # **key 는 전사에서 하나다**(ADR 0035). 부서가 먼저 같은 key 로 만들어 뒀으면
+        # 기본 것을 안 넣는다 — 넣으면 유니크 인덱스가 막아 설치 스크립트가 통째로
+        # 멈춘다. 그 부서 것이 그 장비를 이미 읽고 있다는 뜻이기도 하다.
+        held = db.scalar(select(FormatProfile).where(FormatProfile.key == key))
+        if held is not None:
+            log.warning(
+                "기본 형식 프로파일 %s 를 건너뜁니다 — 부서 것이 같은 key 를 씁니다", key
+            )
+            continue
 
-        test_type = db.scalar(select(TestType).where(TestType.key == type_key))
+        test_type = db.scalar(
+            select(TestType).where(TestType.key == type_key, TestType.deleted_at.is_(None))
+        )
         if test_type is None:
             continue
 

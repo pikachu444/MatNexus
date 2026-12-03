@@ -6,7 +6,7 @@
  * 골랐는데 다음 쪽의 MD 가 안 나오면, 사람은 그것을 「없다」 로 읽는다.
  */
 
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,6 +16,8 @@ import SpecimensPage from '@/modules/materials/SpecimensPage'
 const specimenRows = vi.fn()
 const bulkUpdateSpecimens = vi.fn()
 const specimenFacets = vi.fn()
+const relocatePlan = vi.fn()
+const relocate = vi.fn()
 
 //: 서버가 센 거르기 목록 — 재료는 id 가 key, 규격은 「(없음)」 이 끝에 선다.
 const FACETS = {
@@ -32,12 +34,20 @@ const FACETS = {
     { key: 'MD', label: 'MD', count: 2 },
     { key: 'TD', label: 'TD', count: 1 },
   ],
+  // key 는 비율 — 0개인 선택지는 서버가 안 준다.
+  thickness_gaps: [
+    { key: '0.05', label: '기준 두께와 5% 이상 차이', count: 2 },
+    { key: '0.2', label: '기준 두께와 20% 이상 차이', count: 1 },
+  ],
 }
 
 // **이 화면은 이제 로그인한 사람을 안다** — 정렬을 그 계정 자리에 적어 두기
 // 때문이다. 프로바이더 없이 `useAuth` 를 부르면 던지는데, 그 가드는 옳다.
+// 일괄 수정의 기준정보 칸은 **내가 관리자인지**를 본다(새 값은 부서 관리자만,
+// ADR 0032) — 그쪽은 제공자 밖에서도 뜨는 칸이라 `useMaybeAuth` 를 쓴다.
 vi.mock('@/shared/auth/AuthContext', () => ({
   useAuth: () => ({ user: { id: 'user-1' } }),
+  useMaybeAuth: () => ({ user: { id: 'user-1', memberships: [] } }),
 }))
 
 vi.mock('@/modules/materials/api', async () => {
@@ -49,12 +59,15 @@ vi.mock('@/modules/materials/api', async () => {
       specimenRows: (...args: unknown[]) => specimenRows(...args),
       specimenFacets: (...args: unknown[]) => specimenFacets(...args),
       bulkUpdateSpecimens: (...args: unknown[]) => bulkUpdateSpecimens(...args),
+      relocatePlan: (...args: unknown[]) => relocatePlan(...args),
+      relocate: (...args: unknown[]) => relocate(...args),
     },
   }
 })
 
 const ROW = {
   id: 'sp1',
+  code: 'P-000187',
   sample_id: 'sa1',
   workspace_id: 'w1',
   material_id: 'm1',
@@ -65,10 +78,11 @@ const ROW = {
   orientation: 'MD',
   record_name: 'SECC_MDOI_1.0__01_MD_01',
   standard: 'ASTM E8/E8M 박판형',
-  thickness: 0.8,
-  width: 12.5,
-  gauge_length: 50,
-  length_unit: 'mm',
+  // 응답은 SI 다(2026-09-24). 화면은 이 셋이 아니라 `sizes` 를 읽는다.
+  thickness: 0.0008,
+  width: 0.0125,
+  gauge_length: 0.05,
+  length_unit: 'm',
   sizes: [{ key: 'thickness', label: '두께', value: 0.0008, source: 'measured', si_unit: 'm' }],
   note: null,
   created_at: '2026-08-28T00:00:00Z',
@@ -101,6 +115,39 @@ beforeEach(() => {
     unchanged: 0,
     blocked: [],
     renamed: [],
+  })
+  relocatePlan.mockReset()
+  relocate.mockReset()
+  relocatePlan.mockResolvedValue({
+    specimens: 1,
+    test_runs: 2,
+    thickness: 1.2,
+    thickness_unit: 'mm',
+    targets: [
+      {
+        from_material_id: 'm1',
+        from_material_name: 'SECC_MDOI_1.0',
+        to_material_id: null,
+        to_material_name: 'SECC_MDOI_1.2',
+        exists: false,
+        specimens: 1,
+        test_runs: 2,
+      },
+    ],
+    samples: [],
+    cards: [],
+    records: [],
+    blocked: [],
+  })
+  relocate.mockResolvedValue({
+    moved: 1,
+    test_runs: 2,
+    created_materials: ['SECC_MDOI_1.2'],
+    joined_materials: [],
+    split_samples: 1,
+    cards_noted: 1,
+    cards_deprecated: 0,
+    blocked: [],
   })
 })
 
@@ -234,6 +281,91 @@ describe('일괄 수정', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: '일괄 수정' })).not.toBeInTheDocument()
     )
+  })
+})
+
+
+describe('다른 두께로 옮기기', () => {
+  it('고른 시편만 옮기고, 무엇이 어디로 갔는지 말한 뒤 표를 다시 읽는다', async () => {
+    // 「옮겼습니다」 만으로는 새 재료가 생겼는지, 카드에 무엇이 붙었는지 모른다.
+    open()
+    await screen.findByText('SECC_MDOI_1.0')
+    expect(screen.queryByRole('button', { name: '다른 두께로 옮기기' })).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByLabelText('SECC_MDOI_1.0__01_MD_01 선택'))
+    await userEvent.click(screen.getByRole('button', { name: '다른 두께로 옮기기' }))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(within(dialog).getByLabelText(/기준 두께/), '1.2')
+    // 그려진 계획을 기다린다 — 옮기기 단추는 계획이 와야 풀린다.
+    await within(dialog).findByText(/없어서 새로 만듭니다/)
+    const calls = specimenRows.mock.calls.length
+    await userEvent.click(within(dialog).getByRole('button', { name: '시편 1개 옮기기' }))
+
+    expect(
+      await screen.findByText(/SECC_MDOI_1\.2\(새로 만듦\) 로 옮겼습니다/)
+    ).toHaveTextContent('카드 1장에 코멘트를 남겼습니다')
+    expect(relocate.mock.calls[0][0]).toMatchObject({ specimen_ids: ['sp1'] })
+    await waitFor(() => expect(specimenRows.mock.calls.length).toBeGreaterThan(calls))
+  })
+})
+
+
+describe('번호', () => {
+  it('번호가 첫 열에 서고, 그 열로 서버에 정렬을 묻는다', async () => {
+    // 이름은 밑줄로 엮여 길고 옮기면 바뀐다 — 말로 전할 손잡이는 번호다(ADR 0043).
+    open()
+    expect(await screen.findByText('P-000187')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '번호 로 정렬' }))
+    await waitFor(() =>
+      expect(specimenRows).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'code' }))
+    )
+  })
+})
+
+
+describe('기준 두께와 차이', () => {
+  it('치수 열은 기준 두께와의 차이로 거르고, 고른 것은 서버로 나간다', async () => {
+    // **화면에서 거르면 이 쪽에 실린 것만 걸러진다** — 다른 두께에 넣은 시편이 다음 쪽에
+    // 있으면 「없다」 로 읽힌다.
+    open()
+    await screen.findByText('SECC_MDOI_1.0')
+
+    const picker = await screen.findByLabelText('치수 로 필터')
+    expect(
+      within(picker).getByRole('option', { name: '기준 두께와 20% 이상 차이 (1)' })
+    ).toBeInTheDocument()
+    await userEvent.selectOptions(picker, '0.2')
+    await waitFor(() =>
+      expect(specimenRows).toHaveBeenLastCalledWith(
+        expect.objectContaining({ thickness_gap: 0.2, offset: 0 })
+      )
+    )
+  })
+
+  it('크게 다른 줄에는 무엇과 무엇을 견줬는지 말한다', async () => {
+    // 시험 파일이 잰 두께는 치수 칸에 안 보인다 — 배지가 말하지 않으면 왜 걸렸는지 모른다.
+    specimenRows.mockResolvedValue(
+      page([
+        {
+          ...ROW,
+          thickness_gap: { spec: 0.0008, value: 0.001, deviation: 0.25, source: 'run' },
+        },
+        {
+          ...ROW,
+          id: 'sp2',
+          record_name: 'SECC_MDOI_1.0__01_MD_02',
+          thickness_gap: { spec: 0.0008, value: 0.000816, deviation: 0.02, source: 'measured' },
+        },
+      ])
+    )
+    open()
+
+    // 시험 파일이 잰 값은 치수 칸에 없으니 배지가 적는다.
+    const badge = await screen.findByText('시험 파일 1 mm · 기준 대비 +25%')
+    expect(badge).toHaveAttribute('title', expect.stringContaining('시험 파일이 잰 두께 1 mm'))
+    expect(badge).toHaveAttribute('title', expect.stringContaining('기준 두께 0.8 mm'))
+    // 압연 공차(2%)는 표시하지 않는다 — 가장 작은 선택지(5%)보다 작다.
+    expect(screen.getAllByText(/기준 대비/)).toHaveLength(1)
   })
 })
 

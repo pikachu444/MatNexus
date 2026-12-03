@@ -24,10 +24,17 @@ export type ProcessingResult = components['schemas']['ProcessingResultOut']
 export type ResultCurve = components['schemas']['ResultCurveOut']
 export type ProcessingStage = components['schemas']['ProcessingStageOut']
 export type ProcessingScalar = components['schemas']['ProcessingScalarOut']
+export type ProcessingDefaults = components['schemas']['ProcessingDefaultsOut']
 export type Recipe = components['schemas']['RecipeOut']
 export type BatchOut = components['schemas']['BatchOut']
 export type BatchItem = components['schemas']['BatchItemOut']
 export type BatchUndoOut = components['schemas']['BatchUndoOut']
+/** 채택 검토대(ADR 0058) — 시험 하나와 그 결과들 · 결과 하나(곡선 없이) · 겹쳐 그릴 선 · 채택 결과. */
+export type RunOverview = components['schemas']['RunOverviewOut']
+export type ResultBrief = components['schemas']['ResultBriefOut']
+export type ResultLine = components['schemas']['ResultLineOut']
+export type AdoptManyOut = components['schemas']['AdoptManyOut']
+export type AdoptManyItem = components['schemas']['AdoptManyItemOut']
 type RecipeUpdate = components['schemas']['RecipeUpdateRequest']
 type RecipeCreate = components['schemas']['RecipeCreateRequest']
 
@@ -47,6 +54,23 @@ export const REFERENCE_PREFIX = '@'
 
 export const isReference = (value: unknown): value is string =>
   typeof value === 'string' && value.startsWith(REFERENCE_PREFIX)
+
+/**
+ * **있으면 쓰는** 참조(2026-10-16). 없으면 서버가 비운다 — 굽힘의 하중 스팬은 비면 3점이다.
+ * 꼭 있어야 하는 값(`@`)과 달리 없다고 막지 않는다.
+ */
+export const OPTIONAL_PREFIX = '@?'
+
+export const isOptionalReference = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith(OPTIONAL_PREFIX)
+
+/** 참조가 가리키는 값 이름. `@youngs_modulus` · `@?specimen_load_span` → 앞머리를 뗀 것. */
+export const referenceKey = (raw: string): string =>
+  raw.startsWith(OPTIONAL_PREFIX)
+    ? raw.slice(OPTIONAL_PREFIX.length)
+    : raw.startsWith(REFERENCE_PREFIX)
+      ? raw.slice(REFERENCE_PREFIX.length)
+      : raw
 
 /** 시편에서 온 값의 키 앞머리. `게이지 길이` 칸 ↔ `specimen_gauge_length`. */
 export const FROM_SPECIMEN = 'specimen_'
@@ -140,7 +164,7 @@ export function referenceLabel(
   available?: Map<string, ProcessingScalar>,
   catalog?: Map<string, ProcessingStep>
 ): string {
-  const name = raw.startsWith(REFERENCE_PREFIX) ? raw.slice(1) : raw
+  const name = referenceKey(raw)
   const known = available?.get(name)
   if (known) return known.label
   for (const plugin of catalog?.values() ?? []) {
@@ -166,6 +190,12 @@ export const processingApi = {
    */
   inputs: (testRunId: string) =>
     api.get<ProcessingScalar[]>(`/processing/inputs?test_run_id=${testRunId}`),
+  /**
+   * 이 시험의 **시편 규격이 정한 처리 옵션**(2026-10-16). 기본 순서를 깔 때 이것으로 채운다 —
+   * D790 은 접선, ISO 178 은 현, ISO 7743 은 4번째 하중 구간.
+   */
+  defaults: (testRunId: string) =>
+    api.get<ProcessingDefaults>(`/processing/defaults?test_run_id=${testRunId}`),
 
   /** 등록된 단계와 입력 칸. **화면이 이 응답만으로 폼을 그린다.** */
   steps: (testType?: string) =>
@@ -219,9 +249,17 @@ export const processingApi = {
       `/processing/results/${resultId}/curve${search({ x: axes?.x, y: axes?.y })}`
     ),
 
-  /** **이 시험의 물성은 이것.** 시험당 하나뿐이다(ADR 0007). */
-  adopt: (resultId: string) =>
-    api.post<ProcessingResult>(`/processing/results/${resultId}/adopt`, {}),
+  /**
+   * **이 시험의 물성은 이것.** 시험당 하나뿐이다(ADR 0007). 경고가 있는 결과는 `confirmWarnings`
+   * 없이 부르면 409 — 사람이 그 경고를 본 뒤에 채택한다(2026-11-14).
+   */
+  adopt: (resultId: string, confirmWarnings = false) =>
+    api.post<ProcessingResult>(
+      `/processing/results/${resultId}/adopt${search({
+        confirm_warnings: confirmWarnings ? 'true' : undefined,
+      })}`,
+      {}
+    ),
 
   /** 채택만 거둔다 — 결과는 지워지지 않는다. */
   unadopt: (resultId: string) => api.delete<void>(`/processing/results/${resultId}/adopt`),
@@ -229,7 +267,7 @@ export const processingApi = {
   /**
    * 시도 하나를 **지운다. 되돌릴 수 없다.**
    *
-   * 채택된 결과와 반복 시편 통계의 근거로 실린 결과는 서버가 막는다(409) —
+   * 채택된 결과와 반복 시편 통계 · 묶음(글로벌 피팅)의 근거로 실린 결과는 서버가 막는다(409) —
    * 둘 다 그 값이 다른 자리에 이미 실려 있어서, 지우면 무엇으로 나왔는지
    * 답할 수 없게 된다.
    */
@@ -249,6 +287,8 @@ export const processingApi = {
     recipe_key?: string | null
     adopt: boolean
     dry_run?: boolean
+    /** 어느 곡선 — `first` · `all`(측정 곡선 전부) · 키 목록(2026-10-22). */
+    curves?: components['schemas']['BatchRequest']['curves']
   }) => api.post<BatchOut>('/processing/batch', body),
 
   /**
@@ -259,6 +299,30 @@ export const processingApi = {
    */
   undoBatch: (items: { result_id: string; restore_adopted_id?: string | null }[]) =>
     api.post<BatchUndoOut>('/processing/batch/undo', { items }),
+
+  /**
+   * 여러 시험의 결과 · 지금 채택 · 고칠 수 있나를 **한 번에**(차례 그대로). 못 보는 시험도
+   * 줄을 지킨다(`found=false`). 시험마다 `results` 를 부르면 스무 건이 스무 번이다.
+   */
+  overview: (testRunIds: string[]) =>
+    api.post<RunOverview[]>('/processing/overview', { test_run_ids: testRunIds }),
+
+  /** 겹쳐 그릴 곡선들 — **한 번에**. 축은 서버가 고른다(공칭이 먼저). 보조선은 안 싣는다. */
+  lines: (resultIds: string[]) =>
+    api.post<ResultLine[]>('/processing/results/curves', { result_ids: resultIds }),
+
+  /**
+   * 시험마다 고른 결과를 채택한다. **건별로 커밋하고 건별로 말한다.** `result_id: null` 은
+   * 채택을 거둔다 — 되돌리기는 응답의 `previous_adopted_id` 를 그대로 돌려보낸다.
+   */
+  adoptMany: (
+    items: { test_run_id: string; result_id: string | null }[],
+    confirmWarnings = false
+  ) =>
+    api.post<AdoptManyOut>('/processing/adopt-many', {
+      items,
+      confirm_warnings: confirmWarnings,
+    }),
 
   recipes: (testType?: string) =>
     api.get<Recipe[]>(`/processing/recipes${search({ test_type: testType })}`),

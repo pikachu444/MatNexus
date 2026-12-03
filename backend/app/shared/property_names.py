@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 from app.modules.catalog import parameters
 from app.modules.catalog.models import CatalogDefinition, CatalogValue
 from app.modules.catalog.ontology_models import PropertyAlias, PropertyLink
+from app.modules.vocabulary.definitions import BUILTIN_ITEM_OF_KEY
 from app.modules.vocabulary.models import Vocabulary, VocabularyTerm
 from app.shared import semantic
 from app.shared.text import compare_key
@@ -83,6 +84,14 @@ class Candidate:
     #: **폐기된 키** — 그만 쓰고 `superseded_by` 를 쓴다. 후보에서 뒤로 밀린다.
     deprecated: bool = False
     superseded_by: str | None = None
+    #: **정의문** — 이 물성이 무엇인가(ADR 0050). 이름이 비슷한 다른 물성(「항복응력」 ·
+    #: 「항복강도」)을 이름이 아니라 뜻으로 가르게 한다. 비어 있을 수 있다.
+    description: str | None = None
+    #: 대표 시험 규격 — 정의문과 함께 「어떻게 잰 값인가」 를 말한다.
+    test_standard: str | None = None
+    #: **조건축** — 이 물성의 값이 무엇을 따라 갈리나(temperature_k · strain_pct …). 곡선을
+    #: 넣을 때 축이 이 가운데 하나여야 한다(ADR 0067).
+    condition_axes: tuple[str, ...] = ()
     score: float = 0.0
     notes: tuple[str, ...] = field(default=())
 
@@ -134,6 +143,10 @@ def _alias_hits(db: Session, needle: str) -> dict[str, tuple[str, str]]:
         .limit(MAX_CANDIDATES * 2)
     ).all()
     return {key: ("alias_partial", alias) for key, alias in rough}
+
+
+#: 글자가 **통째로** 맞은 자리 — 이 중 하나로 걸리면 뜻 검색을 부르지 않는다.
+EXACT_MATCHES = frozenset({"alias", "name", "symbol", "key"})
 
 
 def resolve(db: Session, text: str, *, limit: int = MAX_CANDIDATES) -> list[Candidate]:
@@ -243,6 +256,9 @@ def resolve(db: Session, text: str, *, limit: int = MAX_CANDIDATES) -> list[Cand
                 matched_text=text_hit,
                 deprecated=retired,
                 superseded_by=one.superseded_by if retired else None,
+                description=one.description or None,
+                test_standard=one.test_standard or None,
+                condition_axes=tuple(str(axis) for axis in one.condition_axes or []),
                 # 사내에서 쓰는 물성이면 올린다. 값 개수는 로그로 눌러 — 486건과
                 # 9건의 차이는 중요하지만 486 대 4가 50배 차이로 벌어지면 안 된다.
                 # **폐기된 키는 뒤로** — 이름이 똑같이 맞아도 후속 키가 위에 서야 한다.
@@ -260,7 +276,12 @@ def resolve(db: Session, text: str, *, limit: int = MAX_CANDIDATES) -> list[Cand
     #
     # **글자로 찾은 것을 밀어내지 않는다** — 점수를 낮게 줘 아래에 붙는다. 뜻은 짐작이고
     # 별칭은 사람이 못 박은 것이라, 그 둘이 같은 무게면 안 된다.
-    if len(made) < limit:
+    #
+    # **글자가 정확히 맞았으면 뜻은 안 본다**(2026-10-26). 그때 뜻 후보는 아래에 붙을 뿐인데,
+    # 임베딩 한 번이 값 검색마다 0.4~0.6 초였다 — AI 는 대개 푼 키를 그대로 넘긴다(실측: 값
+    # 질의 31 ms · 이름 풀이 560 ms).
+    exact = any(one.matched_by in EXACT_MATCHES for one in made)
+    if len(made) < limit and not exact:
         made.extend(_meaning_candidates(db, text, exclude={one.key for one in made}))
 
     made.sort(key=lambda one: (-one.score, one.key))
@@ -319,6 +340,13 @@ def _meaning_candidates(db: Session, text: str, *, exclude: set[str]) -> list[Ca
                 matched_by="meaning",
                 matched_text=one.name,
                 deprecated=one.deprecated_at is not None,
+                # **이 길에서도 정의문을 싣는다**(ADR 0050) — 뜻으로 찾은 후보야말로
+                # 정의문으로 맞는지 봐야 한다. 빠뜨리면 이름이 정확히 안 맞은 물음에만
+                # 정의문이 비어 나간다(실측 2026-10-02: 「유전손실계수(Df)」 를 AI 가
+                # 「정의문 없음」 으로 답했다).
+                description=one.description or None,
+                test_standard=one.test_standard or None,
+                condition_axes=tuple(str(axis) for axis in one.condition_axes or []),
                 # **가장 낮은 자리다.** 부분 일치(30)보다도 아래 — 짐작이기 때문이다.
                 # 등수로 조금씩 낮춰 뜻이 더 가까운 것이 위에 선다.
                 score=20.0 - rank,
@@ -374,11 +402,61 @@ def describe(candidates: list[Candidate]) -> dict[str, Any]:
                 "matched_text": one.matched_text,
                 "deprecated": one.deprecated,
                 "superseded_by": one.superseded_by,
+                "description": one.description,
+                "test_standard": one.test_standard,
+                "condition_axes": list(one.condition_axes),
                 "notes": list(one.notes),
             }
             for one in candidates
         ],
     }
+
+
+def builtin_item(property_key: str | None) -> str | None:
+    """물성 키 → **기본 물성 항목 이름.** 기본 항목이 아니면 `None`.
+
+    카드 항목란의 칸은 자기가 어느 물성인지를 물성 키로 든다. 그 칸에 들어갈 선언
+    물성을 찾으려면 키를 항목 이름으로 바꿔야 하는데, 전에는 **카드 라우터가 한글
+    이름을 직접 들고 있었다**(「탄성계수」·「비열」·「선팽창계수(CTE)」…). 그러면
+    기준정보에서 항목 이름을 고치는 순간 그 자리가 조용히 빈다 — 오류 없이 값만
+    사라지는 종류다.
+
+    이름의 정본은 기준정보 씨앗 한 곳이다(`BUILTIN_PROPERTY_ITEMS`). 여기서는 그
+    표를 읽기만 한다.
+
+    **부서가 만든 항목은 여기 없다.** 그쪽은 `property_links`(사내 항목 연결)가
+    잇고, 그 다리는 `shared/coverage.item_links` 가 읽는다 — 두 길이 같은
+    물음("이 키가 우리 항목으로 무엇인가")에 답하지만, 이쪽은 **DB 없이** 답한다.
+    """
+    if not property_key:
+        return None
+    return BUILTIN_ITEM_OF_KEY.get(property_key)
+
+
+def item_meanings(db: Session) -> dict[str, tuple[str, str | None]]:
+    """사내 물성 항목 → (같은 물성으로 이어진 문헌 키, 그 **정의문**)(ADR 0050).
+
+    뜻은 허브 키 한 곳이 든다 — 항목은 자기 정의문을 따로 갖지 않고 이어진 키의 것을 낸다.
+    **같은 물성(`same_as`) 연결만 본다** — 「더 좁은」 · 「관련」 키의 정의문은 이 항목의 뜻이
+    아니다. 같은 물성 연결이 둘 이상이면(경도 HV · HB) 하나로 못 정해 뺀다. 한 번에 읽는다.
+    """
+    keys: dict[str, set[str]] = {}
+    for item, key in db.execute(
+        select(VocabularyTerm.value, PropertyLink.property_key)
+        .join(VocabularyTerm, VocabularyTerm.id == PropertyLink.term_id)
+        .where(PropertyLink.kind == "same_as")
+    ).all():
+        keys.setdefault(str(item), set()).add(str(key))
+    single = {item: next(iter(found)) for item, found in keys.items() if len(found) == 1}
+    texts: dict[str, str | None] = {
+        str(key): text
+        for key, text in db.execute(
+            select(CatalogDefinition.key, CatalogDefinition.description).where(
+                CatalogDefinition.key.in_(set(single.values()))
+            )
+        ).all()
+    }
+    return {item: (key, texts.get(key) or None) for item, key in single.items()}
 
 
 def item_terms(db: Session) -> list[VocabularyTerm]:
@@ -425,6 +503,7 @@ _SCALE_HINTS = (
     ("rockwell", "HR"),
     ("knoop", "HK"),
     ("shore", "Shore"),
+    ("irhd", "IRHD"),
 )
 
 

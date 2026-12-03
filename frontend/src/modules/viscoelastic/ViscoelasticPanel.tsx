@@ -26,8 +26,10 @@ import type {
   PronyFit,
   Sweep,
 } from '@/modules/viscoelastic/api'
+import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Badge } from '@/shared/components/ui/badge'
+import { ModulusTableSection } from '@/modules/viscoelastic/ModulusTableSection'
 import { ViscoelasticCardDialog } from '@/modules/viscoelastic/ViscoelasticCardDialog'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
@@ -40,8 +42,17 @@ import {
   TableHeader,
   TableRow,
 } from '@/shared/components/ui/table'
-import { display, formatScalar, fromDisplay } from '@/shared/units'
+import {
+  axisLabel,
+  display,
+  formatScalar,
+  fromDisplay,
+  significant,
+  toDisplay,
+} from '@/shared/units'
 import { useResource } from '@/shared/hooks/useResource'
+import { canEdit } from '@/modules/ownership/access'
+import type { EditAccess } from '@/modules/ownership/api'
 
 /** 맞춘 값이 관측값과 이만큼 벌어지면 눈에 띄게 표시한다(로그 자릿수). */
 const DRIFT_LIMIT = 0.5
@@ -96,12 +107,22 @@ function Step({ n, title, done }: { n: string; title: string; done?: boolean }) 
 export function ViscoelasticPanel({
   testRunId,
   materialId,
+  onChanged,
+  access,
 }: {
   testRunId: string
+  /** 그 시험을 이 사람이 고칠 수 있나 — 대표 단추를 끌지(시험의 `access`). */
+  access?: EditAccess | null
   /** 카드 대화상자가 물려받을 밀도·푸아송비를 물어볼 재료. */
   materialId?: string
+  /**
+   * 마스터커브 · Prony 를 만들거나 지웠다 — **시험 상세의 진행 띠 · 결과 요약이 다시 읽는다**
+   * (2026-11-28 전반 점검). 전에는 만들어도 띠가 「겹치거나 … 가져오세요」 로 남았다.
+   */
+  onChanged?: () => void
 }) {
   const sweeps = useResource(() => viscoelasticApi.sweeps(testRunId), [testRunId])
+  const editable = canEdit(access)
   const [curves, setCurves] = useState<MasterCurve[]>([])
   const [selected, setSelected] = useState<MasterCurve | null>(null)
   const [method, setMethod] = useState<Method>('wlf')
@@ -124,7 +145,26 @@ export function ViscoelasticPanel({
 
   // **기준 온도의 기본값은 가장 높은 온도다.** 실무에서 상온이나 사용 온도를
   // 기준으로 잡는 일이 많은데, 그 자리에 있을 확률이 가장 높다.
-  const options = useMemo(() => sweeps.data?.items ?? [], [sweeps.data])
+  const all = useMemo(() => sweeps.data?.items ?? [], [sweeps.data])
+  /**
+   * **겹칠 곡선을 사람이 고른다**(2026-11-14, VOC 53). 기본은 램프를 뺀 전부다 — 온도가 크게 변하는
+   * 램프는 등온 스윕이 아니라, 중앙값 온도의 스윕으로 하나 더 겹쳐지면 마스터커브가 틀어진다.
+   * `null` 이면 기본, 고친 뒤에는 고른 것만. 서버에도 고른 그대로 보낸다(`curve_keys`).
+   */
+  const [picked, setPicked] = useState<Set<string> | null>(null)
+  const options = useMemo(
+    () => all.filter((item) => (picked ? picked.has(item.curve_key) : !item.is_ramp)),
+    [all, picked]
+  )
+  function togglePick(key: string) {
+    const next = new Set(options.map((item) => item.curve_key))
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    setPicked(next)
+    if (!next.size || !all.some((item) => next.has(item.curve_key) && item.temperature_k === reference)) {
+      setReference(null)
+    }
+  }
   useEffect(() => {
     if (reference === null && options.length) {
       setReference(Math.max(...options.map((item) => item.temperature_k)))
@@ -136,13 +176,75 @@ export function ViscoelasticPanel({
     try {
       await viscoelasticApi.setPrimary(curve.id)
       await reload()
+      onChanged?.()
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('대표를 옮기지 못했습니다.'))
     }
   }
 
+  /** 대표에서 내린다(2026-10-22) — 그 시험은 재료의 Prony 묶음에서 이유와 함께 빠진다. */
+  async function dropPrimary(curve: MasterCurve) {
+    setError(null)
+    try {
+      await viscoelasticApi.unsetPrimary(curve.id)
+      await reload()
+      onChanged?.()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error('대표를 해제하지 못했습니다.'))
+    }
+  }
+
+  const [removing, setRemoving] = useState<MasterCurve | null>(null)
+
+  async function remove(curve: MasterCurve) {
+    setBusy(true)
+    setError(null)
+    try {
+      await viscoelasticApi.removeMasterCurve(curve.id)
+      setRemoving(null)
+      setSelected(null)
+      await reload()
+      onChanged?.()
+    } catch (caught) {
+      setRemoving(null)
+      setError(caught instanceof Error ? caught : new Error('지우지 못했습니다.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function build() {
     if (reference === null) return
+    if (method === 'manual') {
+      // **빈 칸도 숫자가 아닌 입력도 0 으로 바꿔 보내지 않는다**(2026-11-15 전반 점검 · 사용자
+      // 결정). 「1,5」 나 유니코드 빼기(−)를 치거나 칸을 비우면 그 온도는 log a_T = 0 — 기준
+      // 자리에 그대로 겹쳐지고 오류가 없었다. 기준 온도를 뺀 모든 온도에 적어야 겹친다.
+      const rest = options.filter((item) => item.temperature_k !== reference)
+      const typed = (item: Sweep) => (manual[String(item.temperature_k)] ?? '').trim()
+      // 입력칸 밑에 적힌 것과 같은 꼴(°C)로 짚는다 — 다른 꼴이면 어느 칸인지 다시 셈해야 한다.
+      const where = (items: Sweep[]) => items.map((item) => celsius(item.temperature_k)).join(', ')
+      const blank = rest.filter((item) => typed(item) === '')
+      const wrong = rest.filter(
+        (item) => typed(item) !== '' && !Number.isFinite(Number(typed(item)))
+      )
+      if (blank.length > 0 || wrong.length > 0) {
+        setError(
+          new Error(
+            [
+              blank.length > 0
+                ? `이동인자를 적지 않은 온도가 있습니다 — ${where(blank)}. 기준 온도를 뺀 모든 온도에 log a_T 를 적으세요.`
+                : '',
+              wrong.length > 0
+                ? `이동인자가 숫자가 아닙니다 — ${where(wrong)}. 소수점은 마침표, 음수는 하이픈(-)으로 적으세요.`
+                : '',
+            ]
+              .filter(Boolean)
+              .join(' ')
+          )
+        )
+        return
+      }
+    }
     setBusy(true)
     setError(null)
     try {
@@ -150,8 +252,10 @@ export function ViscoelasticPanel({
         reference_temperature_k: reference,
         method,
         manual_shifts: method === 'manual' ? manualShifts(options, reference, manual) : undefined,
+        curve_keys: options.map((item) => item.curve_key),
       })
       await reload()
+      onChanged?.()
       // **방금 만든 것을 보여 준다.** 안 그러면 이미 고른 곡선이 그대로 남아,
       // 눌렀는데 버튼 하나 늘어난 것 말고는 아무 일도 안 일어난 것처럼 보인다.
       setSelected(created)
@@ -183,10 +287,10 @@ export function ViscoelasticPanel({
 
         {/* **왜 버튼이 꺼져 있는지 말한다.** 온도 한 단만 잰 DMA 도 있고, 그때
             겹치기는 할 수 있는 일이 아니다 — 꺼진 버튼만 두면 고장으로 읽힌다. */}
-        {!sweeps.loading && options.length < 2 && (
+        {!sweeps.loading && all.length < 2 && (
           <p className="text-muted-foreground mb-3 rounded-md border p-4 text-sm">
-            {options.length === 0
-              ? '겹칠 스윕이 없습니다. 저장 탄성률과 온도가 있는 곡선이 필요합니다.'
+            {all.length === 0
+              ? '겹칠 스윕이 없습니다. 저장 탄성률(E′ 또는 전단 G′)과 온도가 있는 곡선이 필요합니다.'
               : '온도가 한 단뿐이라 겹칠 것이 없습니다. 마스터커브는 온도가 다른 스윕이 둘 이상 있어야 만들 수 있습니다.'}
           </p>
         )}
@@ -200,6 +304,33 @@ export function ViscoelasticPanel({
         ) : null}
 
         <div className="mb-3 space-y-2">
+          {all.length >= 2 && (
+            <div className="flex flex-wrap items-center gap-1.5" aria-label="겹칠 곡선">
+              <Label className="w-20 shrink-0 text-xs">겹칠 곡선</Label>
+              {all.map((item) => {
+                const on = options.some((one) => one.curve_key === item.curve_key)
+                return (
+                  <Button
+                    key={item.curve_key}
+                    size="sm"
+                    variant={on ? 'secondary' : 'ghost'}
+                    aria-pressed={on}
+                    className="h-7 text-xs"
+                    title={
+                      item.is_ramp
+                        ? `온도가 ${item.temperature_spread_k.toFixed(1)} K 변하는 램프 — 기본으로 빼 둡니다`
+                        : (item.label ?? item.curve_key)
+                    }
+                    onClick={() => togglePick(item.curve_key)}
+                  >
+                    {on ? '✓ ' : ''}
+                    {item.label ?? item.curve_key}
+                    {item.is_ramp && ' (램프)'}
+                  </Button>
+                )
+              })}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1.5">
             <Label className="w-20 shrink-0 text-xs">기준 온도</Label>
             {/* **잰 온도만 보여 준다.** 입력칸에 숫자를 치게 두면 없는 온도를
@@ -252,7 +383,9 @@ export function ViscoelasticPanel({
           )}
         </div>
 
-        {curves.length > 1 && (
+        {/* **하나뿐이어도 보인다**(2026-10-22) — 대표를 해제하거나 지울 자리가 여기뿐이다.
+            전에는 둘 이상일 때만 떠서, 하나뿐인 곡선은 다룰 길이 없었다(v1.285.0 보고). */}
+        {curves.length > 0 && (
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <Label className="w-20 shrink-0 text-xs">만든 것</Label>
@@ -279,8 +412,10 @@ export function ViscoelasticPanel({
                 쓰였다 — 하나 더 만든 순간 재료 쪽 계산이 바뀌는데 그 전환이 화면
                 어디에도 없었다. 처리 결과의 「채택」 과 같은 자리다. */}
             <p className="text-muted-foreground pl-20 text-xs">
-              재료의 <b>글로벌 피팅</b>은 <b>대표</b> 하나를 읽습니다.
-              {selected && !selected.is_primary && (
+              재료의 <b>글로벌 피팅</b>은 <b>대표</b> 하나를 읽습니다
+              {curves.every((one) => !one.is_primary) && ' — 지금 이 시험에는 대표가 없습니다'}.
+              {/* 고칠 수 없으면 대표 단추를 안 세운다(2026-11-28) — 서버가 막는 일을 눌러 보고 알지 않게. */}
+              {editable && selected && !selected.is_primary && (
                 <>
                   {' '}
                   <button
@@ -292,9 +427,48 @@ export function ViscoelasticPanel({
                   </button>
                 </>
               )}
+              {editable && selected?.is_primary && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    className="underline"
+                    onClick={() => void dropPrimary(selected)}
+                  >
+                    대표 해제
+                  </button>
+                </>
+              )}
+              {selected && (
+                <>
+                  {' · '}
+                  <button
+                    type="button"
+                    className="text-destructive underline disabled:opacity-50"
+                    // 대표는 먼저 옮기거나 해제한다 — 재료 묶음이 읽는 것이다(서버도 막는다).
+                    disabled={selected.is_primary || busy}
+                    title={selected.is_primary ? '대표는 먼저 해제하거나 옮긴 뒤 지웁니다.' : undefined}
+                    onClick={() => setRemoving(selected)}
+                  >
+                    이 마스터커브 지우기
+                  </button>
+                </>
+              )}
             </p>
           </div>
         )}
+        <ConfirmDialog
+          open={removing !== null}
+          title="마스터커브 지우기"
+          body={
+            removing
+              ? `${celsius(removing.reference_temperature_k)} · ${removing.method} 마스터커브와 그 곡선에 맞춘 Prony 적합을 함께 지웁니다. 카드가 근거로 든 것이면 서버가 막습니다.`
+              : ''
+          }
+          busy={busy}
+          onConfirm={() => removing && void remove(removing)}
+          onClose={() => setRemoving(null)}
+        />
       </div>
 
       <FromEquipment
@@ -302,10 +476,24 @@ export function ViscoelasticPanel({
         onImported={(made) => {
           void reload()
           setSelected(made)
+          onChanged?.()
         }}
       />
 
-      {selected && <MasterCurveView materialId={materialId} curve={selected} />}
+      {selected && (
+        <MasterCurveView
+          materialId={materialId}
+          curve={selected}
+          onChanged={onChanged}
+          // 곡선이 든 판정을 먼저 — 스윕 목록은 겹칠 스윕이 없으면(가져온 마스터커브만) 422 라
+          // 그것만 보면 G′ 곡선에도 E′ 축 이름이 붙었다(2026-10-20 검토).
+          shear={(selected.modulus_basis ?? sweeps.data?.modulus_basis) === 'G'}
+        />
+      )}
+
+      {/* **온도별 E′ 를 잰 물성으로**(2026-10-22, v1.285.0 보고) — 마스터커브와 같은 자리에서
+          시험의 곡선 여럿을 읽어 주파수 하나의 온도별 표를 낸다. */}
+      <ModulusTableSection testRunId={testRunId} />
     </section>
   )
 }
@@ -476,9 +664,9 @@ function ImportRow({
 /**
  * 장비가 준 이동인자를 받는 칸.
  *
- * **비워 두면 0 으로 보낸다** — 0 은 "안 민다" 는 뜻이라 그 온도의 스윕이 기준
- * 자리에 그대로 겹친다. 결과를 보면 안 채웠다는 것이 바로 보인다. 그럴듯한
- * 값을 대신 지어 넣는 것보다 이 편이 낫다.
+ * **기준 온도를 뺀 모든 온도에 적어야 겹친다**(2026-11-15 사용자 결정). 전에는 비워 두면
+ * 0 으로 보냈다 — 0 은 "안 민다" 는 뜻이라 그 온도의 스윕이 기준 자리에 그대로 겹쳤고,
+ * 오류 없이 틀린 마스터커브가 섰다. 이제 `build()` 가 빈 칸을 온도를 짚어 막는다.
  *
  * 기준 온도는 정의상 log a_T = 0 이라 고칠 수 없게 잠근다.
  */
@@ -522,7 +710,12 @@ function ManualShifts({
   )
 }
 
-/** 입력칸의 문자열을 서버가 받는 모양(온도 문자열 → 숫자)으로. */
+/**
+ * 입력칸의 문자열을 서버가 받는 모양(온도 문자열 → 숫자)으로.
+ *
+ * **빈 칸을 0 으로 메우지 않는다** — `build()` 가 빈 칸과 숫자가 아닌 입력을 먼저 막는다
+ * (2026-11-15). 기준 온도만 정의상 0 이다.
+ */
 function manualShifts(
   options: Sweep[],
   reference: number,
@@ -531,25 +724,55 @@ function manualShifts(
   const shifts: Record<string, number> = {}
   for (const item of options) {
     const key = String(item.temperature_k)
-    const raw = (item.temperature_k === reference ? '0' : (values[key] ?? '')).trim()
-    const parsed = Number(raw)
-    shifts[key] = raw === '' || !Number.isFinite(parsed) ? 0 : parsed
+    shifts[key] = item.temperature_k === reference ? 0 : Number((values[key] ?? '').trim())
   }
   return shifts
 }
 
-function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId?: string }) {
+/**
+ * 이동 모델의 계수 한 개 — **단위는 표에서**(2026-11-28 전반 점검). 전에는 `c2 51.6` · `activation_energy_j_per_mol
+ * 210000` 처럼 키와 숫자만 보여 C2 가 K 인지 °C 인지, Ea 가 J/mol 인지 몰랐다. C2 는 온도 「차」 라 오프셋 없이.
+ */
+function parameterText(key: string, value: number): string {
+  if (key === 'c1') return `C1 ${significant(value)}`
+  if (key === 'c2') return `C2 ${formatScalar(value, 'K', 'temperature', true)}`
+  if (key === 'activation_energy_j_per_mol') return `Ea ${formatScalar(value, 'J/mol')}`
+  return `${key} ${significant(value)}`
+}
+
+function MasterCurveView({
+  curve,
+  materialId,
+  shear = false,
+  onChanged,
+}: {
+  curve: MasterCurve
+  materialId?: string
+  /** Prony 를 맞추거나 지웠다(`ViscoelasticPanel.onChanged`). */
+  onChanged?: () => void
+  /** 전단 채널(G′)로 잰 시험 — 축 이름이 G′ 다. 카드에는 E = 2(1+ν)G 로 옮겨 담긴다. */
+  shear?: boolean
+}) {
   const points = useResource<MasterCurvePoints>(() => viscoelasticApi.points(curve.id), [curve.id])
   const [fits, setFits] = useState<PronyFit[]>([])
+  /** 목록을 못 읽었나 — 빈 목록(「없다」)과 가른다. */
+  const [fitsFailed, setFitsFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<Error | null>(null)
 
   const reload = useCallback(async () => {
     setFits(await viscoelasticApi.pronyFits(curve.id))
+    setFitsFailed(false)
   }, [curve.id])
 
   useEffect(() => {
-    void reload().catch(() => setFits([]))
+    // **못 읽은 것과 없는 것은 다르다**(2026-11-28 전반 점검) — 실패를 빈 목록으로 두어 「아직 맞춘
+    // 계수가 없습니다」 가 섰고, 사람은 있는 적합을 없는 줄 알고 다시 맞췄다.
+    void reload().catch((caught: unknown) => {
+      setFits([])
+      setFitsFailed(true)
+      setError(caught instanceof Error ? caught : new Error('맞춘 계수 목록을 읽지 못했습니다.'))
+    })
   }, [reload])
 
   async function fit(terms?: number) {
@@ -558,8 +781,27 @@ function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId
     try {
       await viscoelasticApi.fitProny(curve.id, terms ? { terms } : {})
       await reload()
+      onChanged?.()
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('맞추지 못했습니다.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const [dropping, setDropping] = useState<PronyFit | null>(null)
+
+  async function dropFit(target: PronyFit) {
+    setBusy(true)
+    setError(null)
+    try {
+      await viscoelasticApi.removePronyFit(target.id)
+      setDropping(null)
+      await reload()
+      onChanged?.()
+    } catch (caught) {
+      setDropping(null)
+      setError(caught instanceof Error ? caught : new Error('지우지 못했습니다.'))
     } finally {
       setBusy(false)
     }
@@ -571,8 +813,9 @@ function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId
     const pairs: [number, number][] = []
     frequency.forEach((x, index) => {
       const y = storage[index]
-      // 로그 축에는 0 과 음수의 자리가 없다. 서버는 빈 칸을 null 로 보낸다.
-      if (x != null && y != null && x > 0 && y > 0) pairs.push([x, y])
+      // 로그 축에는 0 과 음수의 자리가 없다. 서버는 빈 칸을 null 로 보낸다. 탄성률은 **표의 단위로**
+      // 그린다(2026-11-28 전반 점검) — 그림만 Pa(1e9)라 아래 Prony 표의 MPa(1000)와 나란히 섰다.
+      if (x != null && y != null && x > 0 && y > 0) pairs.push([x, toDisplay(y, 'Pa')])
     })
     return pairs
   }, [points.data])
@@ -592,8 +835,8 @@ function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId
         {/* 축이 둘 다 로그다. 선형으로 그리면 점 대부분이 왼쪽 끝에 뭉친다. */}
         <CurveChart
           points={chart}
-          xLabel="환산 주파수 (Hz)"
-          yLabel="저장 탄성률 (Pa)"
+          xLabel={axisLabel('환산 주파수', 'Hz')}
+          yLabel={axisLabel(shear ? '저장 전단 탄성률 G′' : '저장 탄성률', 'Pa')}
           logX
           logY
           height={320}
@@ -611,7 +854,7 @@ function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId
             </span>
             {Object.entries(curve.parameters).map(([key, value]) => (
               <Badge key={key} variant="outline" className="text-xs">
-                {key} {Number(value).toPrecision(4)}
+                {parameterText(key, Number(value))}
               </Badge>
             ))}
           </div>
@@ -695,16 +938,44 @@ function MasterCurveView({ curve, materialId }: { curve: MasterCurve; materialId
           <ErrorNotice error={error} className="mb-2" />
 
           {latest ? (
-            <PronyView
-              fit={latest}
-              materialId={materialId}
-              busy={busy}
-              onPick={(terms) => void fit(terms)}
-              // **기준 온도가 이름에 든다.** 같은 재료의 카드가 여럿이면 어느
-              // 온도의 것인지가 이름에서 보여야 한다.
-              cardLabel={`점탄성 ${celsius(curve.reference_temperature_k)}`}
-            />
-          ) : (
+            <>
+              <PronyView
+                fit={latest}
+                materialId={materialId}
+                busy={busy}
+                onPick={(terms) => void fit(terms)}
+                // **기준 온도가 이름에 든다.** 같은 재료의 카드가 여럿이면 어느
+                // 온도의 것인지가 이름에서 보여야 한다.
+                cardLabel={`점탄성 ${celsius(curve.reference_temperature_k)}`}
+              />
+              {/* **지울 길**(2026-10-22, v1.285.0 보고). 재료의 Prony 묶음은 가장 최근 적합을
+                  쓴다 — 지우면 그다음부터 그 앞 적합이 쓰인다. 카드가 근거로 든 것은 서버가
+                  막는다. */}
+              <p className="text-muted-foreground mt-2 text-xs">
+                맞춘 적합 {fits.length}개 — 화면과 재료 묶음은 가장 최근 것을 씁니다.{' '}
+                <button
+                  type="button"
+                  className="text-destructive underline disabled:opacity-50"
+                  disabled={busy}
+                  onClick={() => setDropping(latest)}
+                >
+                  이 적합 지우기
+                </button>
+              </p>
+              <ConfirmDialog
+                open={dropping !== null}
+                title="Prony 적합 지우기"
+                body={
+                  fits.length > 1
+                    ? `이 적합(${dropping?.terms.length ?? 0}항)을 지웁니다. 다음부터는 그 앞에 맞춘 적합이 쓰입니다.`
+                    : `이 적합(${dropping?.terms.length ?? 0}항)을 지웁니다. 남는 적합이 없어 다시 맞춰야 합니다.`
+                }
+                busy={busy}
+                onConfirm={() => dropping && void dropFit(dropping)}
+                onClose={() => setDropping(null)}
+              />
+            </>
+          ) : fitsFailed ? null : (
             <p className="text-muted-foreground rounded-md border p-6 text-center text-sm">
               아직 맞춘 계수가 없습니다.
             </p>
@@ -725,11 +996,20 @@ function PronyView({
   fit: PronyFit
   materialId?: string
   busy: boolean
-  onPick: (terms: number) => void
+  /** 항 수를 주면 완화시간도 맞춘 그 항 수로, 안 주면 기본(완화시간을 자릿수마다)으로 다시. */
+  onPick: (terms?: number) => void
   /** 카드 이름의 첫 제안. 재료·시편에서 온다. */
   cardLabel: string
 }) {
   const best = fit.terms.length
+  // **고른 후보는 계수로 알아본다**(2026-11-15) — 「자릿수마다」 와 「완화시간도 맞춤」 이 같은
+  // 항 수일 수 있어 항 수로는 못 가른다.
+  const chosen = (item: PronyCandidate) =>
+    item.terms.length === fit.terms.length &&
+    item.terms.every(
+      (term, index) => term.relaxation_time_s === fit.terms[index].relaxation_time_s
+    )
+  const decades = (item: PronyCandidate) => item.method === 'decades'
   const [making, setMaking] = useState(false)
   const [made, setMade] = useState(false)
   return (
@@ -754,10 +1034,18 @@ function PronyView({
         </p>
       )}
 
+      {/* **기본은 완화시간을 자릿수마다 못 박은 적합이다**(2026-11-15, VOC 52). 완화시간도 맞춘
+          적합은 잔차를 가장 큰 탄성률로 나눠 작은 값 쪽 — 긴 시간 · 낮은 주파수 — 의 오차가
+          숫자에 안 드러났다(잔차 0.4 % 인데 저주파 끝 E′ 가 40 % 틀렸다). */}
+      <p className="text-muted-foreground text-xs">
+        「자릿수마다」 는 완화시간을 10의 거듭제곱마다 두고 탄성률만 맞춘 것 — 긴 시간(낮은 주파수)
+        쪽까지 고르게 맞습니다. 「맞춤」 은 완화시간도 맞춘 것이라 항이 적지만 낮은 주파수 끝이
+        어긋날 수 있습니다.
+      </p>
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>항 수</TableHead>
+            <TableHead>완화시간 · 항 수</TableHead>
             <TableHead className="text-right">BIC</TableHead>
             <TableHead className="text-right">잔차</TableHead>
             <TableHead className="text-right">순간 탄성률</TableHead>
@@ -767,15 +1055,16 @@ function PronyView({
         </TableHeader>
         <TableBody>
           {[...fit.candidates]
-            .sort((a, b) => a.term_count - b.term_count)
+            // 「자릿수마다」 가 맨 위 — 기본으로 고르는 것이다.
+            .sort((a, b) => Number(decades(b)) - Number(decades(a)) || a.term_count - b.term_count)
             .map((item: PronyCandidate) => (
               <TableRow
-                key={item.term_count}
-                className={item.term_count === best ? 'bg-muted/40' : ''}
+                key={`${item.method ?? 'free'}-${item.term_count}`}
+                className={chosen(item) ? 'bg-muted/40' : ''}
               >
                 <TableCell className="font-medium">
-                  {item.term_count}
-                  {item.term_count === best && (
+                  {decades(item) ? `자릿수마다 · ${item.term_count}항` : `맞춤 · ${item.term_count}항`}
+                  {chosen(item) && (
                     <Badge variant="secondary" className="ml-1.5 text-xs">
                       고름
                     </Badge>
@@ -794,13 +1083,13 @@ function PronyView({
                   {si(item.equilibrium_pa)}
                 </TableCell>
                 <TableCell className="text-right">
-                  {item.term_count !== best && (
+                  {!chosen(item) && (
                     <Button
                       size="sm"
                       variant="ghost"
                       className="h-6 text-xs"
                       disabled={busy}
-                      onClick={() => onPick(item.term_count)}
+                      onClick={() => onPick(decades(item) ? undefined : item.term_count)}
                     >
                       이걸로
                     </Button>

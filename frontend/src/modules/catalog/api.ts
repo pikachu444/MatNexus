@@ -243,25 +243,54 @@ export function adoptionReference(value: CatalogValue): string {
 }
 
 export type CatalogLink = components['schemas']['CatalogLinkOut']
+export type LinkCandidate = components['schemas']['LinkCandidateOut']
+export type LinkCandidatesPage = components['schemas']['LinkCandidatesPageOut']
+
+/** 연결 후보가 왜 걸렸나 — 서버의 `matched_by`. `prefix` 는 꼬리가 다를 수 있다고 말한다. */
+export const MATCHED_BY_LABELS: Record<string, string> = {
+  code: '코드가 같다',
+  name: '이름이 같다',
+  prefix: '이름이 이것으로 시작한다 — 열처리 · 충전재가 다를 수 있다',
+}
+
+/** 사내 재료의 어느 칸이 걸렸나. */
+export const MATCHED_ON_LABELS: Record<string, string> = {
+  grade: '등급',
+  alias: '별칭',
+}
 export type DeckMatchRow = components['schemas']['DeckMatchRowOut']
 export type DeckBuilt = components['schemas']['DeckBuiltOut']
 
-/** 카탈로그에서 낼 수 있는 덱 형식 — 스칼라 렌더러만 (서버 FORMATS 와 짝). */
-export const DECK_FORMATS = [
-  { key: 'dyna_elastic', label: 'LS-DYNA 탄성 (*MAT_ELASTIC)' },
-  { key: 'dyna_thermal', label: 'LS-DYNA 열물성 (*MAT_THERMAL_ISOTROPIC)' },
-] as const
-
-/** 덱 단위계 — 내장 두 계 (서버 systems.get 과 짝). */
-export const DECK_UNITS = [
-  { key: 'si', label: 'SI (kg · m · s · Pa)' },
-  { key: 'mm_n_tonne', label: 'mm · N · tonne (MPa)' },
-] as const
+/**
+ * 문헌 재료로 낼 수 있는 덱 형식 — **서버가 판정한다**(`/catalog/deck/formats`).
+ *
+ * 전에는 LS-DYNA 두 형식을 여기와 서버에 따로 적어 두었다. 지금은 카드 내보내기와 같은
+ * 목록(코드판 + 해석용 물성 정의)에서 문헌이 채울 수 있는 것만 온다 — 새 형식을 붙이면
+ * 이 화면을 안 고쳐도 목록에 선다.
+ */
+export type DeckFormat = components['schemas']['DeckFormatOut']
 
 export type CompareResult = components['schemas']['CatalogCompareOut']
 export type AshbyAxis = components['schemas']['AshbyAxisOut']
 export type AshbyResult = components['schemas']['AshbyOut']
 export type CoverageResult = components['schemas']['CatalogCoverageOut']
+
+/**
+ * 출처를 한 번만 받은 상세(ADR 0073)의 값 · 벌에 `source` 를 다시 채운다. 이미 찬 것 · 출처 없는
+ * 것은 그대로 — 서버가 `sources` 를 안 줬으면(옛 서버) 손대지 않는다.
+ */
+export function withSources(detail: CatalogMaterialDetail): CatalogMaterialDetail {
+  const byId = new Map((detail.sources ?? []).map((one) => [one.id, one]))
+  if (byId.size === 0) return detail
+  const fill = <T extends { source?: CatalogValue['source']; source_id?: string | null }>(one: T): T =>
+    one.source || !one.source_id ? one : { ...one, source: byId.get(one.source_id) ?? null }
+  return {
+    ...detail,
+    values: detail.values.map(fill),
+    series: (detail.series ?? []).map(fill),
+    series_brief: (detail.series_brief ?? []).map(fill),
+  }
+}
 
 export const catalogApi = {
   compare: (ids: string[]) =>
@@ -273,10 +302,12 @@ export const catalogApi = {
     ),
   coverage: () => api.get<CoverageResult>('/catalog/coverage'),
   deckMatch: (text: string) => api.post<DeckMatchRow[]>('/catalog/deck/match', { text }),
+  deckFormats: () => api.get<DeckFormat[]>('/catalog/deck/formats'),
   deckBuild: (body: {
     items: { mid: number; catalog_material_id: string }[]
     format: string
-    units?: string
+    /** 비우면 서버 기본(mm·N·tonne, ADR 0036). */
+    units?: string | null
   }) => api.post<DeckBuilt>('/catalog/deck/build', body),
   summary: () => api.get<CatalogSummary>('/catalog/summary'),
   /** 사내 재료의 문헌 연결. 없어도 200 — catalog_material_id 가 null 이다. */
@@ -286,10 +317,27 @@ export const catalogApi = {
       catalog_material_id: catalogMaterialId,
     }),
   clearLink: (materialId: string) => api.delete<void>(`/catalog/links/${materialId}`),
+  /** 이 재료에 이을 만한 문헌 재료 — 잇지는 않는다. 이미 이어진 것은 빠진다. */
+  linkCandidates: (materialId: string) =>
+    api.get<LinkCandidate[]>(`/catalog/links/${materialId}/candidates`),
+  /** 안 이어진 사내 재료마다 후보. 후보가 있는 재료만 온다. */
+  linkCandidateList: (limit?: number) =>
+    api.get<LinkCandidatesPage>(
+      limit ? `/catalog/link-candidates?limit=${limit}` : '/catalog/link-candidates'
+    ),
   materials: (params: {
     q?: string
     subsystem?: string
     category?: string
+    /** 이 분야의 값이 있는 재료만. */
+    domain?: string
+    /** 대소문자는 안 가린다. */
+    manufacturer?: string
+    /** 값 범위 — 물성 키 · **단위(필수)** · 끝. 화면은 SI 단위와 SI 값으로 보낸다. */
+    value_key?: string
+    value_unit?: string
+    value_min?: number
+    value_max?: number
     limit?: number
     offset?: number
   }) => {
@@ -300,7 +348,20 @@ export const catalogApi = {
     const suffix = search.toString()
     return api.get<CatalogMaterialPage>(`/catalog/materials${suffix ? `?${suffix}` : ''}`)
   },
-  material: (id: string) => api.get<CatalogMaterialDetail>(`/catalog/materials/${id}`),
+  /** 출처는 한 번만 받아(ADR 0073) 값 · 벌에 다시 채운다 — 화면의 나머지는 `source` 를 그대로 읽는다.
+   *  벌 머리는 셈에 쓰는 칸만(`series_brief`) — 벌을 보일 때 `materialSeries` 로 쪽마다 받는다. */
+  material: (id: string) =>
+    api
+      .get<CatalogMaterialDetail>(`/catalog/materials/${id}?source_once=true&series_brief=true`)
+      .then(withSources),
+  /** 벌 머리 한 쪽 — 이름 · 메모 · 조건 · 출처까지. `points` 는 곡선 · 산점, 차례는 상세와 같다. */
+  materialSeries: (id: string, kind: 'points' | 'parameter_set', offset = 0, limit = 20) =>
+    api.get<CatalogSeriesPage>(
+      `/catalog/materials/${id}/series?kind=${kind}&offset=${offset}&limit=${limit}`
+    ),
+  /** 덱의 「곡선 합성」 이 지을 곡선 — 못 지으면 `ok: false` 와 이유(200). */
+  syntheticCurve: (id: string) =>
+    api.get<SyntheticCurvePreview>(`/catalog/materials/${id}/synthetic-curve`),
 
   /** 물성 매핑 — 문헌 키 · 사내 항목 · 잰 값이 한 줄에. 매핑 화면이 이것만으로 그린다. */
   propertyMapping: () => api.get<PropertyMapping>('/catalog/properties/mapping'),
@@ -317,6 +378,12 @@ export const catalogApi = {
     api.post<CatalogDefinition>('/catalog/properties', payload),
   deleteProperty: (key: string) =>
     api.delete<void>(`/catalog/properties/${encodeURIComponent(key)}`),
+  /**
+   * 물성의 **정의문**을 고친다 — 자료 관리자 · 시스템 관리자만(ADR 0050). 허브 키의 뜻이라
+   * 사내 항목 · 다른 시스템 · AI 가 함께 읽는다. 고친 것은 배포의 씨앗이 덮지 않는다.
+   */
+  updateProperty: (key: string, payload: CatalogPropertyUpdate) =>
+    api.patch<CatalogDefinition>(`/catalog/properties/${encodeURIComponent(key)}`, payload),
   /** 키를 폐기한다 — 지우지 않는다. 값·매핑이 걸렸거나 사전이 나간 키를 물리는 길. */
   deprecateProperty: (key: string, payload: CatalogPropertyDeprecate) =>
     api.post<CatalogDefinition>(`/catalog/properties/${encodeURIComponent(key)}/deprecate`, payload),
@@ -341,16 +408,36 @@ export const catalogApi = {
   createValue: (materialId: string, payload: CatalogValueCreate) =>
     api.post<CatalogValueCreated>(`/catalog/materials/${materialId}/values`, payload),
   deleteValue: (valueId: string) => api.delete<void>(`/catalog/values/${valueId}`),
+  /** 이어진 값 한 벌(곡선 · 계수 묶음, ADR 0067) — 넣을 때와 같은 검사를 돌리고 되돌린다. */
+  previewSeries: (materialId: string, payload: CatalogSeriesCreate) =>
+    api.post<CatalogSeriesCreated>(`/catalog/materials/${materialId}/series/preview`, payload),
+  createSeries: (materialId: string, payload: CatalogSeriesCreate) =>
+    api.post<CatalogSeriesCreated>(`/catalog/materials/${materialId}/series`, payload),
+  /** 직접 넣은 한 벌을 점과 함께 지운다 — 넣은 사람 · 관리자만. */
+  deleteSeries: (seriesId: string) => api.delete<void>(`/catalog/series/${seriesId}`),
+  /** 한 벌의 점 — 재료 상세에는 안 실린다(ADR 0072). 그 벌을 펼칠 때 받는다. */
+  seriesPoints: (seriesId: string) =>
+    api.get<CatalogSeriesPoints>(`/catalog/series/${seriesId}/points`),
 }
 
 export type CatalogPropertyCreate = components['schemas']['CatalogPropertyCreate']
+export type SyntheticCurvePreview = components['schemas']['SyntheticCurvePreviewOut']
 export type CatalogDefinition = components['schemas']['CatalogDefinitionOut']
 export type CatalogPropertyDeprecate = components['schemas']['CatalogPropertyDeprecate']
+export type CatalogPropertyUpdate = components['schemas']['CatalogPropertyUpdate']
 export type CatalogPropertyMigrate = components['schemas']['CatalogPropertyMigrateIn']
 export type CatalogPropertyMigrated = components['schemas']['CatalogPropertyMigrateOut']
 export type CatalogMaterialCreate = components['schemas']['CatalogMaterialCreate']
 export type CatalogValueCreate = components['schemas']['CatalogValueCreate']
 export type CatalogValueCreated = components['schemas']['CatalogValueCreatedOut']
+export type CatalogSeries = components['schemas']['CatalogSeriesOut']
+/** 벌 머리의 셈에 쓰는 칸만(ADR 0073 후속) — 상세가 싣는다. 이름 · 메모 · 조건은 `materialSeries` 로. */
+export type CatalogSeriesBrief = components['schemas']['CatalogSeriesBriefOut']
+export type CatalogSeriesPage = components['schemas']['Page_CatalogSeriesOut_']
+export type CatalogSeriesCreate = components['schemas']['CatalogSeriesCreate']
+export type CatalogSeriesCreated = components['schemas']['CatalogSeriesCreatedOut']
+export type CatalogSeriesPoint = components['schemas']['CatalogSeriesPointOut']
+export type CatalogSeriesPoints = components['schemas']['CatalogSeriesPointsOut']
 export type PropertyResolve = components['schemas']['PropertyResolveOut']
 export type AliasCandidate = components['schemas']['AliasCandidateOut']
 export type PropertyCandidate = components['schemas']['PropertyCandidateOut']

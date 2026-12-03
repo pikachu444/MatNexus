@@ -27,16 +27,21 @@ from app.modules.grouping.schemas import (
     GroupResultOut,
 )
 from app.modules.materials.models import Material
-from app.modules.workspaces.models import Workspace
 from app.shared import audit, permissions, test_type_channels
+from app.shared.access import AccessBook, EditAccessOut, access_of
 from app.shared.auth import current_user
 from app.shared.errors import Conflict, NotFound
 from matcore import groups, registry
 
 router = APIRouter(prefix="/groups", tags=["grouping"])
 
+#: **AI(MCP)가 묶음을 만든 일**(2026-11-15) — 묶음 결과는 카드의 근거다. MCP 에 묶음을 만드는
+#: 도구(`create_group`)가 생겨, 화면 밖 길로 만든 묶음을 셀 자리가 필요해졌다. 화면에서 만든
+#: 것은 전처럼 안 남는다(`audit.record_by_client`).
+GROUP_RESULT_CREATED_BY_CLIENT = "group_result.created_by_client"
 
-def _out(row: GroupResult) -> GroupResultOut:
+
+def _out(row: GroupResult, *, access: EditAccessOut | None = None) -> GroupResultOut:
     return GroupResultOut(
         id=row.id,
         material_id=row.material_id,
@@ -50,6 +55,7 @@ def _out(row: GroupResult) -> GroupResultOut:
         warnings=row.warnings,
         note=row.note,
         created_at=row.created_at,
+        access=access,
     )
 
 
@@ -81,6 +87,8 @@ def list_kinds(
             ),
             requires_channels=[list(one) for one in plugin.requires_channels],
             needs=services.member_needs(plugin.id),
+            needs_by_type=dict(services.needs_by_type(plugin.id)),
+            min_members=groups.min_members(plugin),
             makes_card=callable(plugin.meta.get("card")),
             params=[
                 GroupingParamOut(
@@ -96,7 +104,9 @@ def list_kinds(
                 for item in plugin.params
             ],
             makes_values=[
-                GroupingProducedOut(key=item.key, label=item.label, si_unit=item.si_unit)
+                GroupingProducedOut(
+                    key=item.key, label=item.label, si_unit=item.si_unit, is_span=item.is_span
+                )
                 for item in plugin.makes_values
             ],
         )
@@ -112,7 +122,7 @@ def create_group(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> GroupResultOut:
-    """묶어서 행으로 남긴다."""
+    """묶어서 행으로 남긴다. AI(MCP)가 만들었으면 감사에 남긴다."""
     row = services.create(
         db,
         user,
@@ -120,20 +130,37 @@ def create_group(
         run_ids=payload.run_ids,
         options=payload.options,
         note=payload.note,
+        results=payload.results,
+    )
+    audit.record_by_client(
+        db,
+        action=GROUP_RESULT_CREATED_BY_CLIENT,
+        actor=user,
+        target_table="group_results",
+        target_id=row.id,
+        target_label=f"{row.plugin_id} · {len(row.members)}건",
+        workspace_id=row.workspace_id,
+        changes={
+            "plugin_id": row.plugin_id,
+            "plugin_version": row.plugin_version,
+            "test_run_ids": [str(one["test_run_id"]) for one in row.members],
+            "options": dict(row.options or {}),
+        },
     )
     db.commit()
-    return _out(row)
+    return _out(row, access=access_of(db, user, row))
 
 
 def _editable(db: Session, user: User, group_id: uuid.UUID) -> GroupResult:
-    """그 묶음을 만든 부서의 멤버(또는 시스템 관리자)만 고치고 지운다."""
+    """만든 사람 · 편집을 받은 부서 · 자료 관리자만 고치고 지운다(ADR 0035).
+
+    전에는 만든 부서의 멤버였다 — 소속이 권한을 정해서, 부서를 옮긴 사람은 자기가
+    만든 묶음을 못 고쳤고 옆 부서 사람은 이유를 모른 채 막혔다.
+    """
     row = db.get(GroupResult, group_id)
     if row is None:
         raise NotFound("MNX-GROUPING-0011", "그 묶음을 찾을 수 없습니다.")
-    workspace = db.get(Workspace, row.workspace_id)
-    if workspace is None:
-        raise NotFound("MNX-GROUPING-0011", "그 묶음을 찾을 수 없습니다.")
-    permissions.require_member(db, workspace=workspace, user=user)
+    permissions.require_edit(db, user, row, code="MNX-GROUPING-0013")
     return row
 
 
@@ -149,7 +176,7 @@ def update_note(
     row.note = (payload.note or "").strip() or None
     db.commit()
     db.refresh(row)
-    return _out(row)
+    return _out(row, access=access_of(db, user, row))
 
 
 @router.delete("/{group_id}", status_code=204)
@@ -204,4 +231,6 @@ def list_for_material(
     )
     if visible is None:
         raise NotFound("MNX-GROUPING-0003", "재료를 찾을 수 없습니다.")
-    return [_out(row) for row in services.of_material(db, material_id)]
+    rows = list(services.of_material(db, material_id))
+    book = AccessBook(db, user).prime(rows)
+    return [_out(row, access=book.of(row)) for row in rows]

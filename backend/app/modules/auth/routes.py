@@ -14,19 +14,25 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
 from app.modules.accounts.models import User
-from app.modules.auth import services
+from app.modules.auth import gateway_token, services
 from app.modules.auth.schemas import (
     ChangePasswordRequest,
+    GatewayRevokeOut,
+    GatewayTokenData,
+    GatewayTokenOut,
     LoginRequest,
     LoginResponse,
+    McpConnectionOut,
     PatCreateRequest,
     PatCreateResponse,
     PatOut,
+    PortalConnectionOut,
     ProfileUpdateRequest,
     UserOut,
 )
@@ -56,21 +62,30 @@ def _clear_refresh_cookie(response: Response) -> None:
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(
+async def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
 ) -> LoginResponse:
-    user = services.authenticate(db, str(payload.email), payload.password)
-    access, expires_in, refresh_raw = services.issue_session(
-        db, user, request.headers.get("user-agent")
+    # **비동기다** — 틀린 비밀번호를 늦출 때 스레드를 붙잡지 않으려고(`LoginDelayed`). DB 를
+    # 만지는 일은 전처럼 스레드 풀에서 하고, 기다리는 것만 이벤트 루프에서 한다.
+    try:
+        user = await run_in_threadpool(
+            services.authenticate, db, str(payload.email), payload.password
+        )
+    except services.LoginDelayed as delayed:
+        await services.wait(delayed.delay)
+        raise delayed.error from None
+    access, expires_in, refresh_raw = await run_in_threadpool(
+        services.issue_session, db, user, request.headers.get("user-agent")
     )
     _set_refresh_cookie(response, refresh_raw)
+    shown = await run_in_threadpool(services.user_out, db, user)
     return LoginResponse(
         access_token=access,
         expires_in=expires_in,
-        user=services.user_out(db, user),
+        user=shown,
         notice=services.login_notice(str(payload.email), user),
     )
 
@@ -134,6 +149,57 @@ def change_password(
     _clear_refresh_cookie(response)
 
 
+# --- HWAX 포털 게이트웨이의 사람별 위임 (ADR 0056) -----------------------------
+#
+# 셋 다 **인증 의존성을 안 지난다** — 자격은 공유 비밀(`X-Heax-Gateway-Secret`)이고, 그 판정은
+# `gateway_token.gate` 가 한다. 왜 SSO 가 아닌지 · 왜 계정을 안 만드는지 · 왜 읽기 전용인지는
+# 그 모듈 머리에 있다.
+
+
+@router.post("/sso", response_model=GatewayTokenOut)
+def gateway_issue(request: Request, db: Session = Depends(get_db)) -> GatewayTokenOut:
+    """HWAX 게이트웨이가 **그 사람의 읽기 전용 토큰**을 받아 간다. 꺼져 있으면 404, 비밀이
+    틀리면 401, 그 사람을 들여보낼 수 없으면 403 — 404 는 「창구 꺼짐」 전용이다."""
+    gateway_token.gate(request)
+    return GatewayTokenOut(data=GatewayTokenData(**gateway_token.issue(db, request)))
+
+
+@router.post("/sso/verify", status_code=204)
+def gateway_verify(request: Request) -> None:
+    """비밀만 확인한다(204 / 401) — 설정이 맞는지 볼 때. 아무것도 만들지 않는다."""
+    gateway_token.gate(request)
+
+
+@router.post("/sso/revoke", response_model=GatewayRevokeOut)
+def gateway_revoke(request: Request, db: Session = Depends(get_db)) -> GatewayRevokeOut:
+    """그 사람 · 그 client 의 위임 토큰을 폐기한다. 폐기할 것이 없어도 200 이다."""
+    gateway_token.gate(request)
+    return GatewayRevokeOut(revoked=gateway_token.revoke(db, request))
+
+
+@router.get("/mcp-connection", response_model=McpConnectionOut)
+def mcp_connection(_user: User = Depends(current_user)) -> McpConnectionOut:
+    """사람에게 줄 MCP 연결 주소 — **서버가 준다**(RA `/api/me/mcp-connection` 과 같은 판단).
+
+    화면이 「지금 보는 호스트:8012」 로 짐작하면, 서버를 옮기거나 앞에 프록시를 둔 날 그 짐작이
+    틀린 주소를 준다 — RA 는 포털 아래로 옮긴 뒤 그 주소로 등록한 사람들의 MCP 가 끊겼다.
+    설정이 없으면 모른다고 답한다(화면이 그때만 짐작하고, 짐작이라고 말한다).
+    """
+    settings = get_settings()
+    direct = settings.mcp_public_url.strip() or None
+    portal_base = settings.hwax_portal_url.strip().rstrip("/")
+    portal = (
+        PortalConnectionOut(
+            gateway_url=f"{portal_base}/mcp-gw/mcp",
+            tokens_url=f"{portal_base}/tokens",
+            auto_token=gateway_token.enabled(),
+        )
+        if portal_base
+        else None
+    )
+    return McpConnectionOut(direct_url=direct, portal=portal)
+
+
 # --- PAT — 장비 파이프라인·스크립트용 자격 증명 (구조결정 9) --------------------
 
 
@@ -143,7 +209,9 @@ def create_token(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> PatCreateResponse:
-    raw, pat = services.create_pat(db, user, payload.name, payload.expires_in_days)
+    raw, pat = services.create_pat(
+        db, user, payload.name, payload.expires_in_days, read_only=payload.read_only
+    )
     return PatCreateResponse(token=raw, pat=pat)
 
 

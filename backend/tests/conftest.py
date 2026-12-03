@@ -138,6 +138,60 @@ def _open_signup() -> Iterator[None]:
         settings.signup_email_domains = original
 
 
+@pytest.fixture(autouse=True)
+def _reused_fixture_files_are_distinct_measurements(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**예제 파일을 다시 올린 시험은 서로 다른 측정으로 친다**(2026-11-14, VOC 54).
+
+    시험들은 `Example.tra` 같은 고정물 하나를 여러 시편에 다시 올려 「시편 여럿」 을 흉내 낸다.
+    중복 점검이 그것을 같은 측정으로 잡으면 결과에 경고가 붙고, 채택이 확인을 요구해 41건이
+    이유 없이 멈췄다 — 그 시험들이 보려는 것은 중복이 아니다. 중복 점검 자체를 보는 시험은
+    `@pytest.mark.duplicates` 를 달아 실제 판정을 돌린다.
+    """
+    if request.node.get_closest_marker("duplicates"):
+        return
+    from app.modules.tests import services as test_services
+
+    monkeypatch.setattr(test_services, "_duplicates", lambda db, run: [])
+
+
+@pytest.fixture(autouse=True)
+def _material_thickness_in_tests_is_not_a_unit_mistake(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**시험이 만든 재료 두께는 단위 실수로 치지 않는다**(2026-11-14, VOC 41c).
+
+    시험들은 재료를 `spec_thickness: 1.0` 으로 만든다 — 단위 없이 보낸 값은 SI 라 1 m 다. 치수
+    자릿수 점검이 그것을 파일 두께 0.986 mm 와 견주면 결과에 경고가 붙고 채택이 확인을 요구해
+    181건이 이유 없이 멈췄다(개발 DB 에서는 143건 중 점검용 재료 2건뿐). 그 점검 자체를 보는
+    시험은 `@pytest.mark.dimension_magnitude` 를 달아 실제 판정을 돌린다.
+    """
+    if request.node.get_closest_marker("dimension_magnitude"):
+        return
+    # 판정 하나를 끈다 — 시험 점검과 시편 치수 화면이 같이 쓴다(`magnitude_gaps`).
+    from app.shared import specimen_size
+
+    monkeypatch.setattr(specimen_size, "magnitude_gaps", lambda sizes: [])
+
+
+@pytest.fixture(autouse=True)
+def _material_family_in_tests_is_arbitrary(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**시험이 만든 재료의 재료군은 아무렇게나다**(2026-11-14, VOC 43).
+
+    세라믹 칩 굽힘(300 GPa)을 `Polymer` 재료에, 고무 인장을 `Metal` 재료에 붙여 만든 시험이
+    여럿이다 — 탄성률 범위 경고가 붙으면 채택이 확인을 요구해 8건이 이유 없이 멈췄다. 그 판정
+    자체를 보는 시험은 `@pytest.mark.modulus_sanity` 를 달아 실제로 돌린다.
+    """
+    if request.node.get_closest_marker("modulus_sanity"):
+        return
+    from app.shared import modulus_sanity
+
+    monkeypatch.setattr(modulus_sanity, "warnings_for", lambda db, run, result: [])
+
+
 @pytest.fixture(scope="session")
 def engine():  # type: ignore[no-untyped-def]
     url = _test_url()
@@ -148,6 +202,15 @@ def engine():  # type: ignore[no-untyped-def]
     # 여기는 `create_all` 이라 따로 해 줘야 한다.
     with eng.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+        # **지운 표가 남아 있으면 `drop_all` 이 막힌다.** 모델에서 뺀 표는 `drop_all` 이
+        # 모르는데, 그 표가 남은 표를 FK 로 붙들고 있다 — 보유 장비를 지운 뒤 `instruments` 를
+        # 못 지웠다(2026-10-23). 이 DB 는 `_test` 가 붙은 시험 전용이다.
+        known = set(Base.metadata.tables)
+        found = conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        )
+        for name in sorted(set(found.scalars()) - known):
+            conn.execute(text(f'DROP TABLE IF EXISTS "{name}" CASCADE'))
     Base.metadata.drop_all(eng)
     Base.metadata.create_all(eng)
     yield eng

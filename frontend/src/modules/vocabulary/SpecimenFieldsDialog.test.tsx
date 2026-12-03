@@ -237,7 +237,10 @@ describe('치수 칸 정의', () => {
     termFields.mockResolvedValue([field('gauge_length', '게이지 길이', true)])
     show(STANDARD)
 
-    await waitFor(() => expect(termFields).toHaveBeenCalled())
+    // **데이터가 화면에 닿은 뒤에 「없다」 를 본다**(2026-11-28 전반 점검) — 호출만 기다리면 응답이
+    // 늦는 머신에서 빈 화면을 보고 틀린 이유로 통과한다.
+    // 남은 칸(분류가 준 게이지 길이)이 그려진 뒤.
+    expect((await screen.findAllByText(/게이지 길이/)).length).toBeGreaterThan(0)
     expect(screen.queryByDisplayValue('직경')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('1번 칸 이름')).not.toBeInTheDocument()
   })
@@ -298,5 +301,26 @@ describe('치수 칸 정의', () => {
 
     await waitFor(() => expect(update).toHaveBeenCalled())
     expect(update.mock.calls[0][2].extra_fields[0].symbol).toBe('D')
+  })
+
+  /**
+   * **칸을 못 읽으면 저장하지 않는다**(2026-10-04). 서버는 칸 목록을 통째로 갈아 끼운다 —
+   * 못 읽은 채 `extra_fields: []`(또는 방금 더한 칸 하나)를 보내면 있던 칸 정의가 전부 지워졌다.
+   */
+  it('칸을 못 읽으면 더하기와 저장이 잠긴다', async () => {
+    termFields.mockRejectedValue(new Error('칸 목록을 못 받았습니다'))
+    show(STANDARD)
+    expect(await screen.findByText('칸 목록을 못 받았습니다')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '저장' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /칸 추가/ })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '+ 직경' })).toBeDisabled()
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('칸이 오기 전에는 저장이 잠긴다', async () => {
+    termFields.mockReturnValue(new Promise(() => {})) // 영영 안 온다
+    show(STANDARD)
+    expect(await screen.findByRole('button', { name: '저장' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /칸 추가/ })).toBeDisabled()
   })
 })

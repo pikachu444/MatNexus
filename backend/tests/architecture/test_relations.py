@@ -160,6 +160,10 @@ def test_설명은_MCP_가_실을_수_있는_모양이다() -> None:
 #: 마디도 나르개도 아닌 표와 **왜 아닌가**.
 EXCLUDED_TABLES: dict[str, str] = {
     "access_logs": 사람,
+    # 사용 집계(2026-10-02) — 「누가 얼마나 썼나」 의 수다. 접근 로그와 같은 자리.
+    "mcp_tool_daily": 사람,
+    "usage_daily": 사람,
+    "usage_views_daily": 사람,
     "audit_entries": 사람,
     "personal_access_tokens": 사람,
     "refresh_tokens": 사람,
@@ -167,12 +171,31 @@ EXCLUDED_TABLES: dict[str, str] = {
     "workspace_members": 사람,
     "notice_reads": 알림,
     "notices": 알림,
+    # 넣은 공지 씨앗 키의 기억(2026-11-15) — 배포가 같은 안내를 두 번 안 넣으려는 장부다.
+    "notice_seed_keys": 알림,
     "notification_rule_states": 알림,
     "notification_rules": 알림,
     "notifications": 알림,
     "bom_aliases": 기준정보,
     "property_aliases": 기준정보,
+    # 물성 분류(ADR 0054). **분류는 물성의 칸이다** — 기준정보 축을 재료의 칸으로 둔 것과
+    # 같은 판단이다(`축`). 마디로 두면 물성마다 군 · 분야 갈래가 뻗어 그래프가 분류로
+    # 뒤덮인다. 「이 물성은 어느 군인가」 는 `GET /api/catalog/taxonomy` 와 바깥 목록
+    # (`/api/catalog/feed/*`)이 답한다.
+    "property_fields": 기준정보 + " — 물성 분류의 분야. 분류는 물성의 칸이다(ADR 0054)",
+    "property_groups": 기준정보 + " — 물성 분류의 물성군. 분류는 물성의 칸이다(ADR 0054)",
+    "property_group_members": 기준정보
+    + " — 물성 → 물성군 소속. 분류는 물성의 칸이다(ADR 0054)",
     "alias_candidates": 기준정보 + " — 못 푼 이름의 큐. 사전이 되기 전 단계라 마디가 아니다",
+    # SP 코어 온톨로지 받기(ADR 0063). **받은 원본은 SP 의 마디를 받아 둔 사본**이다 — 이
+    # 그래프의 마디로 올리면 두 시스템의 관계가 한 그래프에 섞인다. SP 객체를 무엇과 이었는지는
+    # `sp_core_links` 가 들고, 그 연결이 무엇을 바꿀지(잠금 · 덮어쓰기)를 정할 때 다시 본다.
+    "sp_core_types": "SP 코어 받은 원본(타입) — SP 의 마디를 받아 둔 사본이다(ADR 0063)",
+    "sp_core_objects": "SP 코어 받은 원본(객체) — SP 의 마디를 받아 둔 사본이다(ADR 0063)",
+    "sp_core_relations": "SP 코어 받은 원본(선) — SP 의 관계를 받아 둔 사본이다(ADR 0063)",
+    "sp_core_links": "SP 객체 ↔ 기준정보 값 · 물성의 연결 — 사람의 확인 기록이다. 그 효과는 "
+    "아직 정하지 않았다(ADR 0063)",
+    "sp_core_runs": 이력,
     "voc_attachments": 제보,
     "voc_events": 제보,
     "voc_items": 제보,
@@ -183,7 +206,11 @@ EXCLUDED_TABLES: dict[str, str] = {
     "vocabulary_dismissals": 기준정보,
     "vocabulary_drift_checks": 기준정보,
     "vocabulary_merges": 기준정보,
+    "card_blocks": 설정
+    + " — 화면에서 만든 카드 항목란(ADR 0033). 코드의 `BlockSpec` 과 같은 자리라,"
+    " 마디로 두면 내장 12개는 그래프에 없고 만든 것만 있는 반쪽 목록이 된다",
     "export_profiles": 설정,
+    "export_format_holds": 설정,
     "format_profiles": 설정,
     "specimen_fields": 설정,
     "test_channels": 설정,
@@ -203,22 +230,39 @@ EXCLUDED_TABLES: dict[str, str] = {
     "test_summaries": "시험의 요약값(2,564) — 시험 마디에 딸린 칸이다. `get_test_run` 이 준다",
     "master_curves": "처리 결과의 중간 산출물(17) — 카드의 `viscoelastic` 블록으로 닿는다",
     "prony_fits": "마스터커브 적합 결과(17) — 같은 블록으로 닿는다(`list_card_blocks`)",
+    "modulus_tables": "DMA 온도별 탄성률 표 — 카드의 `dma_temperature` 블록으로 닿는다",
+    "catalog_batches": (
+        "문헌 반입 묶음(ADR 0068)의 머리 — 줄들이 표지로 가리킬 뿐 마디가 아니다."
+        " `get_catalog_batch` 가 준다"
+    ),
+    "catalog_series": (
+        "문헌 값의 이어진 한 벌(곡선 · 계수 묶음, ADR 0067)의 머리 — 문헌 재료에 딸린다."
+        " 점은 문헌 값이고 `get_catalog_material` 이 머리와 함께 준다"
+    ),
     "group_results": "여러 시험을 묶은 처리 결과(14) — 처리결과 마디에 딸린다",
     "ensemble_results": "묶음 처리의 앙상블(1) — 같다",
     "guide_assets": "핸드북에 붙은 그림·파일(75) — 절 마디를 집으면 본문과 함께 온다",
-    "equipment_parts": "보유 장비의 부품(4) — 장비 마디에 딸린 목록이다",
-    "material_uses": (
-        "재료의 용도 줄(34) — 재료의 칸이다. 용도로 찾는 것은 `search_materials` 의 일"
+    "integration_connections": (
+        "외부 연동 설정(TestScope 주소 · 봉인한 토큰) — 시스템 관리자의 설정이지 물성 그래프의"
+        " 마디가 아니다"
+    ),
+    "material_parts": (
+        "재료의 적용 부품 줄(파트 · 제품 · 부품코드 · 사업부, ADR 0064) — 재료의 칸이다."
+        " 파트 · 제품 · 부품코드로 찾는 것은 `search_materials` 의 일"
+    ),
+    "property_card_remarks": (
+        "카드에 붙는 코멘트(근거 시험이 다른 두께로 옮겨짐 등) — 카드의 칸이다."
+        " 카드를 집으면 함께 온다(`remarks`)"
+    ),
+    "material_approval_requests": (
+        "선언 값 승인 요청의 기록(누가 · 언제 부탁했나) — 재료의 칸이다. 승인 상태는 값의"
+        " `approval` 이 말하고, 요청은 `/declared/approval-request` 로 함께 온다"
     ),
 }
 
 #: **막힌 물음이 있는데 아직 안 정한 것.** 「모른다」 를 적는 자리가 아니라
 #: 「이 물음이 지금 막혀 있다」 를 적는 자리다 — 늘어나면 그 자체가 신호다.
 PENDING_TABLES: dict[str, str] = {
-    "equipment_calibrations": (
-        "「이 장비의 교정이 언제까지 유효한가」 — AI 가 실제로 물었고 못 찾았다"
-        "(실측 2026-09-10). 지금은 보유 장비가 6대·교정 4건이라 물어도 거의 빈손이다"
-    ),
     "workbench_items": "워크벤치는 사람의 작업 공간이다 — 물성 그래프에 넣을 것인지 안 정했다",
     "workbench_runs": (
         "같다 — 넣는다면 「이 재료를 누가 어디서 만졌나」 에 가깝고, 그것은 사람 쪽이다"
@@ -235,12 +279,12 @@ PENDING_TABLES: dict[str, str] = {
     "소유 조직은 권한이지 물성이 아니다 —"
     " 가시 범위(`graph.visible_ids`)가 이미 그것으로 거른다"
 )
+편집 = (
+    "편집을 받은 부서는 **고칠 권한**이다(ADR 0035) — 물성의 관계가 아니고,"
+    " 화면·응답은 `shared/access` 가 이름으로 싣는다"
+)
 
 EXCLUDED_FKS: dict[tuple[str, str], str] = {
-    ("equipment_units", "instrument_term_id"): 축,
-    ("equipment_units", "lab_term_id"): 축,
-    ("equipment_units", "manufacturer_term_id"): 축,
-    ("equipment_units", "type_term_id"): 축,
     ("materials", "category_term_id"): 축,
     ("materials", "family_term_id"): 축,
     ("materials", "grade_term_id"): 축,
@@ -259,6 +303,14 @@ EXCLUDED_FKS: dict[tuple[str, str], str] = {
     ("processing_recipes", "owner_workspace_id"): 소유,
     ("commissions", "requester_workspace_id"): 소유,
     ("commissions", "lab_workspace_id"): 소유,
+    ("materials", "edit_workspace_id"): 편집,
+    ("samples", "edit_workspace_id"): 편집,
+    ("specimens", "edit_workspace_id"): 편집,
+    ("test_runs", "edit_workspace_id"): 편집,
+    ("property_cards", "edit_workspace_id"): 편집,
+    # 3단계 — 정의도 사람이 고친다.
+    ("test_types", "edit_workspace_id"): 편집,
+    ("processing_recipes", "edit_workspace_id"): 편집,
     # 용어끼리의 상하(등급 172개가 분류 아래에 선다). **들머리가 없어서 지금은
     # 뜻이 없다** — 재료에서 용어로 가는 길을 위의 `축` 판단으로 일부러 안 냈으니,
     # 용어 상하만 이어 두면 아무 데서도 그 사슬에 못 들어간다. 축을 열면 이것도

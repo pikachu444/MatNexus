@@ -14,6 +14,7 @@ import { Loader2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
 import { TIER_LABELS, catalogApi } from '@/modules/catalog/api'
+import { METHODS, SELECT, SOURCE_KINDS, UNGROUNDED } from '@/modules/catalog/catalogForms'
 import type { CatalogMaterialDetail, CatalogValueCreate, PropertyCandidate } from '@/modules/catalog/api'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Button } from '@/shared/components/ui/button'
@@ -28,27 +29,6 @@ import {
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { display, fromDisplay } from '@/shared/units'
-
-const METHODS: [string, string][] = [
-  ['handbook', '핸드북·규격'],
-  ['measured', '실측(문서에 인쇄된)'],
-  ['digitized', '그래프 판독'],
-  ['computed', '계산'],
-  ['estimated', '추정'],
-]
-const SOURCE_KINDS: [string, string][] = [
-  ['datasheet', '데이터시트'],
-  ['journal', '논문'],
-  ['book', '책·핸드북'],
-  ['standard', '규격'],
-  ['database', '데이터베이스'],
-  ['web', '웹'],
-  ['other', '기타'],
-]
-/** 근거 없는 방법 — tier 4 여야 서버가 받는다. */
-const UNGROUNDED = new Set(['computed', 'estimated'])
-
-const SELECT = 'border-input bg-background h-9 w-full rounded-md border px-2 text-sm'
 
 export function AddValueDialog({
   detail,
@@ -74,6 +54,7 @@ export function AddValueDialog({
   const [year, setYear] = useState('')
   const [doi, setDoi] = useState('')
   const [url, setUrl] = useState('')
+  const [license, setLicense] = useState('')
   const [detailWhere, setDetailWhere] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<Error | null>(null)
@@ -127,6 +108,7 @@ export function AddValueDialog({
     setYear('')
     setDoi('')
     setUrl('')
+    setLicense('')
     setDetailWhere('')
     setError(null)
   }
@@ -154,10 +136,11 @@ export function AddValueDialog({
         year: year.trim() ? Number(year) : null,
         doi: doi.trim() || null,
         url: url.trim() || null,
+        license: license.trim() || null,
       },
       source_detail: detailWhere.trim() || null,
     }
-  }, [property, value, unit, temperature, method, tier, sourceKind, title, year, doi, url, detailWhere])
+  }, [property, value, unit, temperature, method, tier, sourceKind, title, year, doi, url, license, detailWhere])
 
   async function submit() {
     if (!payload) return
@@ -188,7 +171,7 @@ export function AddValueDialog({
         }
       }}
     >
-      <DialogContent className="max-w-xl">
+      <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>문헌 값 입력 — {detail.name}</DialogTitle>
           <DialogDescription>
@@ -344,6 +327,15 @@ export function AddValueDialog({
                 <Label htmlFor="new-source-url">URL</Label>
                 <Input id="new-source-url" value={url} onChange={(event) => setUrl(event.target.value)} />
               </div>
+            </div>
+            <div className="grid gap-1">
+              <Label htmlFor="new-source-license">라이선스 (선택 — 예: CC-BY-4.0, 상업 이용 불가 NC 는 거절)</Label>
+              <Input
+                id="new-source-license"
+                className="font-mono"
+                value={license}
+                onChange={(event) => setLicense(event.target.value)}
+              />
             </div>
             <div className="grid gap-1">
               <Label htmlFor="new-source-detail">출처 안의 위치</Label>

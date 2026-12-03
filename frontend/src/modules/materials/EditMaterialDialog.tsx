@@ -13,13 +13,12 @@
  * 그때마다 하위가 흔들리면 안 되기 때문이다.
  */
 
-import { display } from '@/shared/units'
+import { display, editableText, unreadableMessage, unreadableNumbers } from '@/shared/units'
 import { useEffect, useState } from 'react'
 import { ArrowRight } from 'lucide-react'
 
 import { DENSITY_UNIT, LENGTH_UNIT, materialsApi } from '@/modules/materials/api'
 import { VocabularyField } from '@/modules/vocabulary/VocabularyField'
-import { VocabularyMultiField } from '@/modules/vocabulary/VocabularyMultiField'
 import type { Material, NamePreview } from '@/modules/materials/api'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Button } from '@/shared/components/ui/button'
@@ -50,8 +49,10 @@ function initial(material: Material) {
     details: material.details ?? '',
     // **문자열로 들고 있는다.** 숫자 입력을 제어 컴포넌트로 두면 `Number('0.')`
     // 이 0 이 되어 소수점을 찍는 순간 지워진다 — 처리 옵션에서 겪은 것과 같다.
-    spec_thickness: material.spec_thickness == null ? '' : String(material.spec_thickness),
-    density: material.density == null ? '' : String(material.density),
+    // **API 는 SI 다**(2026-09-24) — 상자는 라벨의 표시 단위(mm · tonne/mm³)로 받고, 보낼 때
+    // 그 단위를 함께 적는다. 표시로 바꾸는 것은 화면의 일이다.
+    spec_thickness: editableText(material.spec_thickness, material.spec_thickness_unit),
+    density: editableText(material.density, material.density_unit),
     poisson_ratio: material.poisson_ratio == null ? '' : String(material.poisson_ratio),
     alias: material.alias ?? '',
     note: material.note ?? '',
@@ -63,19 +64,19 @@ const DENSITY_SYMBOL = display('kg/m3').unit
 
 export function EditMaterialDialog({ material, open, onClose, onDone }: Props) {
   const [form, setForm] = useState(() => initial(material))
-  const [products, setProducts] = useState<string[]>(material.applied_products ?? [])
-  const [parts, setParts] = useState<string[]>(material.applied_parts ?? [])
   const [preview, setPreview] = useState<NamePreview | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const thickness = form.spec_thickness === '' ? null : Number(form.spec_thickness)
+  const typedThickness = form.spec_thickness === '' ? null : Number(form.spec_thickness)
+  // 숫자가 아닌 글자는 미리보기에도 안 보낸다 — `NaN` 은 `null`(두께 없음)로 가서 이름이 바뀌는
+  // 것처럼 보였다. 저장은 `submit` 이 막는다.
+  const thickness =
+    typedThickness !== null && Number.isFinite(typedThickness) ? typedThickness : null
 
   useEffect(() => {
     if (open) {
       setForm(initial(material))
-      setProducts(material.applied_products ?? [])
-      setParts(material.applied_parts ?? [])
       setPreview(null)
       setError(null)
     }
@@ -110,6 +111,17 @@ export function EditMaterialDialog({ material, open, onClose, onDone }: Props) {
   const conflict = renamed && preview.taken
 
   async function submit() {
+    // **숫자로 못 읽는 칸이 있으면 보내지 않는다**(2026-11-28) — `NaN` 이 `null` 로 가서 밀도 ·
+    // 푸아송비 · 두께가 지워진 채 「저장했다」 로 닫혔다.
+    const unreadable = unreadableNumbers([
+      ['스펙 두께', form.spec_thickness],
+      ['밀도', form.density],
+      ['푸아송비', form.poisson_ratio],
+    ])
+    if (unreadable.length > 0) {
+      setError(new Error(unreadableMessage(unreadable)))
+      return
+    }
     setSaving(true)
     setError(null)
     try {
@@ -120,8 +132,8 @@ export function EditMaterialDialog({ material, open, onClose, onDone }: Props) {
         details: form.details || null,
         spec_thickness: thickness,
         spec_thickness_unit: LENGTH_UNIT,
-        applied_products: products,
-        applied_parts: parts,
+        // 적용 제품 · 파트는 안 보낸다 — 「적용 부품」 탭이 줄로 고친다(ADR 0064). 보내면
+        // 서버가 이름만 있는 줄을 이 목록으로 갈아 끼운다.
         density: form.density === '' ? null : Number(form.density),
         density_unit: DENSITY_UNIT,
         poisson_ratio: form.poisson_ratio === '' ? null : Number(form.poisson_ratio),
@@ -191,24 +203,13 @@ export function EditMaterialDialog({ material, open, onClose, onDone }: Props) {
 
             밀도는 여기가 '공칭' 이다. 로트에서 잰 값이 있으면 시료에 넣고,
             카드는 그쪽을 먼저 쓴다. */}
-        {/* **용도는 재료의 성질이다.** 시료에 있었을 때는 "도어 이너용 재료가
-            뭐가 있나" 를 물으려면 로트를 전부 뒤져야 했고, 같은 재료의 로트
-            다섯 개에 같은 용도를 다섯 번 적어야 했다. */}
-        <div className="grid grid-cols-2 gap-3">
-          {/* **여러 개 고를 수 있다**(v1.89.0). 한 재료가 여러 제품에 들어간다. */}
-          <VocabularyMultiField
-            slug="product"
-            label="적용 제품"
-            values={products}
-            onChange={setProducts}
-          />
-          <VocabularyMultiField
-            slug="part"
-            label="적용 파트"
-            values={parts}
-            onChange={setParts}
-          />
-        </div>
+        {/* **적용 제품 · 파트는 여기서 안 고친다**(ADR 0064, 2026-10-21). 칩 스무 개로는 부품
+            50개를 담을 수 없었고, 부품코드 · 사업부를 적을 자리도 없었다. 줄로 옮겼다 — 이 창에
+            칩을 남기면 표의 줄과 두 군데서 고치게 된다. */}
+        <p className="text-muted-foreground rounded-md border border-dashed p-2.5 text-xs">
+          적용 제품 · 파트는 재료 화면의 「적용 부품」 탭에서 줄로 고칩니다 — 부품코드 · 사업부와
+          함께, 엑셀에서 붙여넣어 여러 줄을 한 번에.
+        </p>
 
         <div className="rounded-md border p-3">
           <p className="mb-2 text-sm font-medium">CAE 물성</p>

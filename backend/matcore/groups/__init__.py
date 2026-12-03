@@ -33,7 +33,7 @@ from typing import Any
 
 import numpy as np
 
-from matcore.registry import Plugin, get, list_plugins
+from matcore.registry import ParamSpec, Plugin, get, list_plugins
 
 
 class GroupError(Exception):
@@ -95,14 +95,57 @@ def groupings(
     return list_plugins(kind="grouping", applies_to=applies_to, channels=channels)
 
 
+_NO = frozenset({"false", "0", "no", "off", "n", "아니오", "아니요"})
+_YES = frozenset({"true", "1", "yes", "on", "y", "예"})
+
+
+def typed_options(params: Sequence[ParamSpec], options: Mapping[str, Any]) -> dict[str, Any]:
+    """**예/아니오 칸이 글자로 오면 뜻대로 읽는다**(2026-10-04).
+
+    묶음 화면은 칸을 글자 입력으로 그려 `"false"` 를 그대로 보낸다. 그대로 넘기면
+    `bool("false")` 가 참이라, 런아웃 빼기 · Hill48 끄기 같은 「끄는」 설정이 화면에서는
+    한 번도 먹지 않았다. 못 읽는 글자는 추측하지 않고 막는다.
+    """
+    out = dict(options)
+    for spec in params:
+        raw = out.get(spec.name)
+        if spec.type != "bool" or not isinstance(raw, str):
+            continue
+        word = raw.strip().lower()
+        if word in _NO:
+            out[spec.name] = False
+        elif word in _YES:
+            out[spec.name] = True
+        else:
+            raise GroupError(
+                f"'{spec.label}' 는 예/아니오 칸입니다 — '{raw}' 를 읽을 수 없습니다"
+                f"(true · false 로 적으세요)."
+            )
+    return out
+
+
+#: 묶음의 기본 최소 구성원 수. 묶음이 `register(..., min_members=1)` 로 낮출 수 있다.
+MIN_MEMBERS = 2
+
+
+def min_members(plugin: Plugin) -> int:
+    """이 묶음이 받는 최소 구성원 수 — 선언(`meta["min_members"]`)이 없으면 둘(2026-11-14,
+    VOC 51).
+
+    폼 압축 곡선은 시편 하나로도 카드가 된다(폼 블록 · 덱 머리말이 「시편 1개」 를 이미
+    적는다). 전에는 둘 규칙이 모든 묶음 공통이라 폼 시험 하나뿐이면 카드로 갈 길이 없었다.
+    """
+    return max(1, int(plugin.meta.get("min_members", MIN_MEMBERS)))
+
+
 def run_group(
     plugin_id: str, members: Sequence[Member], options: Mapping[str, Any] | None = None
 ) -> GroupOutcome:
     """묶음 하나를 돌린다.
 
-    **둘 미만이면 막는다.** 하나를 「묶었다」 고 부르면 그 결과가 묶음인지 한
+    **기본은 둘 미만이면 막는다.** 하나를 「묶었다」 고 부르면 그 결과가 묶음인지 한
     건인지 나중에 구별할 수 없다 — 대표 하나를 고르는 것도 후보가 여럿일 때
-    뜻이 있다.
+    뜻이 있다. 하나로도 뜻이 있는 묶음은 선언으로 낮춘다(`min_members`).
     """
     try:
         plugin = get(plugin_id)
@@ -113,12 +156,22 @@ def run_group(
             f"묶음 계산이 아닙니다: {plugin_id} 는 '{plugin.kind}' 입니다. "
             f"갈래를 안 보면 묶음 자리에 아무 계산이나 들어간다."
         )
-    if len(members) < 2:
+    least = min_members(plugin)
+    if len(members) < least:
         raise GroupError(
-            f"묶으려면 둘 이상이 필요합니다(지금 {len(members)}개). "
+            f"묶으려면 {least}개 이상이 필요합니다(지금 {len(members)}개). "
             f"하나뿐이면 그 시험의 결과를 그대로 쓰세요."
         )
-    outcome = plugin.fn(list(members), **dict(options or {}))
+    # **모르는 옵션은 이름을 대고 막는다**(2026-11-15). 그대로 넘기면 계산 함수가 TypeError 를
+    # 내 API 가 500 이었다 — MCP 가 먼저 막고 있었지만 화면 · API 는 그대로였다.
+    known = {spec.name for spec in plugin.params}
+    unknown = sorted(set(options or {}) - known)
+    if unknown:
+        raise GroupError(
+            f"{plugin_id} 가 모르는 설정입니다: {', '.join(unknown)} — 받는 설정: "
+            f"{', '.join(sorted(known)) or '없음'}"
+        )
+    outcome = plugin.fn(list(members), **typed_options(plugin.params, options or {}))
     if not isinstance(outcome, GroupOutcome):
         raise GroupError(f"{plugin_id} 가 GroupOutcome 을 안 돌려줬습니다.")
     return outcome

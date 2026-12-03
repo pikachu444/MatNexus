@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.modules.vocabulary.models import Vocabulary
+from matcore import viscoelastic
 from matcore.units import SI_UNITS
 
 #: 물성 항목이 고를 수 있는 차원. `units` 가 아는 것만 — 모르는 차원을 적으면
@@ -25,18 +26,28 @@ DIMENSIONS = tuple(sorted(SI_UNITS))
 
 #: (slug, label, entry_policy, sort_order)
 #:
-#: `open` 은 사용자가 피커에서 즉석 추가할 수 있다. `closed` 는 관리자가 등록한
-#: 값만 고른다 — 미리 정해야 하는 분류다.
+#: 정책은 셋이다:
+#:
+#:     open      누구나 피커에서 즉석 추가
+#:     managed   **새 값만** 부서 관리자. 이미 있는 값은 누구나 고른다
+#:     closed    관리자가 등록한 값만 — 미리 정해야 하는 분류
+#:
+#: `managed` 를 둔 까닭(2026-09-21, ADR 0032): 「재료는 관리자만」 으로 층을 자르면
+#: 새 로트 하나 받을 때마다 관리자를 불러야 한다. 위험한 것은 층이 아니라 **기준정보가
+#: 새로 생기는 것**이다 — `SECC` 를 `secc`·`SECC강판`으로 적으면 재료가 셋으로 갈리고
+#: 그 뒤의 검색·통계·카드가 따라 갈린다. 그래서 **기존 등급으로 재료를 만드는 것은
+#: 누구나, 새 등급을 세우는 것만 부서 관리자**로 문을 단다.
 #: (slug, label, entry_policy, sort_order, parent_slug, attribute_source)
 #:
 #: **분류는 사슬이다.** Metal → Steel → SECC. 평평하게 두면 Polymer + PP + SECC
 #: 같은 조합을 아무도 안 막고, Grade 가 수만 개일 때 피커가 전체를 보여 준다.
 BUILTIN_VOCABULARIES: list[tuple[str, str, str, int, str | None, str | None]] = [
-    ("manufacturer", "제조사", "open", 10, None, None),
+    # 새 업체가 생기는 것은 사건이다 — 12곳뿐이고 로트마다 늘지 않는다(managed).
+    ("manufacturer", "제조사", "managed", 10, None, None),
     # **유통사와 주 벤더가 한 축을 공유한다.** 같은 회사가 어떤 로트에서는
     # 유통사고 다른 로트에서는 주 벤더다. 축을 나누면 같은 회사가 두 목록에
     # 따로 쌓이고, 그 둘을 합칠 방법도 없다.
-    ("vendor", "거래처", "open", 20, None, None),
+    ("vendor", "거래처", "managed", 20, None, None),
     ("sales_type", "판매 유형", "open", 30, None, None),
     # **시편 분류가 기본 칸을 갖는다.** "인장 시편이면 늘 게이지 길이가
     # 필요하다" 처럼, 그 분류의 규격 전부가 갖는 치수다(`specimen_fields`).
@@ -53,21 +64,13 @@ BUILTIN_VOCABULARIES: list[tuple[str, str, str, int, str | None, str | None]] = 
     # 「제어 방식: 변위」 가 있으면 안 된다 — 유형마다 적을 것이 다르다. 시편 분류가
     # 규격의 칸을 정하는 것과 같은 자리다(`attribute_source="parent"`).
     ("instrument_type", "장비 유형", "open", 48, None, None),
-    # **재료 제조사와 가른다.** 「제조사」 축에 함께 두었다가 걷어냈다(2026-09-08).
-    # 합친 근거는 *"같은 회사가 재료도 팔고 장비도 만든다"* 였는데 실측하니
-    # **겹치는 회사가 0곳**이었다 — 포스코·현대제철과 ZwickRoell·ESPEC 은 다른
-    # 무리다. 거래처 축이 유통사와 주 벤더를 한 축에 두는 것은 **한 행이 두 역할을
-    # 오가기** 때문인데, 여기는 그렇지 않다.
-    #
-    # 잃는 것: 정말 둘 다 하는 회사가 나오면 두 목록에 따로 쌓이고 「그 회사와
-    # 얼마나 거래하나」 는 못 묻는다. 그 질문이 생기면 합치는 쪽으로 되돌린다.
-    ("instrument_maker", "장비 제조사", "open", 49, None, None),
     # **장비 이름.** 부모가 유형이다. 부모는 비워 둘 수 있으므로(`parent_term_id` 가
-    # nullable) 이미 들어 있는 값들이 그대로 산다 — 유형은 나중에 채운다.
+    # nullable) 이미 들어 있는 값들이 그대로 산다 — 유형은 나중에 채운다. 시험이 파일에서
+    # 읽은 장비 이름을 가리킨다(`test_runs.instrument_term_id`).
+    #
+    # 「장비 제조사」 · 「시험실」 축은 걷어냈다(2026-10-26, 마이그레이션 c4e8a1d7f203). 둘 다
+    # 보유 장비가 쓰던 칸이었고, 장비의 제조사 · 위치의 정본은 TestScope 다(ADR 0069).
     ("instrument", "장비", "open", 50, "instrument_type", "parent"),
-    # **시험실.** 자유 문자열로 두면 「2공장 3층」·「2공장3층」·「제2공장 3F」 가
-    # 갈리고, 그러면 "그 장비 어디 있나" 에 답이 셋 나온다.
-    ("lab", "시험실", "open", 52, None, None),
     # **시험을 낸 사업부.** 부서(workspace)와 다르다 — 부서는 누가 볼 수 있는가를
     # 정하고, 이것은 누가 낸 데이터인가를 적는다. 한 부서 계정으로 여러 사업부의
     # 판을 올리는 일이 있고, 그때 부서로는 둘을 못 가른다.
@@ -80,9 +83,9 @@ BUILTIN_VOCABULARIES: list[tuple[str, str, str, int, str | None, str | None]] = 
     # 축은 재료군을 안 가린다 — 개발 DB 에 Polymer/PP 의 Grade `S6F58` 이 있고,
     # 그것을 강종이라 부르면 틀린 말이다. 재료 화면은 처음부터 "Grade" 로
     # 부르고 있었으므로(`NewMaterialDialog`), 기준정보만 다른 이름을 쓰고 있었다.
-    ("family", "Family", "open", 1, None, None),
-    ("category", "Category", "open", 2, "family", None),
-    ("grade", "Grade", "open", 5, "category", None),
+    ("family", "Family", "managed", 1, None, None),
+    ("category", "Category", "managed", 2, "family", None),
+    ("grade", "Grade", "managed", 5, "category", None),
     # **용도는 재료의 성질이다**(전에는 시료에 있었다). "도어 이너용 재료가 뭐가
     # 있나" 가 집계 질문이 되려면 자유 문자열이면 안 된다 — `도어`/`Door`/`도어 `
     # 가 갈리면 그 질문에 답이 셋 나온다.
@@ -152,6 +155,25 @@ def _field(
 #: **왜 분류가 아니라 축인가:** 분류마다 적으면 새 분류에서 빠뜨린다. 판은
 #: 인장이든 DMA 든 모든 규격이 갖는다.
 BUILTIN_AXIS_FIELDS: dict[str, list[dict[str, Any]]] = {
+    # **재료군의 탄성률 범위**(2026-11-14, VOC 43) — 처리 결과의 탄성률이 이 밖이면 채택할 때
+    # 확인을 받는다(`app.shared.modulus_sanity`). 비우면 이름으로 고른 잠정 범위를 쓴다.
+    "family": [
+        _field(
+            "modulus_min",
+            "탄성률 하한",
+            dimension="stress",
+            si_unit="Pa",
+            help="이 재료군에서 나올 수 있는 가장 작은 탄성률. 처리 결과가 이보다 작으면 "
+            "단위 실수일 수 있다고 경고합니다(막지 않습니다). 비우면 기본 범위를 씁니다.",
+        ),
+        _field(
+            "modulus_max",
+            "탄성률 상한",
+            dimension="stress",
+            si_unit="Pa",
+            help="이 재료군에서 나올 수 있는 가장 큰 탄성률. 비우면 기본 범위를 씁니다.",
+        ),
+    ],
     "specimen_standard": [
         _field(
             "edition",
@@ -197,6 +219,16 @@ BUILTIN_AXIS_FIELDS: dict[str, list[dict[str, Any]]] = {
             "**서로 환산하지 않습니다**: `HV 200` 과 `HB 200` 은 다른 값이고 "
             "환산식이 없습니다(규격의 참고표는 재료마다 다릅니다). 비워 두면 "
             "보통 물성처럼 '차원' 으로 단위를 검사합니다.",
+        ),
+        _field(
+            "condition",
+            "값이 변하는 조건",
+            kind="choice",
+            choices=["온도", "주파수", "파장"],
+            help="값이 무엇에 따라 변하나. 비우면 **온도**입니다(탄성계수 · 열물성). "
+            "유전율 · 유전손실은 **주파수**에 따라, 굴절률은 **파장**에 따라 변합니다 — "
+            "고르면 값을 적을 때 온도 대신 그 조건을 점마다 받습니다(측정 온도는 하나 "
+            "적을 수 있습니다).",
         ),
         _field(
             "level",
@@ -257,16 +289,8 @@ BUILTIN_SPECIMEN_CATEGORIES: list[tuple[str, list[dict[str, Any]]]] = [
                 "mode",
                 "변형 모드",
                 kind="choice",
-                choices=[
-                    "이중 캔틸레버",
-                    "단일 캔틸레버",
-                    "3점 굽힘",
-                    "인장",
-                    "압축",
-                    "전단 샌드위치",
-                    "비틀림",
-                    "평행판",
-                ],
+                # 시험의 「변형 모드」 조건과 같은 목록 — 한 곳(`matcore.viscoelastic`)에서.
+                choices=list(viscoelastic.DMA_MODES),
                 help="모드가 곧 시편 형상입니다. 보고서에는 규격 번호만이 아니라 "
                 "모드·스팬·시편 치수를 함께 적어야 재현이 됩니다.",
             ),
@@ -280,6 +304,49 @@ BUILTIN_SPECIMEN_CATEGORIES: list[tuple[str, list[dict[str, Any]]]] = [
             ),
             _field("width", "폭", help="압축·평행판·전단 모드에는 폭 대신 직경이 옵니다."),
             _field("thickness", "두께"),
+        ],
+    ),
+    (
+        # **굽힘**(2026-10-16) — 스팬은 장비 설정이지만 규격이 두께에 묶어 정한다
+        # (ISO 178 · D790 은 16배). 시편 기록에 두면 규격의 비율 검사가 같은 자리에서 돈다
+        # (D5023 이 자유 길이로 스팬을 두는 것과 같다). 처리는 `@specimen_span` ·
+        # `@specimen_load_span` 으로 받는다.
+        "굽힘",
+        [
+            _field("width", "폭 b"),
+            _field(
+                "thickness",
+                "두께 h",
+                help="칩 · 모듈은 전체 두께 — 등가 E 가 그 두께로 나옵니다.",
+            ),
+            _field(
+                "span",
+                "지지 스팬 L",
+                help="받침 사이 거리. 규격이 두께의 몇 배로 정합니다(ISO 178 · D790: 16배).",
+            ),
+            _field(
+                "load_span",
+                "하중 스팬 Lᵢ (4점)",
+                help="4점 굽힘의 누르는 두 노즈 사이 거리. 3점이면 비웁니다.",
+            ),
+            _field("total_length", "전체 길이"),
+        ],
+    ),
+    (
+        # **압축**(2026-10-16) — 높이가 변형률의 분모다. 하중 면은 원통이면 직경, 직육면체면
+        # 가로 · 세로(단면 「평판」 의 폭 · 두께 자리 — 면적 = 폭 x 두께).
+        "압축",
+        [
+            _field(
+                "height", "초기 높이 h₀", help="누르는 방향의 길이 — 변위를 이것으로 나눕니다."
+            ),
+            _field("diameter", "직경", help="원통 시편(고무 ISO 7743 · D575)."),
+            _field("width", "하중면 가로", help="직육면체 시편(폼 · 플라스틱 프리즘)."),
+            _field(
+                "thickness",
+                "하중면 세로",
+                help="직육면체 시편의 다른 변 — 면적 = 가로 x 세로.",
+            ),
         ],
     ),
 ]
@@ -303,22 +370,58 @@ BUILTIN_SPECIMEN_CATEGORIES: list[tuple[str, list[dict[str, Any]]]] = [
 #: 다르다). 지금 기계는 값 하나에 단위 하나라 셋을 한 칸에 받게 되고, 그러면
 #: **숫자는 그럴듯한데 뜻이 다른** 값이 저장된다 — 이 저장소가 가장 경계하는
 #: 종류다. 시험 척도를 값의 속성으로 드는 것이 먼저다.
-#: `(값, 차원, 기호, 붙는 곳, 우리가 재는 값, 시험 척도)`.
-BUILTIN_PROPERTY_ITEMS: list[tuple[str, str, str, str, str | None, str | None]] = [
-    ("탄성계수", "stress", "E", "재료", None, None),
-    ("전단탄성계수", "stress", "G", "재료", None, None),
-    ("선팽창계수(CTE)", "inverse_temperature", "alpha", "재료", None, None),
-    ("비열", "specific_heat", "Cp", "재료", None, None),
-    ("열전도율", "thermal_conductivity", "k", "재료", None, None),
+#: `(값, 차원, 기호, 붙는 곳, 우리가 재는 값, 시험 척도, 물성 키)`.
+#:
+#: **물성 키가 여기 있는 이유.** 카드 항목란의 칸은 자기가 어느 물성인지를 물성
+#: 키로 든다(`Produced.property_key`). 그 칸에 어떤 선언 물성이 들어갈지 고르려면
+#: 키 ↔ 항목 이름의 대응이 있어야 하는데, 그것을 코드 여러 곳에 한글 이름으로
+#: 적어 두면(전에는 카드 라우터가 「탄성계수」·「비열」 을 직접 들고 있었다) 항목
+#: 이름을 바꾸는 순간 그 자리들이 조용히 빈다. 이름의 정본은 여기 한 곳이다.
+BUILTIN_PROPERTY_ITEMS: list[tuple[str, str, str, str, str | None, str | None, str]] = [
+    ("탄성계수", "stress", "E", "재료", None, None, "mechanical.youngs_modulus"),
+    ("전단탄성계수", "stress", "G", "재료", None, None, "mechanical.shear_modulus"),
+    # **동적 물성은 따로 선다**(2026-10-22, v1.285.0 보고). 탄성계수는 정적 인장 기준이라
+    # DMA 의 저장 탄성률 E′ 와 뜻이 다르다 — 그 칸에 적으면 정적 해석이 동적 값을 읽는다.
+    # 온도 · 주파수에 따라 변하는 값이고, 조건 축은 온도다(주파수는 그 측정의 고정 조건).
+    ("저장 탄성률", "stress", "E'", "재료", None, None, "mechanical.storage_modulus"),
+    ("손실 탄성률", "stress", "E''", "재료", None, None, "mechanical.loss_modulus"),
+    (
+        "손실계수(tan δ)",
+        "dimensionless",
+        "tan δ",
+        "재료",
+        None,
+        None,
+        "mechanical.loss_tangent",
+    ),
+    (
+        "선팽창계수(CTE)",
+        "inverse_temperature",
+        "alpha",
+        "재료",
+        None,
+        None,
+        "thermal.expansion_linear",
+    ),
+    ("비열", "specific_heat", "Cp", "재료", None, None, "thermal.specific_heat"),
+    ("열전도율", "thermal_conductivity", "k", "재료", None, None, "thermal.conductivity"),
     # 밀시트가 주는 것들. 앞의 둘은 **우리가 잰 값에 대응이 있다** — 그래서
     # 「밀시트가 말한 값과 우리가 잰 값이 맞나」를 물을 수 있다.
-    ("항복강도", "stress", "Rp", "시료", "proof_stress", None),
-    ("인장강도", "stress", "Rm", "시료", "tensile_strength", None),
+    ("항복강도", "stress", "Rp", "시료", "proof_stress", None, "mechanical.yield_strength"),
+    (
+        "인장강도",
+        "stress",
+        "Rm",
+        "시료",
+        "tensile_strength",
+        None,
+        "mechanical.tensile_strength",
+    ),
     # **연신율은 비워 둔다.** 밀시트의 A 는 파단 후 연신율인데 우리가 내는
     # `elongation_observed` 는 시험 창 안의 관측 최대 변형률이다 — 가깝지만
     # 같지 않다. 이어 붙이면 화면이 「맞다/틀리다」를 말하게 되고, 그 판정은
     # 두 값이 같은 것일 때만 뜻이 있다.
-    ("연신율", "strain", "A", "시료", None, None),
+    ("연신율", "strain", "A", "시료", None, None, "mechanical.elongation_at_break"),
     # **경도는 척도로 든다.** `HV 200`·`HB 200`·`HRC 200` 은 서로 다른 값이고
     # 환산식이 없다 — 규격(ASTM E140)이 참고표를 주지만 재료마다 다르고 그것도
     # 「대략」이라고 명시한다. 한 칸에 받으면 **숫자는 그럴듯한데 뜻이 다른**
@@ -326,8 +429,220 @@ BUILTIN_PROPERTY_ITEMS: list[tuple[str, str, str, str, str | None, str | None]] 
     #
     # 차원 자리는 안 쓴다(척도가 있으면 단위 검사를 건너뛴다). 자리를 비울 수
     # 없어 `dimensionless` 를 적어 둔다.
-    ("경도", "dimensionless", "H", "시료", None, "HV, HB, HRC, HRB, HS"),
+    (
+        "경도",
+        "dimensionless",
+        "H",
+        "시료",
+        None,
+        "HV, HB, HRC, HRB, HS",
+        "mechanical.hardness_vickers",
+    ),
+    # ── 데이터시트·핸드북에서 받아 적는 것들 (2026-09-24) ──────────────────────
+    #
+    # **고르는 기준은 「우리 시험이 안 주는데 해석·설계가 묻는 값」 이다.** 문헌
+    # 물성 271종 중에서 값이 수백~수천 건 쌓여 있고 데이터시트에 늘 적히는 것만
+    # 골랐다. 값이 있어야 「적어 둔 값과 문헌값이 얼마나 다른가」 를 물을 수 있다.
+    #
+    # **밀도·푸아송비는 일부러 뺐다.** 재료·시료가 컬럼으로 들고 있어서, 선언
+    # 항목으로도 받으면 같은 값이 두 곳에 생기고 어느 쪽이 이기는지가 흐려진다.
+    #
+    # 층은 전부 「재료」 다 — 로트마다 달라지는 값이 아니라 Grade 의 성질이다.
+    (
+        "유리전이온도",
+        "temperature",
+        "Tg",
+        "재료",
+        "glass_transition",
+        None,
+        "thermal.glass_transition",
+    ),
+    ("융점", "temperature", "Tm", "재료", None, None, "thermal.melting_point"),
+    ("최대 사용온도", "temperature", "Tmax", "재료", None, None, "thermal.max_service_temp"),
+    ("열분해온도", "temperature", "Td", "재료", None, None, "thermal.decomposition_temp"),
+    ("굽힘강도", "stress", "sigma_f", "재료", None, None, "mechanical.flexural_strength"),
+    ("굽힘탄성률", "stress", "Ef", "재료", None, None, "mechanical.flexural_modulus"),
+    ("압축강도", "stress", "sigma_c", "재료", None, None, "mechanical.compressive_strength"),
+    (
+        "파괴인성",
+        "fracture_toughness",
+        "KIC",
+        "재료",
+        None,
+        None,
+        "mechanical.fracture_toughness",
+    ),
+    (
+        "비유전율",
+        "dimensionless",
+        "eps_r",
+        "재료",
+        None,
+        None,
+        "electrical.dielectric_constant",
+    ),
+    (
+        "체적저항률",
+        "resistivity",
+        "rho_v",
+        "재료",
+        None,
+        None,
+        "electrical.resistivity_volume",
+    ),
+    # **전기 · 전자 물성**(2026-10-01) — ECAD(PCB · 회로 설계)가 쓰는 유전율 · 유전손실 ·
+    # 전도율과 절연 · 압전 · 반도체 물성. 문헌 카탈로그의 `electrical.*` 정의 19개와 1:1 이다
+    # — 문헌 값을 반영할 자리가 사내 쪽에 없으면 그 값은 카드로 못 간다.
+    (
+        "유전손실계수(Df)",
+        "dimensionless",
+        "Df",
+        "재료",
+        None,
+        None,
+        "electrical.dissipation_factor",
+    ),
+    (
+        "전기전도율",
+        "electric_conductivity",
+        "sigma_e",
+        "재료",
+        None,
+        None,
+        "electrical.conductivity",
+    ),
+    (
+        "표면저항률",
+        "resistance",
+        "rho_s",
+        "재료",
+        None,
+        None,
+        "electrical.surface_resistivity",
+    ),
+    (
+        "절연파괴강도",
+        "electric_field",
+        "Eb",
+        "재료",
+        None,
+        None,
+        "electrical.dielectric_strength",
+    ),
+    (
+        "비교트래킹지수(CTI)",
+        "voltage",
+        "CTI",
+        "재료",
+        None,
+        None,
+        "electrical.comparative_tracking_index",
+    ),
+    ("내아크성", "time", "t_arc", "재료", None, None, "electrical.arc_resistance"),
+    (
+        "저항온도계수(TCR)",
+        "inverse_temperature",
+        "TCR",
+        "재료",
+        None,
+        None,
+        "electrical.temperature_coefficient_resistance",
+    ),
+    (
+        "전자파 차폐효과",
+        "decibel",
+        "SE",
+        "재료",
+        None,
+        None,
+        "electrical.shielding_effectiveness",
+    ),
+    (
+        "압전전하상수",
+        "charge_per_force",
+        "d33",
+        "재료",
+        None,
+        None,
+        "electrical.piezoelectric_charge_coefficient",
+    ),
+    (
+        "전기기계결합계수",
+        "dimensionless",
+        "k_em",
+        "재료",
+        None,
+        None,
+        "electrical.electromechanical_coupling_factor",
+    ),
+    (
+        "기계품질계수(Qm)",
+        "dimensionless",
+        "Qm",
+        "재료",
+        None,
+        None,
+        "electrical.mechanical_quality_factor",
+    ),
+    ("밴드갭", "photon_energy", "Eg", "재료", None, None, "electrical.band_gap"),
+    ("HOMO 준위", "photon_energy", "E_HOMO", "재료", None, None, "electrical.homo_level"),
+    ("LUMO 준위", "photon_energy", "E_LUMO", "재료", None, None, "electrical.lumo_level"),
+    (
+        "캐리어 이동도",
+        "carrier_mobility",
+        "mu",
+        "재료",
+        None,
+        None,
+        "electrical.carrier_mobility",
+    ),
+    (
+        "캐리어 농도",
+        "number_density",
+        "n_c",
+        "재료",
+        None,
+        None,
+        "electrical.carrier_concentration",
+    ),
+    ("홀계수", "hall_coefficient", "R_H", "재료", None, None, "electrical.hall_coefficient"),
+    ("굴절률", "dimensionless", "n", "재료", None, None, "optical.refractive_index"),
+    # **ECAE · 광학 형식이 묻는 것**(2026-10-02, ADR 0052) — 카드의 전기 · 광학 블록 칸이
+    # 이 키들을 든다. 문헌 카탈로그의 같은 키와 1:1 이다(값을 반영할 자리).
+    (
+        "비투자율",
+        "dimensionless",
+        "mu_r",
+        "재료",
+        None,
+        None,
+        "magnetic.relative_permeability",
+    ),
+    ("소광계수", "dimensionless", "k", "재료", None, None, "optical.extinction_coefficient"),
+    ("아베수", "dimensionless", "nu_d", "재료", None, None, "optical.abbe_number"),
+    ("방사율", "dimensionless", "eps", "재료", None, None, "optical.emissivity_total"),
+    # **접착·적층의 값이다.** 구성체(ADR 0026)가 생기면 그쪽으로 옮길 후보인데,
+    # 지금은 적층 소재를 재료로 등록하므로 재료에 적는다.
+    ("박리강도", "line_force", "P", "재료", None, None, "interface.peel_strength"),
+    # **와이블 계수**(2026-10-20) — 강도 분포의 형상 m. 곡선 없이 파단 하중과 와이블만 있는
+    # 외부 자료를 재료에 적는 자리다. 강도 분포 블록(확장 `weibull`)의 형상 칸을 채운다.
+    ("와이블 계수", "dimensionless", "m", "재료", None, None, "mechanical.weibull_modulus"),
+    ("점도", "viscosity", "eta", "재료", None, None, "rheological.viscosity"),
 ]
+
+#: 물성 키 → 기본 항목 이름. **위 표에서 만든다** — 두 벌로 두면 한쪽만 고쳐진다.
+BUILTIN_ITEM_OF_KEY: dict[str, str] = {row[6]: row[0] for row in BUILTIN_PROPERTY_ITEMS}
+
+#: **온도가 아닌 조건을 타는** 기본 항목 — 물성 키 → 조건(`shared/declared_conditions`).
+#: 여기 없는 항목은 온도다. 문헌 카탈로그의 `condition_axes` 와 같은 축이다 —
+#: 유전율 · 유전손실은 `frequency_hz`, 굴절률은 `wavelength_nm`.
+BUILTIN_ITEM_CONDITIONS: dict[str, str] = {
+    "electrical.dielectric_constant": "주파수",
+    "electrical.dissipation_factor": "주파수",
+    "electrical.shielding_effectiveness": "주파수",
+    "optical.refractive_index": "파장",
+    "optical.extinction_coefficient": "파장",
+}
 
 
 def refresh_builtin_property_items(db: Session) -> list[str]:
@@ -346,7 +661,7 @@ def refresh_builtin_property_items(db: Session) -> list[str]:
     if axis is None:
         return []
     changed: list[str] = []
-    for value, dimension, symbol, level, measured, scales in BUILTIN_PROPERTY_ITEMS:
+    for value, dimension, symbol, level, measured, scales, _key in BUILTIN_PROPERTY_ITEMS:
         term = db.scalar(
             select(VocabularyTerm).where(
                 VocabularyTerm.vocabulary_id == axis.id,
@@ -361,6 +676,7 @@ def refresh_builtin_property_items(db: Session) -> list[str]:
             "level": level,
             "measured_key": measured,
             "scales": scales,
+            "condition": BUILTIN_ITEM_CONDITIONS.get(_key),
         }
         attributes = dict(term.attributes or {})
         missing = {key: one for key, one in wanted.items() if one and key not in attributes}
@@ -385,7 +701,7 @@ def ensure_builtin_property_items(db: Session) -> list[str]:
         return []
 
     created: list[str] = []
-    for value, dimension, symbol, level, measured, scales in BUILTIN_PROPERTY_ITEMS:
+    for value, dimension, symbol, level, measured, scales, _key in BUILTIN_PROPERTY_ITEMS:
         cleaned = clean(value)
         if cleaned is None:
             continue
@@ -408,6 +724,11 @@ def ensure_builtin_property_items(db: Session) -> list[str]:
                     "level": level,
                     **({"measured_key": measured} if measured else {}),
                     **({"scales": scales} if scales else {}),
+                    **(
+                        {"condition": BUILTIN_ITEM_CONDITIONS[_key]}
+                        if _key in BUILTIN_ITEM_CONDITIONS
+                        else {}
+                    ),
                 },
             )
         )
@@ -568,10 +889,17 @@ def ensure_builtin_vocabularies(db: Session) -> list[str]:
     **이미 있는 축은 손대지 않는다.** 운영 중에 관리자가 라벨이나 정책을 바꿨을
     수 있고, 그것을 배포가 되돌리면 안 된다(시험 종류와 같은 판단).
     """
-    existing = set(db.scalars(select(Vocabulary.slug)))
+    rows = {one.slug: one for one in db.scalars(select(Vocabulary))}
+    existing = set(rows)
     created: list[str] = []
     for slug, label, policy, order, parent, attribute_source in BUILTIN_VOCABULARIES:
         if slug in existing:
+            # **정책은 코드가 정본이다.** 화면에 고치는 길이 없고, 여기서 안 맞추면
+            # 이미 깔린 서버는 옛 정책 그대로다 — `grade` 를 managed 로 바꿔도
+            # 운영에서는 계속 open 이었다(2026-09-21).
+            row = rows[slug]
+            if row.entry_policy != policy:
+                row.entry_policy = policy
             continue
         db.add(
             Vocabulary(

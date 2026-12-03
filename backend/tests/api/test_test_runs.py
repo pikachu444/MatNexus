@@ -47,6 +47,7 @@ def specimen(client: TestClient, admin_headers: dict[str, str]) -> dict[str, Any
             "grade": "SECC",
             "details": "MDOI",
             "spec_thickness": 1.0,
+            "spec_thickness_unit": "mm",
         },
         headers=admin_headers,
     ).json()
@@ -99,11 +100,20 @@ class TestDefinitions:
         # 형식 프로파일이 생기면서 넓어졌다 — DMA 는 전용 파서 없이 프로파일로
         # 읽힌다(ADR 0005). 정의만 있고 못 읽는 종류가 목록에 보이면 사용자가
         # 올렸다가 실패하므로, 그 선은 그대로다.
+        # 크리프 · 응력완화(2026-10-12)는 실파일이 없어 「MatNexus 표준 CSV」 프로파일이 읽는다
+        # (`legacy_profiles.MNX_*_CSV`) — 크리프는 최소 속도만 표로 넣어도 된다.
+        # 굽힘 · 압축(2026-10-16)은 Zwick `.tra` 를 인장과 함께 읽고, Instron CSV 는
+        # 프로파일이 읽는다.
         assert [t["key"] for t in types] == [
             "tensile",
             "dma_sweep",
             "rheometer_flow",
             "fatigue",
+            "creep",
+            "stress_relaxation",
+            "flexural",
+            "compression",
+            "adhesion",
         ]
         dma_type = next(t for t in types if t["key"] == "dma_sweep")
         assert dma_type["parser_key"] is None  # 프로파일이 읽는다
@@ -499,6 +509,77 @@ class TestParsing:
         assert run is not None
         assert "force" in (run.parse_error or "")
 
+    def test_곡선_키가_겹쳐도_멈추지_않고_번호로_가른다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        tensile: None,
+        specimen: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """**어느 파서가 내든** 저장 직전에 키를 가른다(2026-10-20). 전에는 같은 키 둘이
+        저장에서 막혀 시험이 「읽는 중」 에 남았다 — 오류도 없이."""
+        from dataclasses import replace
+
+        real = services._pick_reader
+
+        def doubled(*args: Any) -> Any:
+            found = real(*args)
+            assert found is not None
+            how, source, notes = found
+
+            def read(data: bytes) -> Any:
+                parsed = source(data)
+                first = parsed.all_curves[0]
+                return replace(
+                    parsed,
+                    channels=(),
+                    curves=(
+                        replace(first, key="40도", label="-40도"),
+                        replace(first, key="40도", label="40도"),
+                    ),
+                )
+
+            return how, read, notes
+
+        monkeypatch.setattr(services, "_pick_reader", doubled)
+        created = _upload(client, admin_headers, specimen["id"]).json()
+        assert services.parse_run(db, uuid.UUID(created["id"])) == "parsed"
+        keys = sorted(
+            db.scalars(select(Curve.key).where(Curve.test_run_id == uuid.UUID(created["id"])))
+        )
+        assert keys == ["40도", "40도_2"]
+        run = db.get(TestRun, uuid.UUID(created["id"]))
+        assert run is not None
+        assert "40도_2" in (run.source_metadata or {}).get("_warnings", "")
+
+    def test_저장에서_막혀도_읽는_중에_남지_않는다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        tensile: None,
+        specimen: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """「읽는 중」 을 커밋한 뒤 난 예외는 **무엇이든** 실패와 이유로 남는다(2026-10-20).
+        전에는 그대로 나가 워커가 작업만 실패로 두고, 시험은 끝나지 않는 「읽는 중」 이었다."""
+
+        def broken(*_: Any) -> None:
+            raise RuntimeError("요약값을 넣다 막혔다")
+
+        monkeypatch.setattr(services, "_store_summary", broken)
+        created = _upload(client, admin_headers, specimen["id"]).json()
+        assert services.parse_run(db, uuid.UUID(created["id"])) == "failed"
+        db.expire_all()
+        run = db.get(TestRun, uuid.UUID(created["id"]))
+        assert run is not None
+        assert run.status == "failed"
+        assert "요약값을 넣다 막혔다" in (run.parse_error or "")
+        # 되돌렸다 — 반쯤 쓴 곡선 행이 남지 않는다.
+        assert db.scalar(select(Curve).where(Curve.test_run_id == run.id)) is None
+
     def test_지워진_시험은_조용히_넘어간다(
         self,
         client: TestClient,
@@ -510,6 +591,187 @@ class TestParsing:
         created = _upload(client, admin_headers, specimen["id"]).json()
         client.delete(f"/api/test-runs/{created['id']}", headers=admin_headers)
         assert services.parse_run(db, uuid.UUID(created["id"])) == "gone"
+
+
+@pytest.mark.duplicates
+class Test같은_측정이_다시_들어올_때:
+    """**막지 않고 말한다**(2026-11-14, VOC 54) — 재시험 · 반복 측정이 정상인 자리다.
+
+    전에는 같은 원본 SHA 만 시험 메모에 적혀 업로드 화면에도 채택에도 안 보였다. 이제 시험
+    점검이 되어 처리 결과로 옮겨 가고, 채택할 때 확인을 받는다.
+    """
+
+    def _parsed(
+        self,
+        client: TestClient,
+        headers: dict[str, str],
+        db: Session,
+        specimen_id: str,
+        data: bytes,
+    ) -> TestRun:
+        made = _upload(client, headers, specimen_id, content=data)
+        assert made.status_code == 202, made.text
+        run_id = uuid.UUID(made.json()["id"])
+        assert services.parse_run(db, run_id) == "parsed"
+        run = db.get(TestRun, run_id)
+        assert run is not None
+        return run
+
+    def test_같은_파일이면_점검에_남긴다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        db: Session,
+        tensile: None,
+        specimen: dict[str, Any],
+    ) -> None:
+        first = self._parsed(client, admin_headers, db, specimen["id"], TRA.read_bytes())
+        assert not [one for one in first.checks if one["code"].startswith("duplicate")]
+        second = self._parsed(client, admin_headers, db, specimen["id"], TRA.read_bytes())
+        codes = [one["code"] for one in second.checks]
+        assert "duplicate_file" in codes
+        assert "duplicate_curve" not in codes  # 같은 파일이면 한 번만 말한다
+        message = next(
+            one["message"] for one in second.checks if one["code"] == "duplicate_file"
+        )
+        assert first.record_name in message
+
+    def test_형식만_다른_사본도_값으로_알아본다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        db: Session,
+        tensile: None,
+        specimen: dict[str, Any],
+    ) -> None:
+        # 줄끝만 바꾼 사본 — 원본 SHA 는 다르고 곡선 값은 같다. **고정물의 줄끝은 체크아웃에
+        # 따라 다르다**(로컬 CRLF · CI LF) — 있는 쪽의 반대로 바꾼다. CRLF → LF 만 했더니 CI
+        # 에서는 사본이 원본과 같아 시험이 깨졌다(v1.314.0).
+        original = TRA.read_bytes()
+        self._parsed(client, admin_headers, db, specimen["id"], original)
+        copy = (
+            original.replace(b"\r\n", b"\n")
+            if b"\r\n" in original
+            else original.replace(b"\n", b"\r\n")
+        )
+        assert copy != original
+        second = self._parsed(client, admin_headers, db, specimen["id"], copy)
+        codes = [one["code"] for one in second.checks]
+        assert codes.count("duplicate_curve") == 1 and "duplicate_file" not in codes
+        curve = db.scalar(select(Curve).where(Curve.test_run_id == second.id))
+        assert curve is not None and curve.fingerprint
+
+    # -- 근사 사본(2026-11-17, VOC 54 · ADR 0091) — 지문이 다른데 같은 측정 ----------------
+
+    @staticmethod
+    def _rounded(data: bytes, digits: int) -> bytes:
+        """수치 줄의 값을 유효숫자 `digits` 자리로 — 엑셀로 열었다 저장한 사본."""
+        lines = data.split(b"\n")
+        out = []
+        for line in lines:
+            parts = line.rstrip(b"\r").split(b",")
+            try:
+                numbers = [float(one) for one in parts]
+            except ValueError:
+                out.append(line)
+                continue
+            end = b"\r" if line.endswith(b"\r") else b""
+            out.append(b",".join(f"{one:.{digits}g}".encode() for one in numbers) + end)
+        return b"\n".join(out)
+
+    def _other_specimen(self, client: TestClient, headers: dict[str, str]) -> str:
+        material = client.post(
+            "/api/materials",
+            json={
+                "family": "Metal",
+                "category": "Steel",
+                "grade": "SPCC",
+                "details": "다른 재료",
+            },
+            headers=headers,
+        ).json()
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=headers
+        ).json()
+        made = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD"},
+            headers=headers,
+        ).json()
+        return str(made["id"])
+
+    def test_단위를_잘못_적은_사본은_거의_같다고_말한다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        db: Session,
+        tensile: None,
+        specimen: dict[str, Any],
+    ) -> None:
+        """하중 단위를 kN 으로 잘못 적은 사본 — SI 로 바꾸면 1000배라 지문이 다르다."""
+        original = TRA.read_bytes()
+        first = self._parsed(client, admin_headers, db, specimen["id"], original)
+        wrong = original.replace(b'"mm","N","mm"', b'"mm","kN","mm"')
+        assert wrong != original
+        second = self._parsed(client, admin_headers, db, specimen["id"], wrong)
+        codes = [one["code"] for one in second.checks]
+        assert "near_duplicate_curve" in codes and "duplicate_curve" not in codes
+        message = next(
+            one["message"] for one in second.checks if one["code"] == "near_duplicate_curve"
+        )
+        assert first.record_name in message and "force 1000배" in message
+
+    def test_자릿수를_줄인_사본도_알아본다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        db: Session,
+        tensile: None,
+        specimen: dict[str, Any],
+    ) -> None:
+        original = TRA.read_bytes()
+        self._parsed(client, admin_headers, db, specimen["id"], original)
+        second = self._parsed(
+            client, admin_headers, db, specimen["id"], self._rounded(original, 4)
+        )
+        codes = [one["code"] for one in second.checks]
+        assert "near_duplicate_curve" in codes and "duplicate_curve" not in codes
+
+    def test_다른_재료_다른_시편은_말하지_않는다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        db: Session,
+        tensile: None,
+        specimen: dict[str, Any],
+    ) -> None:
+        """다른 재료의 비슷한 곡선은 정상이다 — 같은 재료 안에서만 견준다. 하중이 2 % 다른
+        곡선은 같은 재료여도 다른 시편으로 본다(기준 0.4 %)."""
+        original = TRA.read_bytes()
+        self._parsed(client, admin_headers, db, specimen["id"], original)
+        elsewhere = self._parsed(
+            client,
+            admin_headers,
+            db,
+            self._other_specimen(client, admin_headers),
+            self._rounded(original, 4),
+        )
+        assert "near_duplicate_curve" not in [one["code"] for one in elsewhere.checks]
+
+        lines = original.split(b"\n")
+        stronger = []
+        for line in lines:
+            parts = line.rstrip(b"\r").split(b",")
+            try:
+                numbers = [float(one) for one in parts]
+            except ValueError:
+                stronger.append(line)
+                continue
+            numbers[1] *= 1.02
+            end = b"\r" if line.endswith(b"\r") else b""
+            stronger.append(b",".join(repr(one).encode() for one in numbers) + end)
+        other = self._parsed(client, admin_headers, db, specimen["id"], b"\n".join(stronger))
+        assert "near_duplicate_curve" not in [one["code"] for one in other.checks]
 
 
 class TestCurve:

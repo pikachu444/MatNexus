@@ -53,6 +53,7 @@ import {
   FilePlus2,
   Link2,
   Link2Off,
+  Pencil,
   Plus,
   Trash2,
 } from 'lucide-react'
@@ -80,6 +81,7 @@ import {
 } from '@/shared/components/ui/dialog'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
+import { Textarea } from '@/shared/components/ui/textarea'
 import {
   Table,
   TableBody,
@@ -98,11 +100,17 @@ const KIND_LABELS: Record<string, string> = {
 export function PropertyMappingPanel({
   mapping,
   canEdit,
+  canDescribe = false,
   onChanged,
 }: {
   mapping: PropertyMapping
   /** 시스템 관리자만 잇고 푼다 — 매핑은 모든 부서의 값 검색에 걸린다. */
   canEdit: boolean
+  /**
+   * 정의문을 고칠 수 있나 — **자료 관리자 · 시스템 관리자**(ADR 0050). 잇기보다 넓다: 정의문은
+   * 「검토의 뜻이 있는 일」 이고(카드 확정과 같다), 잇기는 값 검색 전체를 바꾸는 일이다.
+   */
+  canDescribe?: boolean
   onChanged: () => void
 }) {
   const [domain, setDomain] = useState('')
@@ -116,6 +124,7 @@ export function PropertyMappingPanel({
   const [error, setError] = useState<Error | null>(null)
   const [adding, setAdding] = useState(false)
   const [retiring, setRetiring] = useState<PropertyMappingRow | null>(null)
+  const [describing, setDescribing] = useState<PropertyMappingRow | null>(null)
 
   const domains = useMemo(
     () => [...new Set(mapping.rows.map((one) => one.domain))].sort(),
@@ -227,6 +236,19 @@ export function PropertyMappingPanel({
     }
   }
 
+  /**
+   * 사전을 받는다. **실패를 말한다**(2026-10-04) — 전에는 잡지 않아 422 · 500 이 나도 화면에
+   * 아무것도 안 떴다.
+   */
+  async function downloadDictionary() {
+    setError(null)
+    try {
+      await downloadFile('/catalog/properties/dictionary', 'matnexus_property_dictionary.json')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error('사전을 받지 못했습니다.'))
+    }
+  }
+
   const { summary } = mapping
   // 서버가 안 준 판(옛 번들)에서도 화면이 서야 한다 — 목록이 없으면 블록이 안 뜬다.
   const suggestions = mapping.suggestions ?? []
@@ -250,9 +272,7 @@ export function PropertyMappingPanel({
         <Button
           size="sm"
           variant="outline"
-          onClick={() =>
-            downloadFile('/catalog/properties/dictionary', 'matnexus_property_dictionary.json')
-          }
+          onClick={() => void downloadDictionary()}
         >
           <Download className="size-4" />
           사전 다운로드
@@ -415,6 +435,14 @@ export function PropertyMappingPanel({
                         폐기{row.superseded_by ? ` → ${row.superseded_by}` : ''}
                       </Badge>
                     )}
+                    {/* **단위는 같은데 뜻이 다르다.** WLF C₂ 는 K 로 적히지만 온도가
+                        아니라 온도 폭이다 — 섭씨로 바꾸면 영점을 빼면 안 된다. 숫자만
+                        봐서는 구별이 안 되므로 여기서 말한다. */}
+                    {row.is_span && (
+                      <Badge variant="outline" title="값이 절대값이 아니라 폭입니다 — 섭씨로 바꿔도 크기가 그대로입니다">
+                        온도 폭
+                      </Badge>
+                    )}
                     {canEdit && !row.deprecated && (
                       <button
                         type="button"
@@ -469,6 +497,26 @@ export function PropertyMappingPanel({
                       )}
                   </div>
                   <div className="text-muted-foreground font-mono">{row.key}</div>
+                  {/* **정의문** — 이 키가 무엇인가(ADR 0050). 이름이 비슷한 물성(「항복응력」 ·
+                      「항복강도」)을 여기서 뜻으로 가른다. 사내 항목 · AI 가 같은 글을 읽는다. */}
+                  <div className="mt-1 flex max-w-xl items-start gap-1 whitespace-normal">
+                    {row.description ? (
+                      <p>{row.description}</p>
+                    ) : (
+                      <p className="text-muted-foreground">정의문 없음</p>
+                    )}
+                    {canDescribe && (
+                      <button
+                        type="button"
+                        aria-label={`${row.name} 정의문 고치기`}
+                        title="이 물성의 정의문을 고칩니다"
+                        className="text-muted-foreground hover:text-foreground shrink-0 rounded p-0.5"
+                        onClick={() => setDescribing(row)}
+                      >
+                        <Pencil className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell>
                   <div className="flex flex-wrap items-center gap-1">
@@ -557,7 +605,83 @@ export function PropertyMappingPanel({
           onChanged()
         }}
       />
+      <DescribeDialog
+        key={describing?.key ?? ''}
+        row={describing}
+        onClose={() => setDescribing(null)}
+        onDone={() => {
+          setDescribing(null)
+          onChanged()
+        }}
+      />
     </section>
+  )
+}
+
+/**
+ * 정의문 고치기(ADR 0050). **비우면 정의문이 없어진다** — 「안 보냄」 과 「비움」 을 서버가
+ * 가른다. 고친 정의문은 배포의 씨앗이 덮지 않는다(씨앗이 쓴 글과 달라지므로).
+ */
+function DescribeDialog({
+  row,
+  onClose,
+  onDone,
+}: {
+  row: PropertyMappingRow | null
+  onClose: () => void
+  onDone: () => void
+}) {
+  // 줄마다 새로 뜬다(부모가 `key` 로 준다) — 그 줄의 지금 정의문으로 시작한다.
+  const [text, setText] = useState(row?.description ?? '')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<Error | null>(null)
+
+  async function save() {
+    if (!row) return
+    setSaving(true)
+    setError(null)
+    try {
+      await catalogApi.updateProperty(row.key, { description: text.trim() || null })
+      onDone()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught : new Error('고치지 못했습니다.'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={row !== null} onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{row ? `'${row.name}' 정의문` : '정의문'}</DialogTitle>
+          <DialogDescription>
+            이 물성이 <b>무엇이고 어떤 기준으로 잰 값인지</b> 적습니다. 사내 물성 항목 · 다른 시스템 ·
+            AI 가 이 글로 물성의 뜻을 읽습니다. 고친 정의문은 배포가 덮지 않습니다.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-1">
+          <Label htmlFor="property-description">정의문</Label>
+          <Textarea
+            id="property-description"
+            rows={4}
+            value={text}
+            maxLength={2000}
+            placeholder="예: 금속 인장시험에서 0.2 % 소성 변형이 생기는 응력이다(ISO 6892)."
+            onChange={(event) => setText(event.target.value)}
+          />
+        </div>
+        <ErrorNotice error={error} />
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={saving}>
+            취소
+          </Button>
+          <Button onClick={save} disabled={saving}>
+            저장
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -625,7 +749,7 @@ function DeprecateDialog({
 
   return (
     <Dialog open={row !== null} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{row ? `'${row.name}' 폐기` : '폐기'}</DialogTitle>
           <DialogDescription>
@@ -760,7 +884,7 @@ function AddPropertyDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>문헌 물성 추가</DialogTitle>
           <DialogDescription>
@@ -816,6 +940,10 @@ function AddPropertyDialog({
                 className="font-mono"
                 onChange={(event) => set('si_unit', event.target.value)}
               />
+              {/* 눈금은 단위표에 없어 「단위표에 없습니다」 만 보고 1 로 만들던 것(2026-10-20 사용자 보고). */}
+              <p className="text-muted-foreground text-xs">
+                경도 같은 눈금은 그 기호로 — HV · ShoreA · IRHD (환산 없음)
+              </p>
             </div>
             <div className="grid gap-1">
               <Label htmlFor="new-prop-symbol">기호</Label>

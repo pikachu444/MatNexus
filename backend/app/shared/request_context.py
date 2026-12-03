@@ -16,8 +16,10 @@ sync 엔드포인트도 anyio가 contextvars를 복사해 스레드풀로 넘긴
 
 from __future__ import annotations
 
+import re
 import uuid
 from contextvars import ContextVar
+from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -34,6 +36,11 @@ _request_id: ContextVar[str] = ContextVar("request_id", default="-")
 #: 정하고, 이 값은 「어느 길로 들어왔나」 를 적어 두는 표식일 뿐이다.
 _client: ContextVar[str] = ContextVar("client", default="")
 
+#: **한 요청 안에서만 기억할 것.** 감사가 한 요청의 같은 일을 한 줄로 묶는 데 쓴다 — 일괄
+#: 수정 300건이 감사 300줄이 되면 그 표에서 정작 찾을 것을 못 찾는다
+#: (`audit.record_edit_by_other`). 요청 밖(스크립트·워커)에서는 `None` 이다.
+_scratch: ContextVar[dict[str, Any] | None] = ContextVar("scratch", default=None)
+
 HEADER = "X-Request-ID"
 _HEADER_BYTES = HEADER.lower().encode()
 
@@ -45,6 +52,25 @@ _CLIENT_BYTES = CLIENT_HEADER.lower().encode()
 KNOWN_CLIENTS = ("mcp", "pylon", "script")
 
 
+#: 들고 온 id 를 이어 쓸 때의 폭 — 감사 표의 `request_id` 칸(String(40))과 같다.
+REQUEST_ID_MAX = 40
+_NOT_ID = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def accept_request_id(raw: bytes | None) -> str:
+    """들고 온 id 를 **칸에 맞게** 받는다. 쓸 글자가 없으면 새로 만든다.
+
+    전에는 그대로 이어 써서(2026-10-04) 40자가 넘는 id(추적 헤더를 통째로 넘기는 프록시가
+    있다)로 들어온 쓰기 요청이 감사 INSERT 에서 500 이 났고, UTF-8 이 아닌 바이트면
+    미들웨어에서 터졌다. 로그 한 줄에 박히는 값이라 줄바꿈 같은 글자도 뺀다.
+    """
+    if raw:
+        cleaned = _NOT_ID.sub("", raw.decode("ascii", errors="ignore"))[:REQUEST_ID_MAX]
+        if cleaned:
+            return cleaned
+    return uuid.uuid4().hex[:12]
+
+
 def get_request_id() -> str:
     return _request_id.get()
 
@@ -52,6 +78,11 @@ def get_request_id() -> str:
 def get_client() -> str:
     """`mcp` · `pylon` · `script`, 또는 빈 문자열(화면·모름)."""
     return _client.get()
+
+
+def get_scratch() -> dict[str, Any] | None:
+    """이 요청의 메모장. 요청 밖이면 `None` — 그때는 묶지 않고 건마다 남긴다."""
+    return _scratch.get()
 
 
 class RequestIdMiddleware:
@@ -64,13 +95,13 @@ class RequestIdMiddleware:
             return
 
         # 역방향 프록시나 클라이언트가 id를 들고 오면 그대로 이어 쓴다.
-        incoming = dict(scope.get("headers") or {}).get(_HEADER_BYTES)
-        rid = incoming.decode() if incoming else uuid.uuid4().hex[:12]
+        rid = accept_request_id(dict(scope.get("headers") or {}).get(_HEADER_BYTES))
         token = _request_id.set(rid)
 
         raw = dict(scope.get("headers") or {}).get(_CLIENT_BYTES)
         said = raw.decode(errors="replace").strip().lower()[:20] if raw else ""
         client_token = _client.set(said if said in KNOWN_CLIENTS else "")
+        scratch_token = _scratch.set({})
 
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -83,3 +114,4 @@ class RequestIdMiddleware:
         finally:
             _request_id.reset(token)
             _client.reset(client_token)
+            _scratch.reset(scratch_token)

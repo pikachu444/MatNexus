@@ -6,12 +6,13 @@
  * 조용히 틀린 수를 읽게 만든다.
  */
 
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import AnalysisPage, { show } from '@/modules/statistics/AnalysisPage'
+import AnalysisPage from '@/modules/statistics/AnalysisPage'
+import { show } from '@/modules/statistics/analysisFormat'
 
 const compare = vi.fn()
 const distribution = vi.fn()
@@ -19,6 +20,7 @@ const specGap = vi.fn()
 const trend = vi.fn()
 const coverage = vi.fn()
 const materials = vi.fn()
+const cardItemSummary = vi.fn()
 
 vi.mock('@/modules/statistics/analysisApi', async () => {
   const actual = await vi.importActual<typeof import('@/modules/statistics/analysisApi')>(
@@ -33,6 +35,7 @@ vi.mock('@/modules/statistics/analysisApi', async () => {
       trend: (...a: unknown[]) => trend(...a),
       coverage: (...a: unknown[]) => coverage(...a),
       materials: (...a: unknown[]) => materials(...a),
+      cardItemSummary: (...a: unknown[]) => cardItemSummary(...a),
     },
   }
 })
@@ -69,12 +72,19 @@ beforeEach(() => {
   })
   coverage.mockResolvedValue({ test_types: [], groups: [] })
   materials.mockResolvedValue([])
+  cardItemSummary.mockResolvedValue({
+    columns: [],
+    groups: [],
+    material_total: 0,
+    card_material_count: 0,
+    source_only_count: 0,
+  })
 })
 
 describe('탭', () => {
-  it('다섯이 서고 비교가 기본이다', async () => {
+  it('여섯이 서고 비교가 기본이다', async () => {
     mount()
-    for (const name of ['재료 비교', '분포', '사양 대비', '추이', '커버리지']) {
+    for (const name of ['재료 비교', '카드 항목', '분포', '사양 대비', '추이', '커버리지']) {
       expect(screen.getByRole('tab', { name })).toBeInTheDocument()
     }
     expect(await screen.findByText(/재료 선택.*담아 주세요/)).toBeInTheDocument()
@@ -180,27 +190,59 @@ describe('분포', () => {
     await screen.findByText('Metal')
     expect(screen.queryByRole('button', { name: '사업부' })).not.toBeInTheDocument()
   })
+
+  it('값 축을 로그로 바꾸면 상자 자리가 로그로 잡히고, 0 이하 값이 있는 열은 선형이라고 적는다', async () => {
+    // 1e8 · 1e9 · 1e10 이 로그 눈금에서는 같은 간격이다 — 중앙(1e9)이 한가운데(50%)에 선다.
+    const DECADE = { ...SPREAD, minimum: 1e8, q1: 3e8, median: 1e9, q3: 3e9, maximum: 1e10, outliers: [] }
+    const SIGNED = { ...SPREAD, minimum: -5, q1: 0, median: 1, q3: 2, maximum: 4, outliers: [] }
+    distribution.mockResolvedValue({
+      group_by: 'family',
+      selected: [
+        { key: 'tensile_strength', label: '인장강도', si_unit: 'Pa', count: 5 },
+        { key: 'strain_shift', label: '보정량', si_unit: '1', count: 5 },
+      ],
+      groups: [{ group: 'Metal', cells: { tensile_strength: DECADE, strain_shift: SIGNED } }],
+      scalars: [
+        { key: 'tensile_strength', label: '인장강도', si_unit: 'Pa', count: 5 },
+        { key: 'strain_shift', label: '보정량', si_unit: '1', count: 5 },
+      ],
+      skipped_unadopted: 0,
+    })
+    mount('distribution')
+    await screen.findByText('Metal')
+    const medianAt = () => {
+      const svg = screen.getAllByRole('img', { name: '흩어짐' })[0]
+      // 세 번째 요소가 중앙값 선이다(수염 → 상자 → 중앙).
+      return Number(svg.querySelectorAll('line')[1].getAttribute('x1'))
+    }
+    expect(medianAt()).toBeCloseTo(((1e9 - 1e8) / (1e10 - 1e8)) * 100, 3)
+    await userEvent.click(
+      within(screen.getByRole('group', { name: '값 축 눈금' })).getByRole('button', { name: '로그' })
+    )
+    expect(medianAt()).toBeCloseTo(50, 3)
+    expect(screen.getByText('0 이하 값이 있어 선형')).toBeInTheDocument()
+  })
 })
 
 describe('사양 대비', () => {
+  const ROW = {
+    material_id: 'm1',
+    material_name: 'SECC_1.0',
+    item: '인장강도',
+    declared_si: 200e6,
+    declared_source: 'datasheet',
+    declared_reference: 'KS D 3512',
+    temperature_k: 293.15,
+    measured_mean: 310e6,
+    measured_count: 3,
+    measured_unknown_temperature: 0,
+    measured_other_temperature: 0,
+    si_unit: 'Pa',
+    gap_ratio: 0.55,
+  }
+
   it('부호로 방향을 말하고, 못 견준 항목을 숨기지 않는다', async () => {
-    specGap.mockResolvedValue({
-      rows: [
-        {
-          material_id: 'm1',
-          material_name: 'SECC_1.0',
-          item: '인장강도',
-          declared_si: 200e6,
-          declared_source: 'datasheet',
-          declared_reference: 'KS D 3512',
-          measured_mean: 310e6,
-          measured_count: 3,
-          si_unit: 'Pa',
-          gap_ratio: 0.55,
-        },
-      ],
-      unmatched_items: ['열전도율'],
-    })
+    specGap.mockResolvedValue({ rows: [ROW], unmatched_items: ['열전도율'] })
     mount('spec')
     expect(await screen.findByText('+55.0%')).toBeInTheDocument()
     expect(screen.getByText(/못 견준 항목: 열전도율/)).toBeInTheDocument()
@@ -208,6 +250,44 @@ describe('사양 대비', () => {
     // Pa 인지 MPa 인지 짐작해야 한다(2026-09-14 지적).
     expect(screen.getByText('200.0 MPa')).toBeInTheDocument()
     expect(screen.getByText(/310\.0 MPa/)).toBeInTheDocument()
+    // 온도도 표시 단위로 — K 를 그대로 적지 않는다.
+    expect(screen.getByText('20 °C')).toBeInTheDocument()
+  })
+
+  it('견준 온도와 미기재 · 다른 온도의 수를 보이고, 그 온도의 잰 값이 없는 줄을 「차이 없음」 과 가른다', async () => {
+    specGap.mockResolvedValue({
+      rows: [
+        { ...ROW, measured_count: 3, measured_unknown_temperature: 1, measured_other_temperature: 2 },
+        {
+          ...ROW,
+          material_id: 'm2',
+          material_name: 'SPCC_1.0',
+          temperature_k: 673.15,
+          measured_mean: null,
+          measured_count: 0,
+          measured_other_temperature: 4,
+          gap_ratio: null,
+        },
+        { ...ROW, material_id: 'm3', material_name: 'SGCC_1.0', temperature_k: null },
+      ],
+      unmatched_items: [],
+    })
+    mount('spec')
+    const hot = (await screen.findByRole('link', { name: 'SPCC_1.0' })).closest('tr')!
+    // **평균 · 차이를 지어 내지 않는다** — 0 % 로 적으면 「선언과 같다」 로 읽힌다.
+    expect(within(hot).getByText('견줄 잰 값 없음')).toBeInTheDocument()
+    expect(within(hot).getByText('—')).toBeInTheDocument()
+    expect(within(hot).queryByText(/%$/)).not.toBeInTheDocument()
+    expect(within(hot).getByText('400 °C')).toBeInTheDocument()
+    expect(within(hot).getByText('다른 온도 4건 뺌')).toBeInTheDocument()
+
+    const room = screen.getByRole('link', { name: 'SECC_1.0' }).closest('tr')!
+    // 미기재를 넣었으면 그렇게 말한다 — n=3 가운데 1건은 온도를 모르고 견준 것이다.
+    expect(within(room).getByText('시험 온도 미기재 1건 포함 · 다른 온도 2건 뺌')).toBeInTheDocument()
+
+    // 선언에 온도가 없으면 상온으로 봤다고 적는다 — 상온이라고 지어 적지 않는다.
+    const unknown = screen.getByRole('link', { name: 'SGCC_1.0' }).closest('tr')!
+    expect(within(unknown).getByText('미기재 · 상온으로 봄')).toBeInTheDocument()
   })
 })
 

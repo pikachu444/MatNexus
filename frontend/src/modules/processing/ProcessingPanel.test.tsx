@@ -47,6 +47,11 @@ const steps = vi.fn()
 const recipes = vi.fn()
 const preview = vi.fn()
 const dimensions = vi.fn()
+const save = vi.fn()
+/** 시편 규격이 정한 처리 옵션(2026-10-16). 기본은 「규격 없음」. */
+const standardDefaults = vi.fn(() =>
+  Promise.resolve({ standard: null as string | null, steps: {} as Record<string, unknown> })
+)
 
 vi.mock('@/modules/processing/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/processing/api')>()),
@@ -55,6 +60,8 @@ vi.mock('@/modules/processing/api', async (importOriginal) => ({
     recipes: () => recipes(),
     preview: (...args: unknown[]) => preview(...args),
     inputs: () => inputs(),
+    save: (...args: unknown[]) => save(...args),
+    defaults: () => standardDefaults(),
   },
 }))
 
@@ -213,9 +220,9 @@ function show() {
       <RightPanelHost />
       <ProcessingPanel
         testRunId="run-1"
-        // 인장이 아닌 종류로 연다 — 인장은 기본 순서가 미리 깔려서 "처음엔
-        // 아무것도 안 켜져 있다" 를 볼 수 없다.
-        testTypeKey="flexural"
+        // 기본 순서가 없는 종류로 연다 — 인장 · 굽힘 · 압축 등은 기본 순서가 미리 깔려서
+        // "처음엔 아무것도 안 켜져 있다" 를 볼 수 없다(`STARTERS`).
+        testTypeKey="shear"
         curveKey="curve-1"
         sourceColumns={SOURCE}
         sourceChannels={[
@@ -427,6 +434,40 @@ describe('돌려 보기가 막힐 때', () => {
     })
   })
 
+  it('답이 오기 전에 단계를 고치면 늦게 온 옛 답을 버린다', async () => {
+    // 2026-11-15 전반 점검 — 옵션을 고치면 결과는 비워지는데 늦게 온 옛 답이 다시 채웠다.
+    // 화면에는 옛 단계의 값이 서고 「결과 저장」 은 지금의 단계로 나가, 본 값과 저장된 값이 달랐다.
+    let answer: (value: unknown) => void = () => {}
+    preview.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const user = userEvent.setup()
+    show()
+    await clickStep(user, '공칭 응력-변형률')
+    await user.click(screen.getByRole('button', { name: '미리보기' }))
+    await waitFor(() => expect(preview).toHaveBeenCalledTimes(1))
+    // 답이 오기 전에 단계를 하나 더 켠다 — 앞의 요청은 이제 옛 단계의 것이다.
+    await clickStep(user, '인장강도')
+    answer({
+      source_curve_key: 'curve-1',
+      source_row_count: 100,
+      row_count: 100,
+      columns: [],
+      units: {},
+      stages: [],
+      scalars: [{ key: 'old', label: '옛 단계의 값', value: 1, si_unit: '1' }],
+      notes: [],
+      points: [],
+    })
+    // 요청이 끝나 단추가 풀린 뒤에도 옛 값은 화면에 없고 저장도 못 한다.
+    await waitFor(() => expect(screen.getByRole('button', { name: '미리보기' })).toBeEnabled())
+    expect(screen.queryByText('옛 단계의 값')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '결과 저장' })).toBeDisabled()
+  })
+
   it('단계를 골라 겹쳐 본다 — 갈아 끼우는 것과 다르다', async () => {
     // **앞을 자르고 나면 그림이 남은 구간에 맞춰 다시 스케일된다** — 나란히
     // 놓기 전에는 무엇이 얼마나 잘렸는지 볼 수가 없다(실사용 2026-09-10).
@@ -535,10 +576,10 @@ describe('돌려 보기가 막힐 때', () => {
     expect(screen.getByText(/에서\s*생겼습니다/)).toBeInTheDocument()
   })
 
-  it('멈춰도 여기까지의 곡선을 보여 주고, 저장은 막는다', async () => {
+  it('멈춰도 여기까지의 곡선을 보여 주고, 나온 값이 없으면 저장은 막는다', async () => {
     // **그 곡선이 없으면 사람은 단계를 하나씩 지워 가며 다시 돌린다** — 실제로
     // 그렇게 했다(2026-09-02). 다만 「다 됐다」 로 읽히면 안 되므로 무엇이
-    // 멈췄는지 먼저 적고, 반쯤 돈 것은 저장하지 못하게 한다.
+    // 멈췄는지 먼저 적는다. 나온 값이 있으면 부분 결과로 저장된다(2026-10-22, 아래 시험).
     preview.mockResolvedValue({
       source_curve_key: 'curve-1',
       source_row_count: 100,
@@ -562,6 +603,15 @@ describe('돌려 보기가 막힐 때', () => {
       notes: [],
       points: [[0, 0]],
       problem: "4단계 '탄성계수': 구간 [9, 10] 안에 0점이 있습니다.",
+      failures: [
+        {
+          index: 3,
+          plugin: 'tensile.elastic_modulus',
+          label: '탄성계수',
+          message: "4단계 '탄성계수': 구간 [9, 10] 안에 0점이 있습니다.",
+          stopped: true,
+        },
+      ],
     })
     const user = userEvent.setup()
     show()
@@ -569,8 +619,55 @@ describe('돌려 보기가 막힐 때', () => {
     await user.click(screen.getByRole('button', { name: /미리보기/ }))
 
     expect(await screen.findByText(/여기까지만 돌았습니다/)).toBeInTheDocument()
-    expect(screen.getByText(/구간 \[9, 10\] 안에 0점/)).toBeInTheDocument()
+    expect(screen.getAllByText(/구간 \[9, 10\] 안에 0점/).length).toBeGreaterThan(0)
+    // 나온 값이 하나도 없으면 저장할 것이 없다 — 서버도 거절한다.
     expect(screen.getByRole('button', { name: /저장/ })).toBeDisabled()
+  })
+
+  it('실패한 단계가 있어도 나온 값이 있으면 부분 결과로 저장할 수 있다', async () => {
+    // v1.285.0 보고: 한 단계가 걸리면 멀쩡한 인장강도까지 저장되지 않았다.
+    preview.mockResolvedValueOnce({
+      source_curve_key: 'raw',
+      source_row_count: 100,
+      row_count: 100,
+      columns: ['strain_engineering', 'stress_engineering'],
+      units: { strain_engineering: '1', stress_engineering: 'Pa' },
+      stages: [
+        {
+          index: 0,
+          plugin: 'tensile.engineering',
+          label: '공칭 응력-변형률',
+          version: '1',
+          options: {},
+          notes: [],
+          row_count: 100,
+          columns: ['strain_engineering'],
+          scalars: [],
+        },
+      ],
+      scalars: [{ key: 'tensile_strength', label: '인장강도', value: 3e8, si_unit: 'Pa' }],
+      notes: [],
+      points: [[0, 0]],
+      problem: "2단계: '@youngs_modulus' 가 가리키는 값을 앞 단계가 내지 않았습니다.",
+      failures: [
+        {
+          index: 1,
+          plugin: 'tensile.proof_stress',
+          label: '오프셋 항복강도',
+          message: "2단계: '@youngs_modulus' 가 가리키는 값을 앞 단계가 내지 않았습니다.",
+          stopped: false,
+        },
+      ],
+    })
+    const user = userEvent.setup()
+    show()
+    await clickStep(user, '공칭 응력-변형률')
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+
+    expect(await screen.findByText(/실패한 단계를 건너뛰었습니다/)).toBeInTheDocument()
+    const save = screen.getByRole('button', { name: /저장/ })
+    expect(save).toBeEnabled()
+    expect(save).toHaveAttribute('title', expect.stringMatching(/부분 결과로 저장/))
   })
 
   it('누르기 전에는 조용하다', async () => {
@@ -850,5 +947,372 @@ describe('시편 값 이어 연결', () => {
 
     // 잇기 전 기본값(빈 칸)이 아니라 **이어 붙었던 값**이 남는다.
     expect(await screen.findByLabelText<HTMLInputElement>('게이지 길이')).toHaveValue('50')
+  })
+})
+
+/** 돌려 보기의 가장 작은 답 — 저장 단추가 풀릴 만큼만. */
+const EMPTY_PREVIEW = {
+  source_curve_key: 'curve-1',
+  source_row_count: 100,
+  row_count: 100,
+  columns: [],
+  units: {},
+  stages: [],
+  scalars: [],
+  notes: [],
+  points: [],
+}
+
+describe('결과 저장 — 어느 레시피로 나왔나 (이슈 #2)', () => {
+  const RECIPE = {
+    id: 'r1',
+    key: 'rcp_bend',
+    label: '굽힘 표준',
+    description: null,
+    owner_workspace_slug: 'metal',
+    owner_workspace_name: '금속재료팀',
+    access: { can_edit: true, reason: null, registrant: '홍길동', edit_workspace: null },
+    test_type_key: 'flexural',
+    test_type_label: '굽힘',
+    steps: [
+      {
+        plugin: 'tensile.engineering',
+        options: { gauge_length: 0.05, displacement: 'displacement', force: 'force' },
+      },
+    ],
+    is_active: true,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    revision: 1,
+  }
+
+  beforeEach(() => {
+    steps.mockResolvedValue(CATALOG)
+    recipes.mockResolvedValue([RECIPE])
+    dimensions.mockResolvedValue({ items: [] })
+    preview.mockReset()
+    preview.mockResolvedValue(EMPTY_PREVIEW)
+    save.mockReset()
+  })
+
+  it('불러온 레시피의 키를 보내고, 저장 확인이 앞 안내에 안 가리고, 단추가 잠긴다', async () => {
+    const user = userEvent.setup()
+    save.mockResolvedValue({ id: 'res-1', recipe_key: 'rcp_bend', recipe_label: '굽힘 표준' })
+    show()
+    await user.click(await screen.findByRole('button', { name: '레시피 불러오기' }))
+    await user.click(await screen.findByRole('button', { name: /굽힘 표준/ }))
+    expect(await screen.findByText(/'굽힘 표준' 을 불러왔습니다/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    const store = await screen.findByRole('button', { name: /결과 저장/ })
+    await waitFor(() => expect(store).not.toBeDisabled())
+    await user.click(store)
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    expect(save.mock.calls[0][0]).toMatchObject({ recipe_key: 'rcp_bend' })
+    expect(await screen.findByText(/레시피 「굽힘 표준」 그대로입니다/)).toBeInTheDocument()
+    expect(screen.queryByText(/을 불러왔습니다/)).toBeNull()
+    // **한 번 더 눌러 같은 결과가 둘 생기지 않는다.**
+    expect(screen.getByRole('button', { name: /저장됨/ })).toBeDisabled()
+  })
+
+  it('레시피 없이 짠 단계는 키를 안 보낸다', async () => {
+    const user = userEvent.setup()
+    recipes.mockResolvedValue([])
+    save.mockResolvedValue({ id: 'res-2', recipe_key: null, recipe_label: null })
+    show()
+    await clickStep(user, '공칭 응력-변형률')
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    const store = await screen.findByRole('button', { name: /결과 저장/ })
+    await waitFor(() => expect(store).not.toBeDisabled())
+    await user.click(store)
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    expect(save.mock.calls[0][0]).toMatchObject({ recipe_key: null })
+  })
+})
+
+describe('앞 단계가 낸 값에 잇기 (이슈 #2 — @proof_strain)', () => {
+  /** 항복 단계가 항복 변형률을 내고, 그 뒤의 구간 자르기가 그것을 시작으로 쓴다. */
+  const LINK_CATALOG = [
+    CATALOG[0],
+    {
+      id: 'tensile.yield',
+      label: '항복강도',
+      version: '1',
+      applies_to: ['tensile'],
+      params: [
+        column('strain', '변형률 열', 'strain_engineering'),
+        column('stress', '응력 열', 'stress_engineering'),
+      ],
+      makes_columns: [],
+      makes_values: [made('proof_strain', '항복 변형률', '1')],
+      order: 60,
+    },
+    {
+      id: 'curve.crop',
+      label: '구간 자르기',
+      version: '1',
+      applies_to: ['tensile'],
+      params: [
+        column('x', '기준 열', 'strain_engineering'),
+        // 단위가 칸에 없고 기준 열을 따른다 — 변형률 열이면 무차원 값만 후보다.
+        { ...number('start', '시작'), unit: null, unit_from: 'x' },
+      ],
+      makes_columns: [],
+      makes_values: [],
+      order: 80,
+    },
+  ] as unknown as ProcessingStep[]
+
+  beforeEach(() => {
+    steps.mockResolvedValue(LINK_CATALOG)
+    recipes.mockResolvedValue([])
+    dimensions.mockResolvedValue({ items: [] })
+    preview.mockReset()
+    preview.mockResolvedValue(EMPTY_PREVIEW)
+  })
+
+  it('구간 자르기 시작을 항복 변형률에 이으면 돌릴 때 @proof_strain 으로 간다', async () => {
+    const user = userEvent.setup()
+    show()
+    await clickStep(user, '공칭 응력-변형률')
+    await clickStep(user, '항복강도')
+    await clickStep(user, '구간 자르기')
+    await clickStep(user, '구간 자르기')
+
+    await user.click(await screen.findByRole('button', { name: /자동 연결 · 항복 변형률/ }))
+    expect(await screen.findByText(/를 자동으로 가져옵니다/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    const sent = (preview.mock.calls.at(-1) as [{ steps: { plugin: string; options: Record<string, unknown> }[] }])[0]
+      .steps
+    expect(sent.find((one) => one.plugin === 'curve.crop')?.options.start).toBe('@proof_strain')
+  })
+
+  it('앞에 그 값을 내는 단계가 없으면 후보에 안 든다', async () => {
+    const user = userEvent.setup()
+    show()
+    await clickStep(user, '공칭 응력-변형률')
+    await clickStep(user, '구간 자르기')
+    await clickStep(user, '구간 자르기')
+    await screen.findByLabelText('시작')
+    expect(screen.queryByRole('button', { name: /자동 연결/ })).toBeNull()
+  })
+})
+
+/**
+ * 열이 단위를 정하는 칸(`unit_from`) — **배지가 적은 단위로 받고 그 단위에서 SI 로 보낸다**(2026-10-04).
+ *
+ * 구간 자르기의 시작 · 끝은 칸에 단위가 없고 기준 열을 따른다. 전에는 배지만 열의 표시
+ * 단위(mm · °C)를 적고 환산은 칸의 단위(없음)로 해서, 10 mm 가 10 m 로, 25 °C 가 25 K 로 나갔다.
+ */
+describe('열이 단위를 정하는 칸', () => {
+  const crop = (x: string) =>
+    [
+      {
+        id: 'curve.crop',
+        label: '구간 자르기',
+        version: '1',
+        applies_to: ['flexural'],
+        params: [
+          column('x', '기준 열', x),
+          { ...number('start', '시작'), unit: null, unit_from: 'x' },
+          // 저장된 값(SI)이 표시 단위로 되돌아 보이는지 — 기본값으로 깔아 둔다.
+          { ...number('end', '끝'), unit: null, unit_from: 'x', default: x === 'temperature' ? 373.15 : 0.002 },
+        ],
+        makes_columns: [],
+        makes_values: [],
+        order: 40,
+      },
+    ] as unknown as ProcessingStep[]
+
+  function showWith() {
+    return render(
+      <RightPanelProvider>
+        <RightPanelHost />
+        <ProcessingPanel
+          testRunId="run-1"
+          testTypeKey="shear"
+          curveKey="curve-1"
+          sourceColumns={['displacement', 'force', 'temperature']}
+          sourceChannels={[
+            { key: 'displacement', label: '변위', si_unit: 'm' },
+            { key: 'force', label: '하중', si_unit: 'N' },
+            { key: 'temperature', label: '온도', si_unit: 'K' },
+          ]}
+        />
+      </RightPanelProvider>
+    )
+  }
+
+  beforeEach(() => {
+    recipes.mockResolvedValue([])
+    dimensions.mockResolvedValue({ items: [] })
+    inputs.mockResolvedValue([])
+    preview.mockReset()
+    preview.mockResolvedValue(EMPTY_PREVIEW)
+  })
+
+  const sentCrop = () =>
+    (preview.mock.calls.at(-1) as [{ steps: { plugin: string; options: Record<string, unknown> }[] }])[0].steps.find(
+      (one) => one.plugin === 'curve.crop'
+    )?.options
+
+  it('변위 열이면 mm 로 받아 m 로 보낸다', async () => {
+    steps.mockResolvedValue(crop('displacement'))
+    const user = userEvent.setup()
+    showWith()
+    await clickStep(user, '구간 자르기')
+    await clickStep(user, '구간 자르기')
+
+    const start = await screen.findByLabelText('시작')
+    expect(start.closest('div.grid')).toHaveTextContent('(mm)')
+    // 저장된 0.002 m 는 2 mm 로 보인다.
+    expect(screen.getByLabelText('끝')).toHaveValue('2')
+
+    await user.type(start, '10')
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    expect(sentCrop()?.start).toBeCloseTo(0.01)
+    expect(sentCrop()?.end).toBeCloseTo(0.002)
+  })
+
+  it('온도 열이면 °C 로 받아 K 로 보낸다 — 나누기만 하면 원점이 틀린다', async () => {
+    steps.mockResolvedValue(crop('temperature'))
+    const user = userEvent.setup()
+    showWith()
+    await clickStep(user, '구간 자르기')
+    await clickStep(user, '구간 자르기')
+
+    const start = await screen.findByLabelText('시작')
+    expect(start.closest('div.grid')).toHaveTextContent('(°C)')
+    expect(screen.getByLabelText('끝')).toHaveValue('100')
+
+    await user.type(start, '25')
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    expect(sentCrop()?.start).toBeCloseTo(298.15)
+  })
+})
+
+describe('시편 규격이 처리 방법을 정한다 (2026-10-16)', () => {
+  const choice = (name: string, label: string, labels: Record<string, string>, dflt: string) => ({
+    name,
+    label,
+    type: 'choice',
+    default: dflt,
+    choices: Object.keys(labels),
+    choice_labels: labels,
+    unit: null,
+    dimension: null,
+    help: null,
+    required: false,
+    role: null,
+    when: {},
+  })
+
+  const FLEX = [
+    {
+      id: 'flexural.engineering',
+      label: '굽힘 응력-변형률',
+      version: '1',
+      applies_to: ['flexural'],
+      params: [
+        { ...number('support_span', '지지 스팬 L'), default: '@specimen_span' },
+        { ...number('load_span', '하중 스팬 Lᵢ (4점)'), default: '@?specimen_load_span' },
+        { ...number('width', '폭 b'), default: '@specimen_width' },
+        { ...number('thickness', '두께 h'), default: '@specimen_thickness' },
+        column('force', '하중 열', 'force'),
+      ],
+      makes_columns: [made('flexural_strain', '굽힘 변형률'), made('flexural_stress', '굽힘 응력', 'Pa')],
+      makes_values: [],
+      order: 10,
+    },
+    {
+      id: 'flexural.modulus',
+      label: '굽힘 탄성률 (등가 E)',
+      version: '1',
+      applies_to: ['flexural'],
+      params: [
+        choice('method', '방법', { chord: '현 (두 변형률 사이)', tangent: '접선 (가장 가파른 처음 직선)' }, 'chord'),
+        column('strain', '변형률 열', 'flexural_strain'),
+        column('stress', '응력 열', 'flexural_stress'),
+      ],
+      makes_columns: [],
+      makes_values: [made('flexural_modulus', '굽힘 탄성률(등가 E)', 'Pa')],
+      order: 20,
+    },
+    {
+      id: 'flexural.strength',
+      label: '굽힘 강도',
+      version: '1',
+      applies_to: ['flexural'],
+      params: [column('strain', '변형률 열', 'flexural_strain'), column('stress', '응력 열', 'flexural_stress')],
+      makes_columns: [],
+      makes_values: [made('flexural_strength', '굽힘 강도', 'Pa')],
+      order: 30,
+    },
+  ] as unknown as ProcessingStep[]
+
+  beforeEach(() => {
+    steps.mockResolvedValue(FLEX)
+    recipes.mockResolvedValue([])
+    dimensions.mockResolvedValue({ items: [] })
+    preview.mockReset()
+    standardDefaults.mockResolvedValue({ standard: null, steps: {} })
+  })
+
+  function showFlex() {
+    return render(
+      <RightPanelProvider>
+        <RightPanelHost />
+        <ProcessingPanel
+          testRunId="run-1"
+          testTypeKey="flexural"
+          curveKey="curve-1"
+          sourceColumns={['force', 'deflection']}
+          sourceChannels={[
+            { key: 'force', label: '하중', si_unit: 'N' },
+            { key: 'deflection', label: '처짐', si_unit: 'm' },
+          ]}
+        />
+      </RightPanelProvider>
+    )
+  }
+
+  const sent = (plugin: string) =>
+    (preview.mock.calls.at(-1) as [{ steps: { plugin: string; options: Record<string, unknown> }[] }])[0].steps.find(
+      (one) => one.plugin === plugin
+    )?.options
+
+  it('규격의 방법으로 채우고, 어느 규격 기준인지 말한다', async () => {
+    // D790 은 탄성률을 접선으로 잰다 — 기본(현)으로 돌면 몇 % 다른 값이 오류 없이 남는다.
+    standardDefaults.mockResolvedValue({
+      standard: 'ASTM D790 (플라스틱 3점 굽힘)',
+      steps: { 'flexural.modulus': { method: 'tangent' }, 'flexural.engineering': { load_span: null } },
+    })
+    const user = userEvent.setup()
+    showFlex()
+    const note = await screen.findByRole('note')
+    expect(note).toHaveTextContent('ASTM D790 (플라스틱 3점 굽힘)')
+    expect(note).toHaveTextContent('방법 = 접선 (가장 가파른 처음 직선)')
+    expect(note).toHaveTextContent('하중 스팬 Lᵢ (4점) = 비움')
+
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    expect(sent('flexural.modulus')?.method).toBe('tangent')
+    expect(sent('flexural.engineering')?.load_span).toBeNull()
+  })
+
+  it('규격이 없으면 기본 순서 그대로 — 하중 스팬은 있으면 쓴다', async () => {
+    const user = userEvent.setup()
+    showFlex()
+    await findStep('굽힘 응력-변형률')
+    await user.click(screen.getByRole('button', { name: /미리보기/ }))
+    await waitFor(() => expect(preview).toHaveBeenCalled())
+    expect(sent('flexural.modulus')?.method).toBe('chord')
+    expect(sent('flexural.engineering')?.load_span).toBe('@?specimen_load_span')
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
   })
 })

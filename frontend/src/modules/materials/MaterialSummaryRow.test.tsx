@@ -40,6 +40,8 @@ vi.mock('@/modules/materials/api', async () => {
 
 vi.mock('@/shared/auth/AuthContext', () => ({
   useAuth: () => ({ user: { is_system_admin: true, memberships: [] } }),
+  // 재료 상세가 선언 물성 승인 단추를 세울지 볼 때 쓴다(ADR 0049).
+  useMaybeAuth: () => ({ user: { is_system_admin: true, memberships: [] } }),
 }))
 
 const MATERIAL = {
@@ -49,8 +51,9 @@ const MATERIAL = {
   family: 'Metal',
   category: 'Steel',
   grade: 'SECC',
-  spec_thickness: 1.0,
-  spec_thickness_unit: 'mm',
+  // API 는 SI 다(2026-09-24) — 화면이 mm 로 바꿔 보인다.
+  spec_thickness: 0.001,
+  spec_thickness_unit: 'm',
   density: null,
   density_unit: 'kg/m3',
   poisson_ratio: null,
@@ -65,8 +68,8 @@ const MATERIAL = {
   updated_at: '2026-08-01T00:00:00Z',
 }
 
-function show(over: Record<string, number>) {
-  get.mockResolvedValue(MATERIAL)
+function show(over: Record<string, number>, material: Record<string, unknown> = MATERIAL) {
+  get.mockResolvedValue(material)
   samples.mockResolvedValue([])
   summary.mockResolvedValue({
     sample_count: 5,
@@ -105,5 +108,34 @@ describe('계층 요약', () => {
     show({ specimens_without_run: 0 })
     await screen.findByText('시료 5')
     expect(screen.queryByText(/시험 없는 시편/)).not.toBeInTheDocument()
+  })
+
+  it('SI 로 온 두께·밀도를 표시 단위로 적는다', async () => {
+    // API 는 밀도·두께를 SI 로 준다(2026-09-24) — mm · tonne/mm³ 로 바꾸는 것은 화면의 일이다.
+    // 0.001 m 나 7850 kg/m3 가 그대로 보이면 사람이 그 숫자를 다시 적어 넣는다.
+    show(
+      { sample_count: 0, specimen_count: 0, run_count: 0, specimens_without_run: 0 },
+      { ...MATERIAL, density: 7850, density_unit: 'kg/m3' }
+    )
+    expect(await screen.findByText('1 mm')).toBeInTheDocument()
+    expect(await screen.findByText('7.850e-9 tonne/mm³')).toBeInTheDocument()
+  })
+
+  it('밀도 · 푸아송비 옆에 근거를 적는다 — 없으면 「출처 모름」', async () => {
+    // VOC 50(2026-11-14) — 문헌에서 받아 온 값은 출처 · 문헌 등급을 든다. 근거 문서는 마우스를 대면.
+    show(
+      { sample_count: 0, specimen_count: 0, run_count: 0, specimens_without_run: 0 },
+      {
+        ...MATERIAL,
+        density: 1360,
+        poisson_ratio: 0.35,
+        column_sources: {
+          density: { source: 'estimate', reference: 'Plastics Handbook', catalog_tier: 4 },
+        },
+      }
+    )
+    const density = await screen.findByText('(추정 · 문헌 4등급)')
+    expect(density).toHaveAttribute('title', 'Plastics Handbook')
+    expect(screen.getByText('(출처 모름)')).toBeInTheDocument()
   })
 })

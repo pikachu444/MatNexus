@@ -47,19 +47,17 @@ class ProcessingRecipe(Base):
     바꿨다고 저장된 결과가 다시 계산되면 안 되고, 반대로 레시피를 고쳤다고
     예전 결과가 무엇으로 나왔는지 잊혀도 안 된다(CLAUDE.md 의 불변/가변 분리).
 
-    소유는 재료·형식 프로파일·시험 종류와 **같은 모델**이다(ADR 0004·0006) —
-    `owner_workspace_id IS NULL` 이면 전역. 부서마다 규격이 달라 탄성 구간을
-    다르게 잡는 일이 실제로 있고, 그 판단은 그 부서가 한다.
+    부서마다 규격이 달라 탄성 구간을 다르게 잡는 일이 실제로 있고, 그 판단은 그
+    부서가 한다. 그래서 **등록한 부서**(`owner_workspace_id`)를 적어 둔다 — 다만 그것은
+    권한이 아니다. 고치는 사람은 등록자 · 편집을 받은 부서 · 자료 관리자다(ADR 0035).
     """
 
     __tablename__ = "processing_recipes"
     __table_args__ = (
         Index(
-            "uq_processing_recipes_scope_key",
-            "owner_workspace_id",
+            "uq_processing_recipes_key",
             "key",
             unique=True,
-            postgresql_nulls_not_distinct=True,
             # **지운 행은 key 를 잡아 두지 않는다.** 재료에서 배운 것과 같다.
             postgresql_where=text("deleted_at IS NULL"),
         ),
@@ -72,11 +70,12 @@ class ProcessingRecipe(Base):
         PgUUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=True, index=True
     )
     key: Mapped[str] = mapped_column(String(80), index=True)
-    """**시험 종류와 달리 부서마다 같은 키를 쓸 수 있다.**
+    """**전사에서 하나다**(ADR 0035). 비워 두면 서버가 짓는다(`rcp_1a2b3c4d`).
 
-    시험 종류 키를 전사 유일로 둔 것은 두 부서가 같은 시험을 하면 하나를 같이
-    써야 하기 때문이었다. 레시피는 반대다 — 같은 인장이라도 부서마다 따르는
-    규격이 다르고, `tensile_standard` 라는 이름을 각자 쓰는 것이 자연스럽다."""
+    전에는 부서마다 같은 key 를 쓸 수 있었다 — 같은 인장이라도 부서마다 규격이
+    다르니 `tensile_standard` 를 각자 쓰라는 뜻이었다. 보기를 전원에게 열자 같은
+    key 가 둘 보였고 `/recipes/{key}` 가 아무거나 집었다. 부서마다 다른 규격은
+    이제 **이름(label)** 이 가른다."""
     label: Mapped[str] = mapped_column(String(120))
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -98,6 +97,15 @@ class ProcessingRecipe(Base):
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True
     )
+    """등록자 — 이 레시피를 고치는 첫째 사람(ADR 0035)."""
+    edit_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    """편집을 받은 부서(ADR 0035) — 등록자 말고 이 부서 사람도 고친다. 뜻은
+    `Material.edit_workspace_id` 와 같다. 등록 부서(`owner_workspace_id`)는 권한이 아니다."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -163,6 +171,21 @@ class ProcessingResult(Base):
     **즉석 처리를 막지 않는다.** 레시피로 만들기 전에 한 번 돌려 보는 것이 정상
     작업 흐름이고, 그것을 막으면 사람이 레시피를 함부로 만들어 목록이 쓰레기가 된다."""
     recipe_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    recipe_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    """**그 레시피 그대로 돌렸으면** 그때의 레시피 키(2026-10-03, 이슈 #2). 이름은 바뀌고
+    `recipe_id` 는 레시피를 지우면 끊기는데, 「이 결과가 어느 레시피로 나왔나」 는 키로 묻는다
+    — 전에는 결과가 키를 안 남겨 늘 빈 값이었다. 불러온 레시피의 단계를 고쳐서 저장했으면
+    비우고 이름에 「(단계 고침)」 을 붙인다(`routes._recipe_link`): 고친 단계를 그 레시피의
+    결과라고 적으면 「이 레시피로 낸 결과」 를 셀 때 섞인다."""
+    recipe_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    """**그 레시피의 몇 번째 판으로 돌렸나**(2026-11-14, VOC 45). `recipe_key` 와 같이 그
+    레시피 그대로 돌렸을 때만 적는다. 레시피는 고칠 때마다 판이 오르는데, 전에는 결과가 판을 안
+    남겨 「같은 레시피로 돌린 결과들」 을 견줄 때 중간에 레시피가 바뀌었는지 알 수 없었다. 옛
+    결과는 비어 있다(모름)."""
+    steps_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    """돌린 단계의 지문(sha256, 빈 옵션은 뺀다 — `routes._comparable`). 레시피를 지우거나
+    키를 다시 써도 「단계가 정말 같은가」 를 기계적으로 견줄 수 있다(VOC 45). 옛 결과는 비어
+    있다."""
     steps_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, default=list, server_default="[]"
     )
@@ -174,6 +197,23 @@ class ProcessingResult(Base):
         JSONB, default=list, server_default="[]"
     )
     """`[{key, label, value, si_unit}]`. 탄성계수·항복강도·인장강도."""
+    failures: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default="[]"
+    )
+    """실패한 단계 `[{index, plugin, label, message, stopped}]`.
+
+    **비어 있지 않으면 부분 결과다**(2026-10-22). 전에는 한 단계라도 실패하면 저장하지
+    않아, 일괄 처리에서 멀쩡히 나온 인장강도까지 잃었다(v1.285.0 보고). 나온 값은 맞지만
+    다 나오지는 않았다는 사실이 여기 남는다 — 화면 · 일괄 채택이 이것을 본다."""
+    warnings: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default="[]"
+    )
+    """사람이 확인할 것 `[{source, label, message}]` — `source` 는 `test`(시험 점검) ·
+    `step`(단계).
+
+    **채택할 때 확인을 받는다**(2026-11-14, VOC 53~58). 경고가 화면에만 뜨면 채택 · 카드에서
+    사라졌다. 처리한 그때의 시험 점검을 함께 적는다 — 결과는 불변이고 시험은 다시 읽힐 수
+    있다."""
 
     storage_path: Mapped[str] = mapped_column(String(500))
     row_count: Mapped[int] = mapped_column(Integer)

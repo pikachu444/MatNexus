@@ -14,14 +14,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
 
-from matcore import parsers, processing
+from matcore import parsers, processing, registry
 from matcore.parsers import zwick_tra
-from matcore.processing import Frame, ProcessingError, Step
+from matcore.processing import Frame, ProcessingError, Scalar, Step, StepResult
 
 TRA = Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra"
 
@@ -603,6 +603,28 @@ class Test탄성계수:
             )
 
 
+class Test값_이름_폭:
+    """값의 이름은 요약값 표의 칸에 들어가야 한다 — `SCALAR_KEY_MAX`."""
+
+    def test_요약값_칸을_넘는_이름의_값은_단계에서_막는다(self) -> None:
+        """저장 · 미리보기를 다 지나 채택에서 500 이던 것(이슈 #2) — 값을 낸 자리에서."""
+        plugin_id = "test.long_scalar_key"
+        long_key = "k" * (processing.SCALAR_KEY_MAX + 1)
+
+        def step(frame: Frame, options: dict[str, Any]) -> StepResult:
+            return StepResult(frame, scalars=(Scalar(long_key, "긴 이름", 1.0, "1"),))
+
+        registry.register(id=plugin_id, kind="processing", label="긴 이름")(step)
+        try:
+            with pytest.raises(
+                ProcessingError, match=f"{processing.SCALAR_KEY_MAX}자를"
+            ) as caught:
+                processing.apply([Step(plugin_id)], synthetic())
+            assert long_key in str(caught.value)
+        finally:
+            registry._REGISTRY.pop(plugin_id, None)
+
+
 class Test항복강도:
     def test_0_2퍼센트_오프셋이_아는_답을_준다(self) -> None:
         result = processing.apply(
@@ -654,6 +676,31 @@ class Test항복강도:
         with pytest.raises(ProcessingError, match="외삽해서 값을 만들지 않습니다"):
             processing.apply(
                 [Step("tensile.proof_stress", {"youngs_modulus": E_TRUE})], elastic_only
+            )
+
+    def test_응력_0_이하에서_만나면_항복이라고_하지_않는다(self) -> None:
+        """실측(이슈 #2, M06DPMMA): 시작부 음수 하중에서 오프셋 선과 처음 만나
+        Rp = -0.25 MPa 가 항복강도로 나갔다.
+
+        하중이 안 실린 채 변형률만 0.2% 를 넘긴 것은 처짐(토우)이지 소성이 아니다.
+        **다음 교점을 집지도 않는다** — 토우만큼 밀린 채 만나는 점이라 그럴듯한
+        숫자가 조용히 나온다.
+        """
+        modulus = 3e9  # PMMA 규모 — 오프셋 선이 원점에서 -6 MPa 라 음수 하중이 걸린다
+        slack = np.linspace(0.0, 0.0025, 30)
+        elastic = np.linspace(0.0026, 0.02, 60)
+        frame = Frame(
+            {
+                "strain_engineering": np.concatenate([slack, elastic]),
+                "stress_engineering": np.concatenate(
+                    [np.full_like(slack, -0.5e6), modulus * (elastic - 0.0025) - 0.5e6]
+                ),
+            },
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        with pytest.raises(ProcessingError, match="0 이하의 항복강도는 내지 않습니다"):
+            processing.apply(
+                [Step("tensile.proof_stress", {"youngs_modulus": modulus})], frame
             )
 
 
@@ -739,24 +786,86 @@ class Test토우보정:
         expected = E_TRUE * (YIELD_TRUE / (E_TRUE - HARDENING))
         assert scalar(result, "proof_stress") == pytest.approx(expected, rel=2e-3)
 
-    def test_보정_안_하면_뒤_단계가_멈춘다(self) -> None:
-        """**조용한 0.3% 오차가 시끄러운 정지로 바뀌었다.**
+    def test_보정_안_하면_항복강도는_실패로_남고_인장강도는_나온다(self) -> None:
+        """**조용한 0.3% 오차가 시끄러운 실패로 바뀌었다.**
 
         전에는 보정 없이도 항복강도가 나왔고 정답과 0.3% 밖에 안 달랐다(경화가
         평탄해서 교점이 항복 근처에 붙박인다). 그럴듯해서 아무도 안 봤다.
 
-        이제 탄성계수가 안 나오므로 `@youngs_modulus` 를 쓰는 뒤 단계가 멈춘다.
-        **값이 조금 틀린 것보다 멈추는 편이 낫다** — 멈추면 토우 보정을 넣게 된다.
+        이제 탄성계수가 안 나오므로 `@youngs_modulus` 를 쓰는 항복강도가 실패한다.
+        **그 실패가 인장강도까지 잃게 하지 않는다**(2026-10-22, v1.285.0 보고) — 항복강도는
+        값만 재는 단계라 건너뛰고, 뒤의 인장강도는 같은 곡선 위에서 그대로 잰다. 전에는
+        처리 전체가 멈춰 인장강도가 계산조차 안 됐다.
         """
-        with pytest.raises(ProcessingError) as caught:
-            processing.apply(
-                [
-                    Step("tensile.elastic_modulus", dict(ELASTIC_WINDOW)),
-                    Step("tensile.proof_stress", {"youngs_modulus": "@youngs_modulus"}),
-                ],
-                synthetic_with_toe(),
+        result = processing.apply(
+            [
+                Step("tensile.elastic_modulus", dict(ELASTIC_WINDOW)),
+                Step("tensile.proof_stress", {"youngs_modulus": "@youngs_modulus"}),
+                Step("tensile.strength", {}),
+            ],
+            synthetic_with_toe(),
+            keep_going=True,
+        )
+        keys = {item.key for item in result.scalars}
+        assert "proof_stress" not in keys and "youngs_modulus" not in keys
+        assert scalar(result, "tensile_strength") == pytest.approx(
+            float(np.max(synthetic().columns["stress_engineering"])), rel=1e-9
+        )
+        assert [(one.label, one.stopped) for one in result.failures] == [
+            ("오프셋 항복강도", False)
+        ]
+        # 왜 실패했는지 — 탄성계수 단계가 남긴 말까지 옮긴다.
+        assert "@youngs_modulus" in result.failures[0].message
+        assert "탄성계수를 내지 않았습니다" in result.failures[0].message
+
+    def test_할선_현은_직선_검사로_거르지_않고_경고만_한다(self) -> None:
+        """v1.285.0 보고: 할선 · 현에도 R² 0.98 이 걸려 27건 중 1건만 값이 나왔다.
+
+        두 점으로 정하는 값이라 그 선의 R² 는 「구간이 직선인가」 를 말하지 못한다(원점을
+        지나는
+        할선은 토우가 조금만 있어도 떨어진다). 값은 내고, 구간 점들의 직선다움을 경고로 남긴다.
+        회귀는 그대로 거른다."""
+        frame = synthetic_with_toe()
+        for method in ("chord", "secant"):
+            result = processing.apply(
+                [Step("tensile.elastic_modulus", {"method": method, **ELASTIC_WINDOW})], frame
             )
-        assert "@youngs_modulus" in str(caught.value)
+            assert scalar(result, "youngs_modulus") > 0, method
+            linearity = scalar(result, "elastic_r_squared")
+            assert 0.0 <= linearity < 0.98, method
+            assert any("직선이 아닙니다" in note for note in result.notes), method
+        regression = processing.apply(
+            [
+                Step(
+                    "tensile.elastic_modulus",
+                    {"method": "linear_regression", **ELASTIC_WINDOW},
+                )
+            ],
+            frame,
+        )
+        assert "youngs_modulus" not in {one.key for one in regression.scalars}
+
+    def test_할선_현도_점이_모자라면_거른다(self) -> None:
+        """점 수 검사는 그대로다 — 두 점을 지나는 선은 언제나 그럴듯하다."""
+        sparse = Frame(
+            {
+                "strain_engineering": np.array([0.0, 0.0005, 0.001, 0.0015, 0.01]),
+                "stress_engineering": np.array([0.0, 1e8, 2e8, 3e8, 4e8]),
+            },
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        for method in ("chord", "secant"):
+            result = processing.apply(
+                [
+                    Step(
+                        "tensile.elastic_modulus",
+                        {"method": method, "minimum_strain": 0.0004, "maximum_strain": 0.0016},
+                    )
+                ],
+                sparse,
+            )
+            assert "youngs_modulus" not in {one.key for one in result.scalars}, method
+            assert any("점밖에 없어" in note for note in result.notes), method
 
     def test_보정하고_나면_항복강도가_정답에_붙는다(self) -> None:
         """**재 보고 적는다.** 보정을 넣으면 그 뒤가 다 맞는다 — 위 시험이 「멈춘다」
@@ -859,6 +968,40 @@ class Test토우보정:
 
 #: 식 자체를 보는 시험은 항복에서 안 자른다 — 전 구간에서 식이 맞는지 본다.
 WHOLE = {"youngs_modulus": E_TRUE, "yield_policy": "line_crossing"}
+
+
+class Test진응력_이중_변환:
+    """**이미 진값인 열을 공칭 자리에 넣지 못한다**(2026-11-14, VOC 53).
+
+    장비가 계산한 진응력도 Pa 열이라 단위 검사를 지난다 — 응력 열로 고르면 σ(1+ε) 가 두 번
+    곱해져 그럴듯한 숫자로 카드까지 간다.
+    """
+
+    @pytest.mark.parametrize(
+        ("option", "column"),
+        [("stress", "true_stress"), ("strain", "true_strain"), ("stress", "stress_true")],
+    )
+    def test_진값_열은_거절한다(self, option: str, column: str) -> None:
+        base = synthetic()
+        source = "stress_engineering" if option == "stress" else "strain_engineering"
+        frame = Frame(
+            {**base.columns, column: base.columns[source]},
+            {**base.units, column: base.units[source]},
+        )
+        with pytest.raises(ProcessingError, match="이미 진"):
+            processing.apply([Step("tensile.true_plastic", {**WHOLE, option: column})], frame)
+
+    def test_공칭_열을_이름으로_골라도_된다(self) -> None:
+        # 평활한 공칭 열처럼 이름이 달라도 진값이 아니면 받는다.
+        base = synthetic()
+        frame = Frame(
+            {**base.columns, "stress_smoothed": base.columns["stress_engineering"]},
+            {**base.units, "stress_smoothed": "Pa"},
+        )
+        result = processing.apply(
+            [Step("tensile.true_plastic", {**WHOLE, "stress": "stress_smoothed"})], frame
+        )
+        assert "stress_true" in result.frame.columns
 
 
 class Test진응력:
@@ -974,6 +1117,39 @@ class Test네킹:
         result = processing.apply([Step("tensile.necking_candidate", {})], frame)
         assert result.frame.length() == before
         assert any("아무것도 자르지 않았습니다" in note for note in result.notes)
+
+
+class Test빠진_칸:
+    """응력 열의 빈 칸(NaN)이 최대점이 되지 않는다(2026-10-04).
+
+    `np.argmax` 는 NaN 을 최대로 친다 — 빈 칸 하나에 인장강도가 NaN 이었다.
+    """
+
+    @staticmethod
+    def holed() -> Frame:
+        frame = synthetic()
+        stress = frame.columns["stress_engineering"].copy()
+        stress[10] = np.nan
+        frame.columns["stress_engineering"] = stress
+        return frame
+
+    def test_인장강도는_빈_칸을_건너뛴다(self) -> None:
+        clean = scalar(
+            processing.apply([Step("tensile.strength", {})], synthetic()), "tensile_strength"
+        )
+        result = processing.apply([Step("tensile.strength", {})], self.holed())
+        assert scalar(result, "tensile_strength") == pytest.approx(clean)
+
+    def test_네킹_후보도_빈_칸을_건너뛴다(self) -> None:
+        result = processing.apply([Step("tensile.necking_candidate", {})], self.holed())
+        assert np.isfinite(scalar(result, "necking_candidate_stress"))
+        assert scalar(result, "necking_candidate_index") != 10
+
+    def test_모두_비면_이유를_말한다(self) -> None:
+        frame = synthetic()
+        frame.columns["stress_engineering"] = np.full(frame.length(), np.nan)
+        with pytest.raises(ProcessingError, match="모두 비어"):
+            processing.apply([Step("tensile.strength", {})], frame)
 
 
 class Test정렬:
@@ -1350,6 +1526,224 @@ class Test항복_강하_정리:
         assert plastic[0] == pytest.approx(278e6, rel=0.02)
 
 
+def noisy_resin(seed: int) -> Frame:
+    """수지 3000점 — 봉우리 58 MPa(변형률 0.045) 뒤 넥으로 48 까지, 잡음 σ 0.1 MPa.
+
+    VOC 58 의 곡선과 같은 꼴이다. 옛 판정(그 시점까지의 최댓값에 견준 문턱)은 탄성 구간 시작의
+    잡음에 걸려 seed 1 을 변형률 0.0023 · 4.75 MPa 에서 잘랐고, seed 4 · 5 는 첫 점이 음수라
+    빈 배열의 argmax 로 멈췄다(화면에서는 500).
+    """
+    strain = np.linspace(0.0, 0.3, 3000)
+    base = np.where(
+        strain <= 0.045,
+        58e6 * np.sin(strain / 0.045 * np.pi / 2),
+        48e6 + 10e6 * np.exp(-(strain - 0.045) / 0.02),
+    )
+    rng = np.random.default_rng(seed)
+    return Frame(
+        {
+            "strain_engineering": strain,
+            "stress_engineering": base + rng.normal(0, 0.1e6, 3000),
+        },
+        {"strain_engineering": "1", "stress_engineering": "Pa"},
+    )
+
+
+class Test잡음_속의_봉우리:
+    """**잡음 하강에 걸려 탄성 구간에서 자르지 않는다**(2026-11-14, VOC 58).
+
+    잘린 곡선에서 잰 인장강도는 실패 표시 없이 저장된다 — 조용히 틀리는 자리다.
+    """
+
+    @pytest.mark.parametrize("seed", [0, 1, 4, 5, 7])
+    def test_자르기는_참_봉우리에서_한다(self, seed: int) -> None:
+        result = _run(noisy_resin(seed), {"method": "cut"})
+        assert result.frame.columns["strain_engineering"][-1] == pytest.approx(
+            0.045, abs=0.003
+        )
+        assert result.frame.columns["stress_engineering"][-1] > 0.99 * 58e6
+
+    def test_곧_다시_넘는_하강은_봉우리로_치지_않는다(self) -> None:
+        # 문턱을 최댓값에 견주기만 해서는 봉우리 근처 평평한 곳의 잡음에 일찍 걸린다.
+        early = _run(noisy_resin(0), {"method": "keep", "persist_strain": 0.0})
+        assert scalar(early, "upper_yield_strength") < 0.99 * 58e6
+        result = _run(noisy_resin(0), {"method": "keep"})
+        assert scalar(result, "upper_yield_strength") == pytest.approx(58e6, rel=0.01)
+
+    def test_첫_점이_음수여도_멈추지_않는다(self) -> None:
+        frame = polymer_neck()
+        stress = frame.columns["stress_engineering"].copy()
+        stress[0] = -0.3e6  # 영점이 조금 어긋난 하중
+        frame = Frame({**frame.columns, "stress_engineering": stress}, dict(frame.units))
+        result = _run(frame, {"method": "cut"})
+        assert result.frame.columns["strain_engineering"][-1] == pytest.approx(0.05, abs=0.003)
+
+    def test_봉우리가_최대의_절반도_안_되면_자르지_않고_까닭을_말한다(self) -> None:
+        # 그립 미끄럼 — 30 MPa 에서 20 으로 떨어져 한동안 머문 뒤 300 MPa 까지 오른다.
+        strain = np.linspace(0.0, 0.10, 1001)
+        stress = np.where(
+            strain <= 0.001,
+            30e6 * strain / 0.001,
+            np.where(strain <= 0.005, 20e6, np.minimum(20e6 + 3e9 * (strain - 0.005), 300e6)),
+        )
+        frame = Frame(
+            {"strain_engineering": strain, "stress_engineering": stress},
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        with pytest.raises(ProcessingError, match="자르지 않았습니다"):
+            _run(frame, {"method": "cut"})
+        # 재기만 하면 그 하강을 그대로 보여 준다 — 사람이 보고 정한다.
+        kept = _run(frame, {"method": "keep"})
+        assert scalar(kept, "upper_yield_strength") == pytest.approx(30e6)
+
+    def test_작은_하강은_최대_응력에_견주어_본다(self) -> None:
+        # 5 MPa 에서 4 로 미끄러져 머문 뒤 300 MPa 까지 — 그 시점 최댓값(5)에 견주면 20 %
+        # 하강이라 「상항복강도 5 MPa」 가 값으로 나갔다. 최대 응력(300)에 견주면 0.33 % 로
+        # 문턱 아래다.
+        strain = np.linspace(0.0, 0.10, 1001)
+        stress = np.where(
+            strain <= 0.001,
+            5e6 * strain / 0.001,
+            np.where(strain <= 0.005, 4e6, np.minimum(4e6 + 3e9 * (strain - 0.005), 300e6)),
+        )
+        frame = Frame(
+            {"strain_engineering": strain, "stress_engineering": stress},
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        result = _run(frame, {"method": "keep"})
+        assert not any(item.key == "upper_yield_strength" for item in result.scalars)
+
+    def test_잡음_연강도_항복점_현상은_그대로_잡는다(self) -> None:
+        frame = mild_steel()
+        rng = np.random.default_rng(3)
+        stress = frame.columns["stress_engineering"] + rng.normal(0, 1e6, frame.length())
+        frame = Frame({**frame.columns, "stress_engineering": stress}, dict(frame.units))
+        result = _run(frame, {"method": "keep"})
+        assert scalar(result, "upper_yield_strength") == pytest.approx(320e6, rel=0.01)
+        assert scalar(result, "luders_strain") == pytest.approx(0.045, abs=0.003)
+
+    def test_포락선은_다시_넘는_잡음도_편다(self) -> None:
+        # 포락선 · 단조 회귀는 잡음성 요철을 고치는 방법이다 — 봉우리 판정과 따로 간다.
+        frame = noisy_resin(0)
+        cut = frame.select(np.arange(400))  # 변형률 0.04 — 봉우리 앞까지만, 진짜 하강이 없다
+        result = _run(cut, {"method": "envelope", "threshold": 0.001})
+        assert np.all(np.diff(result.frame.columns["stress_engineering"]) >= 0)
+        assert scalar(result, "yield_drop_points") > 0
+        assert not any(item.key == "upper_yield_strength" for item in result.scalars)
+        assert any("잡음으로 보고" in note for note in result.notes)
+
+
+def broken() -> Frame:
+    """`synthetic()` 에 파단 뒤 기록을 붙인 것 — **기록 순서 그대로**(정렬 전).
+
+    파단 뒤 신율계가 0.095 까지 되튀고(최대하중 점 0.10 보다 작다), 장비는 응력 0 으로 0.5 까지
+    더 적는다 — 개발 DB 데모 곡선이 응력 0 으로 변형률 10.5 까지 적혀 있었다.
+    """
+    base = synthetic()
+    after_strain = np.concatenate([np.linspace(0.099, 0.095, 5), np.linspace(0.2, 0.5, 20)])
+    after_stress = np.concatenate([np.linspace(20e6, 2e6, 5), np.zeros(20)])
+    return Frame(
+        {
+            "strain_engineering": np.concatenate(
+                [base.columns["strain_engineering"], after_strain]
+            ),
+            "stress_engineering": np.concatenate(
+                [base.columns["stress_engineering"], after_stress]
+            ),
+        },
+        dict(base.units),
+    )
+
+
+class Test파단_뒤_자르기:
+    """**정렬하면 기록 순서를 잃는다** — 파단 뒤를 그 전에 자른다(2026-11-14, VOC 57)."""
+
+    SORT = Step("curve.sort_unique", {"x": "strain_engineering", "duplicate_policy": "mean"})
+
+    def test_정렬_전에_자르면_되튄_점이_곡선_안에_안_낀다(self) -> None:
+        kept = processing.apply([Step("tensile.break_cut", {}), self.SORT], broken())
+        assert kept.frame.length() == synthetic().length()
+        assert np.all(np.diff(kept.frame.columns["stress_engineering"]) >= 0)
+        assert any("정렬하면 곡선 안쪽에 끼어들" in note for note in kept.notes)
+        # 안 자르면 응력 2~20 MPa 인 점이 0.095~0.099 에 끼어든다 — 그 하강을 단조 보정이
+        # 덮는다.
+        mixed = processing.apply([self.SORT], broken()).frame.columns["stress_engineering"]
+        assert np.min(np.diff(mixed)) < -300e6
+
+    def test_관측_최대_변형률이_파단_뒤_기록이_아니다(self) -> None:
+        steps = [self.SORT, Step("tensile.strength", {})]
+        assert scalar(processing.apply(steps, broken()), "elongation_observed") == 0.5
+        cut = processing.apply([Step("tensile.break_cut", {}), *steps], broken())
+        assert scalar(cut, "elongation_observed") == pytest.approx(0.10)
+
+    def test_파단이_없으면_그대로_둔다(self) -> None:
+        result = processing.apply([Step("tensile.break_cut", {})], synthetic())
+        assert result.frame.length() == synthetic().length()
+        assert any("그대로 둡니다" in note for note in result.notes)
+
+
+def _with_dip(depth: float, width: float) -> Frame:
+    """`synthetic()` 의 변형률 0.05 에서 `depth`(인장강도 비율)만큼 내려가 `width` 동안
+    머문다."""
+    base = synthetic()
+    strain = base.columns["strain_engineering"]
+    stress = base.columns["stress_engineering"].copy()
+    uts = float(np.max(stress))
+    inside = (strain > 0.05) & (strain < 0.05 + width)
+    stress[inside] = float(np.interp(0.05, strain, stress)) - depth * uts
+    return Frame({**base.columns, "stress_engineering": stress}, dict(base.units))
+
+
+class Test최대_응력_앞_하강_경고:
+    """**단조 보정이 덮기 전에, 정렬 직후 곡선에서 잰다**(2026-11-14, VOC 57).
+
+    경고는 노트와 따로 결과에 남는다 — 채택할 때 확인을 받고 카드 근거에 실린다.
+    """
+
+    def _warnings(self, frame: Frame) -> tuple[str, ...]:
+        return processing.apply([Step("tensile.strength", {})], frame).warnings
+
+    def test_항복점_현상을_말한다(self) -> None:
+        (warning,) = self._warnings(mild_steel())
+        assert "상 · 하항복 차이" in warning
+        assert "항복 강하 정리" in warning
+
+    def test_다시_오르지_않는_작은_하강도_말한다(self) -> None:
+        (warning,) = self._warnings(_with_dip(0.01, 0.01))
+        assert "다시 오르지 않고" in warning
+
+    def test_곧_다시_오르는_잡음은_조용하다(self) -> None:
+        # σ 1.5 MPa — 순간 하강이 인장강도의 1 % 를 넘어도 잡음이다.
+        assert self._warnings(noisy()) == ()
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_평평한_꼭대기의_잡음은_하강이_아니다(self, seed: int) -> None:
+        # 인장강도 근처가 평평하면 잡음 극값끼리의 차이가 0.002 안에 다시 넘지 못해 「다시
+        # 오르지 않는 하강」 처럼 보인다 — 잡음 σ 기준 없이는 10개 seed 전부 경고를 받았다(합성
+        # DP600).
+        strain = np.linspace(0.0, 0.12, 3000)
+        stress = np.minimum(E_TRUE * strain, 460e6 * (1 - np.exp(-(strain + 0.005) / 0.02)))
+        rng = np.random.default_rng(seed)
+        frame = Frame(
+            {
+                "strain_engineering": strain,
+                "stress_engineering": stress + rng.normal(0, 0.0012 * 460e6, len(strain)),
+            },
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        assert self._warnings(frame) == ()
+
+    def test_곧_다시_오르는_큰_요철은_말한다(self) -> None:
+        (warning,) = self._warnings(_with_dip(0.05, 0.001))
+        assert "잡음이 큽니다" in warning
+
+    def test_매끈한_곡선은_조용하다(self) -> None:
+        assert self._warnings(synthetic()) == ()
+
+    def test_최대_응력_뒤의_네킹은_하강이_아니다(self) -> None:
+        assert self._warnings(polymer_neck()) == ()
+
+
 def plateau() -> Frame:
     """항복 뒤 응력이 **그대로**인 곡선 — 내려가지는 않는데 접선계수가 0 이다."""
     strain = np.linspace(0.0, 0.10, 201)
@@ -1422,3 +1816,266 @@ class Test단조_증가_보정:
         fixed = result.frame.columns["stress_engineering"]
         assert np.all(np.diff(fixed) > 0)
         assert scalar(result, "yield_drop_points") > 0
+
+
+class Test앞이_잘리기_전:
+    """채택 화면이 탄성 구간을 그리려면 **앞을 버린 단계 바로 앞**의 곡선이 있어야 한다."""
+
+    STEPS: ClassVar[list[Step]] = [
+        Step("tensile.elastic_modulus", {"minimum_strain": 0.0, "maximum_strain": 0.0015}),
+        Step("tensile.proof_stress", {"youngs_modulus": "@youngs_modulus"}),
+        Step(
+            "tensile.true_plastic",
+            {"youngs_modulus": "@youngs_modulus", "proof_stress": "@proof_stress"},
+        ),
+    ]
+
+    def test_진소성_단계가_앞을_버리면_그_앞_단계를_고른다(self) -> None:
+        result = processing.apply(self.STEPS, synthetic())
+        stage = processing.front_intact_stage(
+            result.stages, "strain_engineering", "stress_engineering"
+        )
+        assert stage is not None and stage.plugin == "tensile.proof_stress"
+        # 그 곡선은 0 에서 시작하고, 결과는 항복점에서 시작한다.
+        assert stage.frame.columns["strain_engineering"][0] == 0.0
+        assert result.frame.columns["strain_engineering"][0] > 0.0
+
+    def test_앞을_안_버렸으면_마지막_단계다(self) -> None:
+        result = processing.apply(self.STEPS[:2], synthetic())
+        stage = processing.front_intact_stage(
+            result.stages, "strain_engineering", "stress_engineering"
+        )
+        assert stage is result.stages[-1]
+
+    def test_그_축이_없으면_None(self) -> None:
+        result = processing.apply(self.STEPS[:2], synthetic())
+        assert (
+            processing.front_intact_stage(result.stages, "strain_true", "stress_true") is None
+        )
+
+
+class Test실패한_단계:
+    """**값만 재는 단계가 실패해도 나머지는 돈다 — 곡선을 바꾸는 단계는 멈춘다**(2026-10-22).
+
+    v1.285.0 보고: 일괄 처리에서 한 단계가 걸리면 멀쩡히 나올 인장강도까지 저장되지 않았다.
+    """
+
+    #: 점이 하나도 없는 창 — 탄성계수 단계가 실패(예외)한다.
+    EMPTY: ClassVar[dict[str, float]] = {"minimum_strain": 0.5, "maximum_strain": 0.6}
+
+    def test_곡선을_바꾸는_단계가_실패하면_멈추고_여기까지를_든다(self) -> None:
+        with pytest.raises(ProcessingError) as caught:
+            processing.apply(
+                [
+                    Step("tensile.elastic_modulus", dict(ELASTIC_WINDOW)),
+                    Step("tensile.strength", {}),
+                    Step("tensile.true_plastic", {"youngs_modulus": "@youngs_modulus"}),
+                ],
+                synthetic_with_toe(),
+                keep_going=True,
+            )
+        done = caught.value.done
+        assert done is not None
+        assert [one.plugin for one in done.stages] == [
+            "tensile.elastic_modulus",
+            "tensile.strength",
+        ]
+        assert "tensile_strength" in {one.key for one in done.scalars}
+        assert [(one.plugin, one.stopped) for one in done.failures] == [
+            ("tensile.true_plastic", True)
+        ]
+
+    def test_실패한_단계의_값은_있으면_쓰는_참조로도_비우지_않는다(self) -> None:
+        """`@?` 의 「없음」 은 뜻이 있는 칸에 쓴다 — 실패로 못 낸 것을 「없음」 으로 읽으면
+        다른 식으로 조용히 계산된다."""
+        result = processing.apply(
+            [
+                Step("tensile.elastic_modulus", dict(self.EMPTY)),
+                Step("tensile.proof_stress", {"youngs_modulus": "@?youngs_modulus"}),
+            ],
+            synthetic(),
+            keep_going=True,
+        )
+        assert [one.plugin for one in result.failures] == [
+            "tensile.elastic_modulus",
+            "tensile.proof_stress",
+        ]
+        assert "실패해 그 값이 없습니다" in result.failures[1].message
+
+    def test_다시_재다_실패하면_앞의_값으로_뒤를_계산하지_않는다(self) -> None:
+        """방법을 바꿔 다시 재는 단계가 실패했는데 옛 값으로 항복강도를 내면 사람이 고른 방법과
+        다른 값이 된다."""
+        result = processing.apply(
+            [
+                Step(
+                    "tensile.elastic_modulus",
+                    {"minimum_strain": 0.0002, "maximum_strain": 0.0015},
+                ),
+                Step("tensile.elastic_modulus", dict(self.EMPTY)),
+                Step("tensile.proof_stress", {"youngs_modulus": "@youngs_modulus"}),
+            ],
+            synthetic(),
+            keep_going=True,
+        )
+        assert "proof_stress" not in {one.key for one in result.scalars}
+        assert result.failures[-1].plugin == "tensile.proof_stress"
+
+    def test_다_되면_실패가_없다(self) -> None:
+        result = processing.apply(
+            [
+                Step(
+                    "tensile.elastic_modulus",
+                    {"minimum_strain": 0.0002, "maximum_strain": 0.0015},
+                ),
+                Step("tensile.proof_stress", {"youngs_modulus": "@youngs_modulus"}),
+            ],
+            synthetic(),
+            keep_going=True,
+        )
+        assert result.failures == ()
+
+
+class Test예상_못_한_예외:
+    """VOC 44(2026-11-14) — 처리 오류가 아닌 예외(빈 칸의 `float(None)` 같은 것)는 서버 오류
+    500 으로 흘러, 일괄 처리면 요청 전체가 죽고 사유가 안 남았다. 이제 그 단계의 실패다."""
+
+    @staticmethod
+    def _boom(frame: Frame, options: dict[str, Any]) -> StepResult:
+        raise TypeError("float() argument must be a string or a real number, not 'NoneType'")
+
+    def test_값만_재는_단계면_그_단계만_실패하고_뒤는_돈다(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dataclasses
+
+        plugin = registry.get("tensile.strength")
+        monkeypatch.setitem(
+            registry._REGISTRY, plugin.id, dataclasses.replace(plugin, fn=self._boom)
+        )
+        strain = np.linspace(0, 0.02, 200)
+        frame = Frame(
+            {"strain_engineering": strain, "stress_engineering": 2e11 * strain},
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+        out = processing.apply(
+            [
+                Step("tensile.strength", {}),
+                Step(
+                    "tensile.elastic_modulus",
+                    {"method": "manual", "manual_modulus": 200e9},
+                ),
+            ],
+            frame,
+            keep_going=True,
+        )
+        assert [one.plugin for one in out.failures] == ["tensile.strength"]
+        assert "예상 못 한 오류" in out.failures[0].message
+        assert "TypeError" in out.failures[0].message
+        assert any(one.key == "youngs_modulus" for one in out.stages[-1].scalars)
+
+    def test_곡선을_바꾸는_단계면_처리_오류로_멈춘다(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dataclasses
+
+        plugin = registry.get("curve.sort_unique")
+        monkeypatch.setitem(
+            registry._REGISTRY, plugin.id, dataclasses.replace(plugin, fn=self._boom)
+        )
+        frame = Frame({"x": np.arange(5.0)}, {"x": "1"})
+        with pytest.raises(ProcessingError, match="예상 못 한 오류"):
+            processing.apply([Step("curve.sort_unique", {"x": "x"})], frame)
+
+
+class Test현과_할선은_끝점에_닿아야_한다:
+    """2026-11-15 전반 점검 — `np.interp` 는 잰 범위 밖을 끝점 값으로 채운다. 분모는 요청한
+    구간 폭 그대로라 0.2 % 에서 끝난 70 GPa 직선이 현 0.05~0.25 % 에서 52.5 GPa 로 나왔다."""
+
+    @staticmethod
+    def _line(start: float, end: float) -> Frame:
+        strain = np.linspace(start, end, 60)
+        return Frame(
+            {"strain_engineering": strain, "stress_engineering": 70e9 * strain},
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+
+    @staticmethod
+    def _step(method: str) -> Step:
+        return Step(
+            "tensile.elastic_modulus",
+            {"method": method, "minimum_strain": 0.0005, "maximum_strain": 0.0025},
+        )
+
+    @pytest.mark.parametrize("method", ["chord", "secant"])
+    def test_구간_끝_전에_끝난_곡선은_거절한다(self, method: str) -> None:
+        with pytest.raises(ProcessingError, match="끝점에 닿지"):
+            processing.apply([self._step(method)], self._line(0.0, 0.002))
+
+    def test_구간_시작_뒤에서_시작한_곡선은_현만_거절한다(self) -> None:
+        late = self._line(0.001, 0.005)
+        with pytest.raises(ProcessingError, match="끝점에 닿지"):
+            processing.apply([self._step("chord")], late)
+        secant = processing.apply([self._step("secant")], late)
+        assert scalar(secant, "youngs_modulus") == pytest.approx(70e9, rel=1e-6)
+
+    @pytest.mark.parametrize("method", ["chord", "secant", "linear_regression"])
+    def test_구간을_다_덮는_곡선은_그대로_잰다(self, method: str) -> None:
+        result = processing.apply([self._step(method)], self._line(0.0, 0.005))
+        assert scalar(result, "youngs_modulus") == pytest.approx(70e9, rel=1e-6)
+
+
+class Test인장_탄성계수의_직선성_경고:
+    """VOC 43(2026-11-17) — 굽힘 · 압축에 붙은 「구간이 믿을 만한가」 경고(`slopes.concerns`)가
+    인장에만 없었다. 회귀의 R² 0.98 거르기는 그대로 두고, 그것을 넘긴 값에 흔들림 · 휨을 말한다
+    (개발 DB 인장 73건 중 2건이 받았다 — 둘 다 기울기 ±5~6 % 흔들림)."""
+
+    WINDOW: ClassVar[dict[str, float]] = {"minimum_strain": 0.0005, "maximum_strain": 0.0025}
+
+    @staticmethod
+    def _frame(strain: np.ndarray, stress: np.ndarray) -> Frame:
+        return Frame(
+            {"strain_engineering": strain, "stress_engineering": stress},
+            {"strain_engineering": "1", "stress_engineering": "Pa"},
+        )
+
+    def _warned(self, frame: Frame, method: str) -> tuple[float | None, tuple[str, ...]]:
+        out = processing.apply(
+            [Step("tensile.elastic_modulus", {"method": method, **self.WINDOW})], frame
+        )
+        return scalar(out, "youngs_modulus"), out.stages[-1].warnings
+
+    @pytest.mark.parametrize("method", ["linear_regression", "chord", "secant"])
+    def test_곧은_곡선은_조용하다(self, method: str) -> None:
+        strain = np.linspace(0.0, 0.005, 200)
+        value, warned = self._warned(self._frame(strain, 70e9 * strain), method)
+        assert value == pytest.approx(70e9, rel=1e-6)
+        assert warned == ()
+
+    def test_점이_적고_흔들리면_값은_내고_말한다(self) -> None:
+        strain = np.linspace(0.0, 0.005, 26)
+        noise = 5e6 * (-1.0) ** np.arange(26)  # 구간 응력 폭(140 MPa)의 3.6 %
+        value, warned = self._warned(
+            self._frame(strain, 70e9 * strain + noise), "linear_regression"
+        )
+        assert value is not None, "R² 0.98 은 넘는다 — 거르지 않는다"
+        assert any(one.startswith("탄성계수:") and "흔들립니다" in one for one in warned), (
+            warned
+        )
+
+    def test_구간이_휘면_말한다(self) -> None:
+        strain = np.linspace(0.0, 0.005, 400)
+        value, warned = self._warned(
+            self._frame(strain, 70e9 * strain * (1 - 83 * strain)), "linear_regression"
+        )
+        assert value is not None
+        assert any("휘었습니다" in one for one in warned), warned
+
+    def test_할선과_직접_입력은_보지_않는다(self) -> None:
+        strain = np.linspace(0.0, 0.005, 400)
+        curved = self._frame(strain, 70e9 * strain * (1 - 83 * strain))
+        assert self._warned(curved, "secant")[1] == ()
+        out = processing.apply(
+            [Step("tensile.elastic_modulus", {"method": "manual", "manual_modulus": 70e9})],
+            curved,
+        )
+        assert out.stages[-1].warnings == ()

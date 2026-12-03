@@ -34,7 +34,14 @@ import {
 import { DistributionPanel } from '@/modules/statistics/DistributionPanel'
 import { statisticsApi } from '@/modules/statistics/api'
 import type { ScalarStats, StatisticsGroup } from '@/modules/statistics/api'
+import {
+  groupKey,
+  hasTemperatureSiblings,
+  temperatureSuffix,
+  temperatureText,
+} from '@/modules/statistics/temperature'
 import { CurveChart } from '@/modules/tests/CurveChart'
+import { DeclaredGrade } from '@/shared/components/DeclaredGrade'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -49,7 +56,14 @@ import {
 import type { components } from '@/shared/api/schema'
 import { cn } from '@/shared/lib/utils'
 import { useResource } from '@/shared/hooks/useResource'
-import { axisLabel, formatScalar, significant, toDisplay } from '@/shared/units'
+import {
+  axisLabel,
+  formatCondition,
+  formatScalar,
+  formatSpan,
+  significant,
+  toDisplay,
+} from '@/shared/units'
 
 /** 이 이상이면 흩어짐이 크다고 눈에 띄게 한다. **버리거나 고치지는 않는다.** */
 const NOTABLE_CV = 0.05
@@ -137,7 +151,12 @@ export function PropertiesPanel({
   header,
   notice,
 }: Props) {
-  const stats = useResource(() => statisticsApi.forMaterial(materialId), [materialId])
+  /** **같은 지문은 하나로** — 같은 측정이 두 번 들어간 시험을 한 번만 센다(VOC 54). 기본은 다 센다. */
+  const [unique, setUnique] = useState(false)
+  const stats = useResource(
+    () => statisticsApi.forMaterial(materialId, undefined, unique),
+    [materialId, unique]
+  )
   const [error, setError] = useState<Error | null>(null)
   const [saved, setSaved] = useState<string | null>(null)
   const groups = stats.data?.groups ?? []
@@ -162,7 +181,8 @@ export function PropertiesPanel({
    * 통계가 늦게 온 묶음이 그 판정을 못 받아 늘 접힌 채로 뜬다.
    */
   const [toggled, setToggled] = useState<Record<string, boolean>>({})
-  const keyOf = (one: StatisticsGroup) => `${one.test_type_key}-${one.orientation}`
+  // **온도까지 넣는다**(2026-11-15) — 같은 종류 · 방향에 온도 묶음이 둘이면 펼침 상태가 섞인다.
+  const keyOf = (one: StatisticsGroup) => groupKey(one)
   const isOpen = (one: StatisticsGroup) => toggled[keyOf(one)] ?? speaks(one)
   // 하나라도 펴져 있으면 접는 쪽이 다음 할 일이다.
   const anyOpen = shown.some(isOpen)
@@ -179,8 +199,11 @@ export function PropertiesPanel({
         material_id: materialId,
         test_type_key: group.test_type_key,
         orientation: group.orientation,
+        temperature_k: group.temperature_k ?? null,
       })
-      setSaved(`${group.test_type_label} · ${group.orientation}`)
+      setSaved(
+        `${group.test_type_label} · ${group.orientation}${temperatureSuffix(group.temperature_k)}`
+      )
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('남기지 못했습니다.'))
     }
@@ -244,6 +267,26 @@ export function PropertiesPanel({
           </div>
         )}
 
+      {/* **같은 측정이 두 번 셀 수 있으면 말하고 고르게 한다**(VOC 54) — 막지 않는다. */}
+      {(unique || groups.some((group) => (group.duplicate_count ?? 0) > 0)) && (
+        <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm">
+          <span>
+            값이 같은 곡선(같은 지문)을 채택한 시험이{' '}
+            {groups.reduce((sum, group) => sum + (group.duplicate_count ?? 0), 0)}건 있습니다 — 같은
+            측정이 두 번 셀 수 있습니다.
+          </span>
+          <Button
+            size="sm"
+            variant={unique ? 'secondary' : 'outline'}
+            className="ml-auto h-7 text-xs"
+            aria-pressed={unique}
+            onClick={() => setUnique(!unique)}
+          >
+            같은 지문은 하나로
+          </Button>
+        </div>
+      )}
+
       {/* **시험종류가 늘어도 화면이 안 길어진다.** 위 표가 값을 다 보이므로,
           아래 상세는 지금 보려는 종류의 것만 있으면 된다 — 종류가 다섯이면
           카드가 열 개 넘게 쌓이던 자리다. */}
@@ -305,9 +348,10 @@ export function PropertiesPanel({
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto pr-2">
         {shown.map((group) => (
           <GroupCard
-            key={`${group.test_type_key}-${group.orientation}`}
+            key={groupKey(group)}
             materialId={materialId}
             group={group}
+            siblings={hasTemperatureSiblings(group, groups)}
             onSave={() => save(group)}
             open={isOpen(group)}
             onToggle={() =>
@@ -364,7 +408,11 @@ function PropertySummary({
     stats: ScalarStats | null
     /** 통계가 아닌 값(묶음·선언)이면 적을 글자. */
     stated?: string
+    /** 그 값의 SI 숫자 — 「크게 다르다」 를 견줄 때 쓴다. 글자를 다시 읽지 않는다. */
+    si?: number
     kind: '통계' | '피팅' | '선언' | '문헌 묶음'
+    /** 적어 둔 값의 등급과 승인(ADR 0049) — 서버가 센 것. 선언 줄에만 있다. */
+    grade?: Pick<DeclaredProperty, 'quality_tier' | 'approval'>
   }
 
   const rows = new Map<string, Line[]>()
@@ -377,7 +425,13 @@ function PropertySummary({
   for (const group of groups) {
     for (const scalar of group.scalars) {
       push(scalar.label, {
-        where: [group.test_type_label, group.orientation].filter(Boolean).join(' · '),
+        where: [
+          group.test_type_label,
+          group.orientation,
+          group.temperature_k != null ? temperatureText(group.temperature_k) : null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
         stats: scalar,
         kind: '통계',
       })
@@ -395,8 +449,9 @@ function PropertySummary({
         stats: null,
         kind: '피팅',
         stated: produced?.si_unit
-          ? formatScalar(value, produced.si_unit, null)
+          ? formatScalar(value, produced.si_unit, null, produced.is_span ?? false)
           : String(significant(value)),
+        si: value,
       })
     }
   }
@@ -428,11 +483,22 @@ function PropertySummary({
   for (const row of declared) {
     const first = row.points?.[0]
     if (!first) continue
+    // **어느 조건의 값인지 붙인다** — 유전율 「3.8」 은 1 MHz 의 값인지 10 GHz 의 값인지에 따라
+    // 뜻이 다르다(2026-10-01). 점이 여럿이면 몇 점인지도 적는다 — 첫 점만 보이기 때문이다.
+    const at = formatCondition(first)
+    const more = row.points.length > 1 ? ` 외 ${row.points.length - 1}점` : ''
     push(row.item, {
       where: row.reference || row.source,
       stats: null,
       kind: '선언',
-      stated: `${significant(Number(first.value))} ${row.input_unit ?? row.scale ?? ''}`.trim(),
+      grade: row,
+      si: Number(first.value_si),
+      // 무차원(`1`)은 단위를 안 적는다 — 「3.8 1」 로 읽힌다.
+      stated: `${significant(Number(first.value))} ${
+        row.input_unit === '1' ? '' : (row.input_unit ?? row.scale ?? '')
+      }`
+        .trim()
+        .concat(at ? ` @ ${at}` : '', more),
     })
   }
 
@@ -490,6 +556,12 @@ function PropertySummary({
                     {line.stats ? <Spread row={line.stats} /> : null}
                     {line.stats ? '·' : ''}
                     {line.where}
+                    {line.grade ? (
+                      <DeclaredGrade
+                        tier={line.grade.quality_tier ?? 4}
+                        approval={line.grade.approval}
+                      />
+                    ) : null}
                     {line.kind === '선언' && onEditDeclared && (
                       <button
                         type="button"
@@ -537,7 +609,7 @@ function Spread({ row }: { row: ScalarStats }) {
   return (
     <>
       {row.sample_sd !== null
-        ? `± ${formatScalar(row.sample_sd, row.si_unit, row.dimension).split(' ')[0]} · `
+        ? `± ${formatSpan(row.sample_sd, row.si_unit, row.dimension).split(' ')[0]} · `
         : ''}
       n={row.count}
     </>
@@ -562,10 +634,16 @@ function speaks(group: StatisticsGroup): boolean {
   )
 }
 
-/** 한 항목의 값들이 서로 두 배 넘게 벌어지는가. */
-function apart(lines: { stats: ScalarStats | null; stated?: string }[]): boolean {
+/**
+ * 한 항목의 값들이 서로 두 배 넘게 벌어지는가. **SI 숫자끼리 견준다.**
+ *
+ * 전에는 통계 줄의 SI 평균(206e9 Pa)과 선언 줄의 입력 단위 숫자(GPa 의 210) · 피팅 줄의 표시
+ * 글자 첫 토막을 그대로 나눠, 같은 값이어도 비율이 1e9 라 늘 경고가 떴다(2026-11-15 전반
+ * 점검) — 늘 뜨는 경고는 진짜 두 배 차이를 가린다. SI 숫자가 없는 줄(문헌 묶음)은 뺀다.
+ */
+function apart(lines: { stats: ScalarStats | null; si?: number }[]): boolean {
   const values = lines
-    .map((one) => (one.stats ? one.stats.mean : Number(one.stated?.split(' ')[0])))
+    .map((one) => (one.stats ? one.stats.mean : (one.si ?? Number.NaN)))
     .filter((one) => Number.isFinite(one) && one !== 0)
   if (values.length < 2) return false
   return Math.max(...values) / Math.min(...values) >= 2
@@ -577,9 +655,12 @@ function GroupCard({
   onSave,
   open,
   onToggle,
+  siblings = false,
 }: {
   group: StatisticsGroup
   materialId: string
+  /** 같은 종류 · 방향에 **다른 온도의 묶음**이 있나 — 있으면 「온도 미기재」 도 머리에 선다. */
+  siblings?: boolean
   onSave: () => void
   /** **상태를 부모가 든다** — 「전체 접기」 가 그것을 한꺼번에 바꾼다. */
   open: boolean
@@ -611,10 +692,22 @@ function GroupCard({
         <h3 className="font-medium">{group.test_type_label}</h3>
         {/* **방향을 섞지 않는다.** 압연 방향에 따라 물성이 다르다. */}
         <Badge variant="secondary">{group.orientation}</Badge>
+        {/* **시험 온도도 묶음의 열쇠다**(2026-11-15). 온도를 적은 묶음은 늘 보이고, 미기재는 다른
+            온도의 묶음이 곁에 있을 때만 — 전부 미기재인 재료는 전과 같다. */}
+        {(group.temperature_k != null || siblings) && (
+          <Badge variant="outline" title="시험 조건의 온도 — 첫 값과 2 K 안의 시험을 한 묶음으로 봅니다.">
+            {temperatureText(group.temperature_k)}
+          </Badge>
+        )}
         <span className="text-muted-foreground text-sm">채택 {group.sample_count}건</span>
         {group.skipped_unadopted > 0 && (
           <Badge variant="outline" className="text-xs">
             미채택 {group.skipped_unadopted}
+          </Badge>
+        )}
+        {(group.duplicate_count ?? 0) > 0 && (
+          <Badge variant="outline" className="border-amber-500/50 text-xs text-amber-700">
+            {group.unique ? '같은 지문 뺌' : '같은 지문'} {group.duplicate_count}
           </Badge>
         )}
         {/* **접혀 있어도 할 말이 있다는 것은 보여야 한다.** */}
@@ -695,6 +788,7 @@ function GroupCard({
             materialId={materialId}
             testTypeKey={group.test_type_key}
             orientation={group.orientation}
+            temperatureK={group.temperature_k ?? null}
           />
         )}
         </div>
@@ -721,7 +815,12 @@ function ScalarRow({ row }: { row: ScalarStats }) {
       <TableCell className="text-right tabular-nums">
         {value(row.median)}
       </TableCell>
-      <TableCell className="text-right tabular-nums">{value(row.sample_sd)}</TableCell>
+      {/* 표준편차는 차이다 — 오프셋을 빼지 않는다(Tg 의 SD 2 K 가 -271 °C 로 섰다). */}
+      <TableCell className="text-right tabular-nums">
+        {row.sample_sd === null
+          ? '—'
+          : formatSpan(row.sample_sd, row.si_unit, row.dimension)}
+      </TableCell>
       <TableCell className="text-right tabular-nums">
         {row.coefficient_of_variation === null ? (
           '—'

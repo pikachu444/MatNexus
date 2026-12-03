@@ -10,7 +10,8 @@
  * 못 쓰는 표를 고르게 두거나, °C 를 K 자리에 그대로 보내는 것.
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { axisLabel } from '@/shared/units'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -23,6 +24,10 @@ const importMasterCurve = vi.fn()
 const points = vi.fn()
 const pronyFits = vi.fn()
 const setPrimary = vi.fn()
+const unsetPrimary = vi.fn()
+const removeMasterCurve = vi.fn()
+const removePronyFit = vi.fn()
+const createMasterCurve = vi.fn()
 
 /** 겹쳐 놓은 마스터커브 하나. 상세 화면(곡선·이동인자·Prony)을 그리게 한다. */
 const CURVE = {
@@ -59,6 +64,11 @@ vi.mock('@/modules/viscoelastic/api', async (importOriginal) => ({
     points: (...args: unknown[]) => points(...args),
     pronyFits: (...args: unknown[]) => pronyFits(...args),
     setPrimary: (...args: unknown[]) => setPrimary(...args),
+    unsetPrimary: (...args: unknown[]) => unsetPrimary(...args),
+    removeMasterCurve: (...args: unknown[]) => removeMasterCurve(...args),
+    removePronyFit: (...args: unknown[]) => removePronyFit(...args),
+    createMasterCurve: (...args: unknown[]) => createMasterCurve(...args),
+    modulusTables: () => Promise.resolve([]),
   },
 }))
 
@@ -106,6 +116,11 @@ describe('장비가 만든 마스터커브 가져오기', () => {
     importableCurves.mockResolvedValue([])
     show()
     await waitFor(() => expect(importableCurves).toHaveBeenCalled())
+    // **데이터가 화면에 닿은 뒤에 「없다」 를 본다**(2026-11-28 전반 점검) — 호출만 기다리면 응답이
+    // 늦는 머신에서 빈 화면을 보고 틀린 이유로 통과한다.
+    await act(async () => {
+      await importableCurves.mock.results[0]?.value
+    })
     expect(screen.queryByLabelText('장비가 만든 마스터커브')).toBeNull()
   })
 
@@ -184,7 +199,17 @@ describe('마스터커브 상세', () => {
     expect(await screen.findByText('이동인자')).toBeInTheDocument()
     expect(screen.getByText(/Prony 계수 적합/)).toBeInTheDocument()
     // 겹치기에 쓴 모델의 계수도 그대로 남는다.
-    expect(screen.getByText(/c1/)).toBeInTheDocument()
+    expect(screen.getByText(/C1 /)).toBeInTheDocument()
+  })
+
+  it('G′ 로 잰 곡선은 겹칠 스윕이 없어도 축이 G′ 다', async () => {
+    // 가져온 마스터커브만 있는 시험은 스윕 목록이 422 다 — 그것만 보면 G′ 곡선에 E′ 축 이름이
+    // 붙었다(2026-10-20 검토). 곡선이 든 판정을 먼저 본다.
+    sweeps.mockRejectedValue(new Error('겹칠 수 있는 온도 스윕이 1개뿐입니다.'))
+    masterCurves.mockResolvedValue([{ ...CURVE, modulus_basis: 'G' }])
+    show()
+    // 축 단위는 표에서(2026-11-28) — 그림만 Pa 였다.
+    expect(await screen.findByText(axisLabel('저장 전단 탄성률 G′', 'Pa'))).toBeInTheDocument()
   })
 })
 
@@ -223,5 +248,179 @@ describe('대표 마스터커브', () => {
     show()
     await screen.findAllByText('대표')
     expect(screen.queryByRole('button', { name: '고른 것을 대표로' })).toBeNull()
+  })
+})
+
+const FIT = {
+  id: 'fit-1',
+  master_curve_id: 'curve-1',
+  equilibrium_pa: 1e7,
+  instantaneous_pa: 1e9,
+  terms: [
+    { modulus_pa: 5e8, relaxation_time_s: 0.1 },
+    { modulus_pa: 4e8, relaxation_time_s: 10 },
+  ],
+  normalized_rmse: 0.02,
+  bic: -120,
+  at_bound: [],
+  candidates: [],
+  created_at: '2026-08-23T00:00:00Z',
+}
+
+describe('지우기와 대표 해제', () => {
+  // v1.285.0 보고: 마스터커브 · Prony 를 지우거나 대표에서 내릴 길이 없었다.
+  const OTHER = { ...CURVE, id: 'curve-2', reference_temperature_k: 303.15, is_primary: false }
+
+  it('곡선이 하나뿐이어도 대표를 해제할 수 있다', async () => {
+    masterCurves.mockResolvedValue([CURVE])
+    unsetPrimary.mockResolvedValue({ ...CURVE, is_primary: false })
+    show()
+    await userEvent.click(await screen.findByRole('button', { name: '대표 해제' }))
+    await waitFor(() => expect(unsetPrimary).toHaveBeenCalledWith(CURVE.id))
+  })
+
+  it('대표는 지우기를 잠그고, 대표가 아니면 확인 뒤 지운다', async () => {
+    masterCurves.mockResolvedValue([CURVE, OTHER])
+    removeMasterCurve.mockResolvedValue(undefined)
+    show()
+    expect(await screen.findByRole('button', { name: '이 마스터커브 지우기' })).toBeDisabled()
+
+    await userEvent.click(screen.getByRole('button', { name: /30/ }))
+    await userEvent.click(screen.getByRole('button', { name: '이 마스터커브 지우기' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('Prony 적합을 함께 지웁니다')
+    await userEvent.click(within(dialog).getByRole('button', { name: '삭제' }))
+    await waitFor(() => expect(removeMasterCurve).toHaveBeenCalledWith('curve-2'))
+  })
+
+  it('Prony 적합을 지운다 — 남는 적합이 있으면 그것이 쓰인다고 말한다', async () => {
+    masterCurves.mockResolvedValue([CURVE])
+    pronyFits.mockResolvedValue([FIT, { ...FIT, id: 'fit-old' }])
+    removePronyFit.mockResolvedValue(undefined)
+    show()
+    await userEvent.click(await screen.findByRole('button', { name: '이 적합 지우기' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('그 앞에 맞춘 적합이 쓰입니다')
+    await userEvent.click(within(dialog).getByRole('button', { name: '삭제' }))
+    await waitFor(() => expect(removePronyFit).toHaveBeenCalledWith(FIT.id))
+  })
+})
+
+describe('겹칠 곡선 고르기', () => {
+  // 2026-11-14(VOC 53): -40 °C 부터 오르는 램프가 중앙값 온도의 스윕으로 하나 더 겹쳐졌다. 램프는
+  // 기본으로 빼 두고, 사람이 고르면 넣는다 — 서버에 고른 곡선을 그대로 보낸다.
+  const sweep = (key: string, celsius: number, ramp = false) => ({
+    curve_key: key,
+    label: ramp ? '온도 램프' : `스윕 ${celsius}`,
+    temperature_k: celsius + 273.15,
+    point_count: 8,
+    minimum_frequency_hz: 0.1,
+    maximum_frequency_hz: 10,
+    temperature_spread_k: ramp ? 100 : 0.3,
+    is_ramp: ramp,
+  })
+
+  beforeEach(() => {
+    sweeps.mockResolvedValue({
+      items: [sweep('k1', -40), sweep('k2', -20), sweep('k3', 10, true)],
+      warnings: [],
+      modulus_basis: 'E',
+    })
+    createMasterCurve.mockResolvedValue(CURVE)
+  })
+
+  it('램프는 기본으로 빼고 고른 곡선만 보낸다', async () => {
+    const user = userEvent.setup()
+    show()
+    const picks = within(await screen.findByLabelText('겹칠 곡선'))
+    expect(picks.getByRole('button', { name: /온도 램프 \(램프\)/ })).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    )
+    await user.click(screen.getByRole('button', { name: '겹치기' }))
+    await waitFor(() => expect(createMasterCurve).toHaveBeenCalledTimes(1))
+    expect(createMasterCurve.mock.calls[0][1].curve_keys).toEqual(['k1', 'k2'])
+  })
+
+  it('사람이 고르면 램프도 넣는다', async () => {
+    const user = userEvent.setup()
+    show()
+    const picks = within(await screen.findByLabelText('겹칠 곡선'))
+    await user.click(picks.getByRole('button', { name: /온도 램프/ }))
+    await user.click(screen.getByRole('button', { name: '겹치기' }))
+    await waitFor(() => expect(createMasterCurve).toHaveBeenCalledTimes(1))
+    expect(createMasterCurve.mock.calls[0][1].curve_keys).toEqual(['k1', 'k2', 'k3'])
+  })
+})
+
+describe('장비 값 이동인자', () => {
+  // 2026-11-15 사용자 결정: 기준 온도를 뺀 모든 온도에 이동인자를 적어야 한다. 전에는 빈 칸이
+  // 0(안 민다)으로 나가 그 온도의 스윕이 기준 자리에 그대로 겹쳤고 오류가 없었다.
+  const sweep = (key: string, celsius: number) => ({
+    curve_key: key,
+    label: `스윕 ${celsius}`,
+    temperature_k: celsius + 273.15,
+    point_count: 8,
+    minimum_frequency_hz: 0.1,
+    maximum_frequency_hz: 10,
+    temperature_spread_k: 0.3,
+    is_ramp: false,
+  })
+
+  beforeEach(() => {
+    // 기준은 가장 높은 온도(20 °C)가 먼저 잡힌다 — -40 · -20 °C 두 칸을 적어야 한다.
+    sweeps.mockResolvedValue({
+      items: [sweep('k1', -40), sweep('k2', -20), sweep('k3', 20)],
+      warnings: [],
+      modulus_basis: 'E',
+    })
+    createMasterCurve.mockResolvedValue(CURVE)
+  })
+
+  async function manualMode() {
+    const user = userEvent.setup()
+    show()
+    await screen.findByLabelText('겹칠 곡선')
+    await user.click(screen.getByRole('button', { name: '장비 값' }))
+    const inputs = screen.getAllByLabelText(/log a_T$/)
+    return { user, inputs }
+  }
+
+  it('빈 칸이 있으면 보내지 않고 어느 온도인지 짚는다', async () => {
+    const { user, inputs } = await manualMode()
+    // 차례는 온도 오름차순 — -40 · -20 · 20(기준, 잠김).
+    expect(inputs).toHaveLength(3)
+    expect(inputs[2]).toBeDisabled()
+    await user.type(inputs[0], '3.1')
+    await user.click(screen.getByRole('button', { name: '겹치기' }))
+    expect(await screen.findByText(/이동인자를 적지 않은 온도가 있습니다/)).toBeInTheDocument()
+    const said = screen.getByText(/이동인자를 적지 않은 온도가 있습니다/).textContent ?? ''
+    expect(said).toContain('-20')
+    expect(said).not.toContain('-40')
+    expect(createMasterCurve).not.toHaveBeenCalled()
+  })
+
+  it('빈 칸과 숫자가 아닌 칸을 함께 말한다', async () => {
+    const { user, inputs } = await manualMode()
+    await user.type(inputs[0], '1,5')
+    await user.click(screen.getByRole('button', { name: '겹치기' }))
+    const said = (await screen.findByText(/이동인자가 숫자가 아닙니다/)).textContent ?? ''
+    expect(said).toContain('이동인자를 적지 않은 온도가 있습니다')
+    expect(createMasterCurve).not.toHaveBeenCalled()
+  })
+
+  it('모두 적으면 적은 값을 그대로 보내고 기준은 0 이다', async () => {
+    const { user, inputs } = await manualMode()
+    await user.type(inputs[0], '3.1')
+    await user.type(inputs[1], '-0.5')
+    await user.click(screen.getByRole('button', { name: '겹치기' }))
+    await waitFor(() => expect(createMasterCurve).toHaveBeenCalledTimes(1))
+    const sent = createMasterCurve.mock.calls[0][1]
+    expect(sent.method).toBe('manual')
+    expect(sent.manual_shifts).toEqual({
+      [String(-40 + 273.15)]: 3.1,
+      [String(-20 + 273.15)]: -0.5,
+      [String(20 + 273.15)]: 0,
+    })
   })
 })

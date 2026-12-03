@@ -145,6 +145,84 @@ describe('시편 치수', () => {
     expect(saveDimensions.mock.calls[0][1].gauge_length).toBeCloseTo(0.0498, 10)
   })
 
+  it('숫자로 못 읽는 치수가 있으면 아무것도 보내지 않고 그 칸을 댄다', async () => {
+    // 2026-11-28: 「12,4」 는 그 칸만 빠진 채 잰 치수를 통째로 갈아 끼워, 직경이 말없이 지워졌다.
+    const user = userEvent.setup()
+    show()
+    const diameter = await screen.findByLabelText<HTMLInputElement>(/직경/)
+    expect(diameter).toHaveValue('12.48')
+    await user.clear(diameter)
+    await user.type(diameter, '12,4')
+    await user.click(screen.getByRole('button', { name: '저장' }))
+
+    expect(await screen.findByText(/숫자로 읽지 못한 칸.*직경/)).toBeInTheDocument()
+    expect(saveDimensions).not.toHaveBeenCalled()
+    expect(updateSpecimen).not.toHaveBeenCalled()
+  })
+
+  it('단위가 의심되면 저장 뒤에도 창을 닫지 않고 그 경고를 비율 경고와 따로 보인다', async () => {
+    // 2026-11-14(VOC 41c) — 두께 30 µm 를 넣고 저장하면 창이 닫혀 경고를 못 봤고, 다시 열면
+    // 「규격 비율 위반 — 보고서에 적으라」 상자에 섞여 고칠 일로 안 읽혔다.
+    const saved = vi.fn()
+    saveDimensions.mockResolvedValue({
+      fields: [],
+      area: null,
+      warnings: [
+        {
+          condition: '두께 — 출처마다 자릿수가 다름(시편 0.03 mm · 규격 공칭 1 mm)',
+          actual: 33.33,
+          help: '단위를 확인하세요.',
+          kind: 'magnitude',
+        },
+      ],
+    })
+    const user = userEvent.setup()
+    render(<EditSpecimenDialog specimen={SPECIMEN} open onClose={() => {}} onSaved={saved} />)
+    await screen.findByLabelText(/직경/)
+    await user.click(screen.getByRole('button', { name: '저장' }))
+    expect(await screen.findByText(/단위를 확인하세요\. 같은 치수가/)).toBeInTheDocument()
+    expect(screen.getByText(/33\.3배/)).toBeInTheDocument()
+    expect(screen.queryByText(/규격이 요구하는 비율을 벗어났습니다/)).toBeNull()
+    expect(saved).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '닫기' }))
+    expect(saved).toHaveBeenCalled()
+  })
+
+  it('경고와 함께 저장한 뒤에는 저장한 것을 두고 「저장하면 …」 을 또 말하지 않는다', async () => {
+    // 2026-11-14 검토 — 창을 닫기 전까지 `specimen` 은 옛 값이라, 방향을 바꿔 저장해도
+    // 「저장하면 이름과 번호가 다시 매겨집니다」 가 남았다. 더 고친 뒤에도 「저장했습니다」 였다.
+    const saved = vi.fn()
+    saveDimensions.mockResolvedValue({
+      fields: [],
+      area: null,
+      warnings: [
+        {
+          condition: '두께 — 출처마다 자릿수가 다름(시편 0.001 mm · 재료 두께 1 mm)',
+          actual: 1000,
+          help: null,
+          kind: 'magnitude',
+        },
+      ],
+    })
+    const user = userEvent.setup()
+    render(<EditSpecimenDialog specimen={SPECIMEN} open onClose={() => {}} onSaved={saved} />)
+    await screen.findByLabelText(/직경/)
+    await user.click(screen.getByRole('button', { name: 'TD' }))
+    expect(screen.getByText(/이름과 번호가 다시 매겨집니다/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '저장' }))
+
+    expect(await screen.findByText(/저장했습니다 — 단위를 확인하세요/)).toBeInTheDocument()
+    expect(screen.getByText(/1000배/)).toBeInTheDocument()
+    expect(screen.queryByText(/e\+3/)).toBeNull()
+    expect(screen.queryByText(/이름과 번호가 다시 매겨집니다/)).toBeNull()
+
+    await user.type(screen.getByLabelText('메모'), '다시 잼')
+    expect(screen.getByText(/단위를 확인하세요/)).toBeInTheDocument()
+    expect(screen.queryByText(/저장했습니다/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: '닫기' }))
+    expect(saved).toHaveBeenCalled()
+  })
+
   it('단면적을 못 내면 이유를 말한다', async () => {
     // **처리 화면에서 만나면 어디를 채울지 모른 채 되돌아온다.**
     dimensions.mockResolvedValue({
@@ -227,5 +305,41 @@ describe('방향 변경', () => {
     await waitFor(() => expect(updateSpecimen).toHaveBeenCalled())
     const body = updateSpecimen.mock.calls[0][1] as Record<string, unknown>
     expect(body.orientation).toBe('TD')
+  })
+})
+
+/**
+ * 서버는 잰 치수를 **통째로 갈아 끼운다** — 읽지 못한 채 `{}` 를 보내면 잰 치수가 전부
+ * 지워졌다(2026-10-04). 치수를 못 읽었으면 치수는 안 보내고, 규격 · 메모 · 방향만 저장한다.
+ */
+describe('치수를 못 읽었을 때', () => {
+  function showSaving() {
+    const onSaved = vi.fn()
+    render(<EditSpecimenDialog specimen={SPECIMEN} open onClose={() => {}} onSaved={onSaved} />)
+    return onSaved
+  }
+
+  it('읽기에 실패하면 치수는 안 보낸다', async () => {
+    const user = userEvent.setup()
+    dimensions.mockRejectedValue(new Error('network'))
+    const onSaved = showSaving()
+    expect(await screen.findByText(/치수를 못 읽었습니다/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '저장' }))
+
+    // **저장이 끝난 뒤에 본다** — 치수는 규격 다음에 가므로, 규격만 보고 「안 갔다」 하면 이르다.
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(updateSpecimen).toHaveBeenCalled()
+    expect(saveDimensions).not.toHaveBeenCalled()
+  })
+
+  it('읽기 전에 저장해도 치수는 안 보낸다', async () => {
+    const user = userEvent.setup()
+    dimensions.mockReturnValue(new Promise(() => {})) // 영영 안 온다
+    const onSaved = showSaving()
+    expect(await screen.findByText(/치수를 읽는 중/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '저장' }))
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+    expect(saveDimensions).not.toHaveBeenCalled()
   })
 })

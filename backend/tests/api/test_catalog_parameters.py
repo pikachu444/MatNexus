@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -361,6 +362,48 @@ class Test한_이름_아래_여러_벌:
         assert all(one["variant"] for one in rows), rows
         assert all(one["duplicated"] == [] for one in rows)
 
+    def test_갈래를_차례로_받아도_앞의_벌이_덮이지_않는다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        aged: CatalogMaterial,
+    ) -> None:
+        """2026-11-15 전반 점검 — 저장 열쇠가 `set_id` 뿐이라 둘째 갈래가 첫 줄을 조용히 덮었고
+        (응답은 201), 어느 조건의 계수인지도 줄에 없었다."""
+        made = client.post(
+            "/api/materials",
+            json={"family": "Metal", "category": "Steel", "grade": "PVARIANT"},
+            headers=admin_headers,
+        )
+        material_id = made.json()["id"]
+
+        def adopt(variant: str) -> dict[str, Any]:
+            got = client.post(
+                f"/api/materials/{material_id}/parameter-sets",
+                json={
+                    "property_key": SPLIT_KEY,
+                    "catalog_material_id": str(aged.id),
+                    "set_id": "one_paper",
+                    "variant": variant,
+                },
+                headers=admin_headers,
+            )
+            assert got.status_code == 201, got.text
+            return dict(got.json())
+
+        first = adopt("aging_hours=10.0")
+        second = adopt("aging_hours=100.0")
+        assert first["id"] != second["id"]
+        assert first["source_ref"] == "one_paper[aging_hours=10.0]"
+        listed = client.get(
+            f"/api/materials/{material_id}/parameter-sets", headers=admin_headers
+        ).json()
+        mine = {one["source_ref"]: one["terms"] for one in listed}
+        assert set(mine) == {"one_paper[aging_hours=10.0]", "one_paper[aging_hours=100.0]"}
+        assert mine["one_paper[aging_hours=10.0]"] != mine["one_paper[aging_hours=100.0]"]
+        # 같은 갈래를 다시 받으면 갱신이다 — 줄이 늘지 않는다.
+        assert adopt("aging_hours=10.0")["id"] == first["id"]
+
     def test_채택은_갈린_벌_하나를_집는다(
         self,
         client: TestClient,
@@ -467,4 +510,188 @@ class Test소수의_변수값:
         # 스칼라 여덟만 — 변수 달린 둘(215 GPa)은 범위 안이어도 안 섞인다.
         assert body["total"] == 8, body["hits"]
         assert all(abs(one["value"] - 215.0) > 1e-6 for one in body["hits"])
+        parameters.forget()
+
+
+class Test변수_값은_대표가_아니다:
+    """비교 · Ashby 의 「그 물성의 값」 자리에 식의 변수 값이 서지 않는다(2026-10-04).
+
+    개발 DB 14곳에서 영률 대표가 Prony 의 E0(유리 상태, MPa)였다.
+    """
+
+    def test_비교는_등급이_나빠도_스칼라를_세운다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        parameters.forget()
+        key = "mechanical.test_youngs_rep"
+        db.add(
+            CatalogDefinition(
+                mt_id=990501,
+                key=key,
+                name="시험용 영률(대표)",
+                domain="mechanical",
+                si_unit="Pa",
+                value_type="number",
+            )
+        )
+        epoxy = CatalogMaterial(mt_id=990502, name="시험용 에폭시", category="polymer")
+        other = CatalogMaterial(mt_id=990503, name="시험용 비교 상대", category="polymer")
+        db.add_all([epoxy, other])
+        db.flush()
+        db.add_all(
+            [
+                CatalogValue(
+                    mt_id=990601,
+                    material_id=epoxy.id,
+                    property_key=key,
+                    value_num=3.0e9,
+                    unit="Pa",
+                    quality_tier=3,
+                    conditions={},
+                ),
+                # 등급은 더 좋지만 「영률」 이 아니라 「Prony 의 E0」 다 — 숫자도 MPa 다.
+                CatalogValue(
+                    mt_id=990602,
+                    material_id=epoxy.id,
+                    property_key=key,
+                    value_num=32000.0,
+                    unit="Pa",
+                    quality_tier=1,
+                    conditions={"term": "E0 (glassy)", "unit_of_term": "MPa"},
+                ),
+                CatalogValue(
+                    mt_id=990603,
+                    material_id=other.id,
+                    property_key=key,
+                    value_num=2.5e9,
+                    unit="Pa",
+                    quality_tier=2,
+                    conditions={},
+                ),
+            ]
+        )
+        db.commit()
+        got = client.get(
+            f"/api/catalog/compare?ids={epoxy.id},{other.id}", headers=admin_headers
+        )
+        assert got.status_code == 200, got.text
+        row = next(one for one in got.json()["rows"] if one["property_key"] == key)
+        assert row["cells"][0]["value_num"] == 3.0e9
+        assert row["cells"][0]["n_candidates"] == 1, "변수 값은 그 칸의 후보가 아니다"
+        # 화면이 따로 가르지 않는다 — 받아 오기가 이 표지로 변수 값을 뺀다.
+        detail = client.get(f"/api/catalog/materials/{epoxy.id}", headers=admin_headers).json()
+        flags = {one["value_num"]: one["formula_term"] for one in detail["values"]}
+        assert flags == {3.0e9: False, 32000.0: True}
+        parameters.forget()
+
+    def test_구분으로_쓴_term_은_비교에_선다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """최고 사용온도의 `long` 은 식의 항이 아니라 구분이다 — 그 물성의 값이다(2026-10-04).
+
+        `term` 만으로 가르면 스칼라가 없는 재료(개발 DB 15곳)에서 비교 칸이 비었다.
+        """
+        parameters.forget()
+        key = "thermal.test_max_service"
+        db.add(
+            CatalogDefinition(
+                mt_id=990701,
+                key=key,
+                name="시험용 최고 사용온도",
+                domain="thermal",
+                si_unit="K",
+                value_type="number",
+            )
+        )
+        tape = CatalogMaterial(mt_id=990702, name="시험용 테이프", category="polymer")
+        other = CatalogMaterial(mt_id=990703, name="시험용 테이프 2", category="polymer")
+        db.add_all([tape, other])
+        db.flush()
+        db.add_all(
+            [
+                CatalogValue(
+                    mt_id=990801,
+                    material_id=tape.id,
+                    property_key=key,
+                    value_num=366.15,
+                    unit="K",
+                    quality_tier=2,
+                    conditions={"term": "long"},
+                ),
+                CatalogValue(
+                    mt_id=990802,
+                    material_id=other.id,
+                    property_key=key,
+                    value_num=394.15,
+                    unit="K",
+                    quality_tier=2,
+                    conditions={},
+                ),
+            ]
+        )
+        db.commit()
+        got = client.get(
+            f"/api/catalog/compare?ids={tape.id},{other.id}", headers=admin_headers
+        )
+        assert got.status_code == 200, got.text
+        row = next(one for one in got.json()["rows"] if one["property_key"] == key)
+        assert row["cells"][0]["value_num"] == 366.15
+        assert row["cells"][0]["n_candidates"] == 1
+        detail = client.get(f"/api/catalog/materials/{tape.id}", headers=admin_headers).json()
+        assert [one["formula_term"] for one in detail["values"]] == [False]
+        parameters.forget()
+
+    def test_구분으로_쓴_term_은_값_검색에도_걸린다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """대표값만 고치고 검색은 `term` 만 보고 빼서, short · long 값이 검색에서 계속 빠졌다.
+
+        개발 DB(2026-10-04): 최고 사용온도 48건 · 여기 상태 수명 57건. 구분 `term` 만 든 키를
+        「변수 묶음」 으로 세면 검색이 `term` 을 내라고 되묻는다 — 그것도 같은 규칙으로 센다.
+        """
+        parameters.forget()
+        key = "thermal.test_max_service_search"
+        db.add(
+            CatalogDefinition(
+                mt_id=990901,
+                key=key,
+                name="시험용 최고 사용온도(검색)",
+                domain="thermal",
+                si_unit="K",
+                value_type="number",
+            )
+        )
+        tape = CatalogMaterial(mt_id=990902, name="시험용 검색 테이프", category="polymer")
+        db.add(tape)
+        db.flush()
+        for at, (value, conditions) in enumerate(
+            (
+                (366.15, {"term": "long"}),
+                (423.15, {"term": "short"}),
+                # 식의 변수 — 한 벌의 표지가 함께 있다. 범위 안이어도 안 걸린다.
+                (400.0, {"term": "T_ref", "model": "wlf"}),
+            )
+        ):
+            db.add(
+                CatalogValue(
+                    mt_id=991000 + at,
+                    material_id=tape.id,
+                    property_key=key,
+                    value_num=value,
+                    unit="K",
+                    quality_tier=2,
+                    conditions=conditions,
+                )
+            )
+        db.commit()
+        parameters.forget()
+
+        assert not parameters.is_parameterized(db, key), "구분 term 은 변수가 아니다"
+        got = client.get(
+            "/api/catalog/properties/search",
+            params={"q": key, "unit": "K", "min": 350, "max": 450},
+            headers=admin_headers,
+        )
+        assert got.status_code == 200, got.text
+        assert sorted(one["value"] for one in got.json()["hits"]) == [366.15, 423.15]
         parameters.forget()

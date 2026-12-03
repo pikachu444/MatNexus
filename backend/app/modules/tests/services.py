@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import statistics
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,7 +27,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.modules.accounts.models import User
 from app.modules.guide.models import GuideAsset
-from app.modules.materials.models import Specimen
+from app.modules.materials.models import Sample, Specimen
 from app.modules.processing.models import ProcessingResult
 from app.modules.tests.models import (
     Curve,
@@ -46,6 +47,7 @@ from app.shared import (
     conditions,
     curvedata,
     filestore,
+    ingest,
     parse_hooks,
     permissions,
     specimen_size,
@@ -53,7 +55,7 @@ from app.shared import (
 )
 from app.shared.errors import AppError, NotFound
 from matcore import curves, parsers, readers, registry, units, viscoelastic
-from matcore.parsers import ParsedTest, ParseError
+from matcore.parsers import CURVE_LABEL_MAX, ParsedTest, ParseError, unique_key
 from matcore.readers import profile as profiles
 
 #: 기준정보를 거쳐 들어가는 칸(ADR 0010). 문자열을 그대로 박으면 'Zwick Z100' 과
@@ -186,11 +188,13 @@ def save_definition(
     conditions: list[dict[str, Any]],
     owner_workspace_id: uuid.UUID | None = None,
     actor: User | None = None,
+    registrant_id: uuid.UUID | None = None,
 ) -> TestType:
     """정의 한 벌을 저장한다. 없으면 만들고, 있으면 갈아 끼운다.
 
-    `owner_workspace_id` 는 **만들 때만** 쓴다. 소유를 옮기는 것(전역 승격)은
-    성격이 다른 결정이라 이 경로로 조용히 일어나면 안 된다.
+    `owner_workspace_id`(등록 부서)와 `registrant_id`(등록자)는 **만들 때만** 쓴다.
+    고칠 사람을 바꾸는 것은 「권한」 이 하는 일이라(`/ownership`) 이 경로로 조용히
+    일어나면 안 된다.
 
     `actor` 를 주면 **고칠 때만** 감사 기록을 남긴다. 만드는 것은 되돌릴 수 있고
     아직 아무것도 안 가리키지만, 고치는 것은 이미 저장된 곡선의 읽는 법을
@@ -233,7 +237,9 @@ def save_definition(
     _guard_channel_dictionary(db, test_type.id if test_type else None, channels)
 
     if test_type is None:
-        test_type = TestType(key=key, owner_workspace_id=owner_workspace_id)
+        test_type = TestType(
+            key=key, owner_workspace_id=owner_workspace_id, created_by_id=registrant_id
+        )
         db.add(test_type)
     else:
         _guard_locked_changes(db, test_type, channels, conditions)
@@ -353,26 +359,34 @@ def _guard_channel_dictionary(
     일이고, 그것을 막으면 문을 연 의미가 없다. 막는 것은 *같은 이름으로 다른
     것을 뜻하는* 경우뿐이다.
     """
+    # **정해진 순서로, 쓰는 종류를 전부 말한다**(2026-10-18). 전에는 순서 없이 처음 만난 하나만
+    # 적어서, `force` 를 인장 · 굽힘 · 압축이 함께 쓰게 되자 어느 이름이 나올지가 DB 의 읽는
+    # 순서에 달렸다 — CI 에서만 「인장」 대신 「굽힘시험」 이 나와 시험이 졌다. 사람도 한 곳만
+    # 들으면 나머지를 모른 채 그 종류만 고친다.
     query = select(TestChannel.key, TestChannel.si_unit, TestChannel.dimension, TestType.label)
     query = query.join(TestType, TestType.id == TestChannel.test_type_id)
     if test_type_id is not None:
         query = query.where(TestChannel.test_type_id != test_type_id)
+    query = query.order_by(TestType.sort_order, TestType.label)
 
-    known: dict[str, tuple[str, str, str]] = {}
+    known: dict[str, tuple[str, str]] = {}
+    owners: dict[str, list[str]] = {}
     for key, si_unit, dimension, owner_label in db.execute(query):
-        known.setdefault(key, (si_unit, dimension, owner_label))
+        known.setdefault(key, (si_unit, dimension))
+        owners.setdefault(key, []).append(owner_label)
 
     for item in channels:
         key = str(item["key"])
         existing = known.get(key)
         if existing is None:
             continue
-        si_unit, dimension, owner_label = existing
+        si_unit, dimension = existing
         if str(item.get("si_unit")) == si_unit and str(item.get("dimension")) == dimension:
             continue
+        names = " · ".join(f"'{one}'" for one in owners[key])
         raise AppError(
             "MNX-TESTS-0028",
-            f"채널 '{key}' 는 이미 '{owner_label}' 에서 {dimension}({si_unit}) 로 "
+            f"채널 '{key}' 는 이미 {names} 에서 {dimension}({si_unit}) 로 "
             f"쓰고 있습니다. 여기서는 {item.get('dimension')}({item.get('si_unit')}) 입니다. "
             f"같은 이름은 같은 것을 뜻해야 합니다 — 곡선을 겹쳐 그릴 때 축이 어긋납니다. "
             f"다른 뜻이면 이름을 다르게 지으세요.",
@@ -541,8 +555,15 @@ def delete_definition(db: Session, key: str) -> None:
 def parse_run(db: Session, run_id: uuid.UUID) -> str:
     """업로드한 원본을 읽어 곡선과 요약값을 만든다. 최종 상태를 돌려준다.
 
-    워커가 부른다. 여기서 나가는 예외는 **인프라 오류뿐**이다 — 그것만 재시도할
-    가치가 있다.
+    워커가 부른다. 여기서 나가는 예외는 **실패를 적는 것조차 못 할 때뿐**이다(DB 가
+    죽었다) — 그것만 재시도할 가치가 있다.
+
+    ## 「읽는 중」 에 남기지 않는다(2026-10-20)
+
+    사용자 보고: 곡선 키가 겹친 시험이 「읽는 중」 에서 끝나지 않았다 — 오류도 없이.
+    「읽는 중」 을 커밋한 뒤 저장에서 난 예외가 그대로 나갔고, 워커는 작업만 실패로
+    두고 시험은 건드리지 않았다. 이제 그 뒤의 예외는 **무엇이든** 되돌린 뒤 실패와
+    이유로 남긴다. 같은 바이트는 다시 읽어도 같은 자리에서 막히므로 재시도할 것도 없다.
     """
     run = db.get(TestRun, run_id)
     if run is None or run.deleted_at is not None:
@@ -559,7 +580,28 @@ def parse_run(db: Session, run_id: uuid.UUID) -> str:
     run.status = "parsing"
     db.commit()
 
-    data = filestore.read_bytes(run.source_path)  # 인프라 오류는 그대로 올린다
+    try:
+        return _read_and_store(db, run, test_type)
+    except Exception as exc:
+        logger.exception("읽은 것을 저장하다 예외 (run=%s)", run_id)
+        # **되돌린 뒤에 적는다.** 막힌 세션에 실패를 적으면 그 커밋도 막힌다.
+        db.rollback()
+        again = db.get(TestRun, run_id)
+        if again is None:
+            raise
+        return _fail(db, again, f"읽은 결과를 저장하지 못했습니다 — {_said(exc)}")
+
+
+def _said(exc: Exception) -> str:
+    """예외를 사람이 읽을 한 줄로. SQL 전문은 화면에 싣지 않는다(로그에 있다)."""
+    text = str(getattr(exc, "orig", None) or exc).strip().splitlines()
+    first = text[0] if text else ""
+    return f"{type(exc).__name__}: {first[:300]}" if first else type(exc).__name__
+
+
+def _read_and_store(db: Session, run: TestRun, test_type: TestType) -> str:
+    """「읽는 중」 다음의 전부 — 읽고, 맞는지 보고, 저장한다. 예외는 `parse_run` 이 받는다."""
+    data = filestore.read_bytes(run.source_path or "")
 
     # **프로파일이 먼저다.** 장비가 늘 때마다 파서를 짜지 않으려고 만든 길이므로,
     # 맞는 프로파일이 있으면 그것을 쓴다. 없을 때만 코드 플러그인으로 내려간다.
@@ -582,7 +624,7 @@ def parse_run(db: Session, run_id: uuid.UUID) -> str:
                 f"만들거나 파서를 등록하세요."
             ),
         )
-    how, source = reader
+    how, source, picked = reader
 
     try:
         parsed: ParsedTest = source(data)
@@ -610,14 +652,17 @@ def parse_run(db: Session, run_id: uuid.UUID) -> str:
             f"프로파일에서 그 열의 단위를 지정하거나 시험 종류 정의를 확인하세요.",
         )
 
-    _store_curves(db, run, parsed, version=how)
+    renamed = _store_curves(db, run, parsed, version=how)
     _store_summary(db, run, parsed)
     run.temperature_step_count = _temperature_steps(parsed)
 
     run.source_metadata = dict(parsed.metadata)
-    _apply_dimensions(db, run, parsed)
+    unread = _apply_dimensions(db, run, parsed)
+    typed = dict(run.conditions or {})
     filled = _apply_record(db, run, parsed)
     filled += _apply_conditions(db, run, test_type, parsed)
+    steady = _temperature_from_channel(db, run, test_type, parsed)
+    run.checks = [*_checks(db, run, test_type, parsed, typed, unread), *steady]
     run.parser_version = how[:80]
     run.status = "parsed"
     run.parse_error = None
@@ -625,7 +670,19 @@ def parse_run(db: Session, run_id: uuid.UUID) -> str:
     # 장비가 겹쳐 준 표를 마스터커브로 등록하는 것이 여기 걸린다(`parse_hooks`).
     # 훅에서 난 오류는 경고가 될 뿐 읽기를 실패시키지 않는다.
     db.flush()
-    notes = [*parsed.warnings, *filled, *parse_hooks.fire_parsed(db, run)]
+    # 같은 말은 한 번 — 읽기 경고가 점검으로도 올라간다(`_truncated_tables`).
+    notes = list(
+        dict.fromkeys(
+            [
+                *picked,
+                *parsed.warnings,
+                *renamed,
+                *(one["message"] for one in run.checks),
+                *filled,
+                *parse_hooks.fire_parsed(db, run),
+            ]
+        )
+    )
     if notes:
         # 경고는 실패가 아니지만 사라지면 안 된다. 상세 화면이 그대로 보여 준다.
         run.source_metadata = {
@@ -643,7 +700,7 @@ def parse_run(db: Session, run_id: uuid.UUID) -> str:
     return "parsed"
 
 
-def _apply_dimensions(db: Session, run: TestRun, parsed: ParsedTest) -> None:
+def _apply_dimensions(db: Session, run: TestRun, parsed: ParsedTest) -> list[str]:
     """파일이 들고 온 시편 치수를 **이 시험에** 담는다.
 
     ## 왜 시편이 아니라 여기인가
@@ -663,11 +720,359 @@ def _apply_dimensions(db: Session, run: TestRun, parsed: ParsedTest) -> None:
     사람이 규격 공칭을 적어 두는 자리도 거기다.
     """
     specimen = db.get(Specimen, run.specimen_id)
-    found = curvedata.instrument_dimensions(
-        parsed.metadata, specimen_size.dimension_fields(db, specimen)
+    fields = specimen_size.dimension_fields(db, specimen)
+    found = curvedata.instrument_dimensions(parsed.metadata, fields)
+    # **없으면 비운다**(2026-11-15 전반 점검). 이 칸을 쓰는 곳은 여기뿐이다 — 사람이 적는
+    # 값이 아니다. 전에는 있을 때만 바꿔서, 잘못 올린 파일(두께 0.986 mm)을 치수 머리말이 없는
+    # 파일로 바꾸면 곡선은 새 파일인데 단면적은 옛 파일의 두께로 났고, 가장 앞선 출처
+    # 「이 시험이 잰 값」 으로 표시됐다.
+    run.dimensions = found or {}
+    missed = curvedata.unread_dimensions(parsed.metadata, fields)
+    if not missed:
+        return []
+    # **말없이 버리지 않는다**(2026-11-14, VOC 56) — 버리면 처리가 규격 공칭으로 응력을 내고
+    # 사람은 파일 값으로 낸 줄 안다. 단위를 짐작해 넣지도 않는다(1000배 틀린 시편이 된다).
+    return [
+        f"파일의 시편 치수를 읽지 못해 이 시험에 넣지 않았습니다: {', '.join(missed)} — "
+        "처리는 시편 실측 · 규격 공칭을 씁니다. 프로파일에서 그 항목의 단위를 지정하세요."
+    ]
+
+
+#: 응력 · 탄성률 · 하중처럼 보이는 채널 이름 — 단위가 비면 무차원으로 읽혀 조용히 틀린다(VOC
+#: 53).
+_FORCE_LIKE = (
+    *("stress", "modulus", "strength", "force", "load", "pressure"),
+    *("응력", "탄성률", "탄성계수", "강도", "하중"),
+)
+
+
+def _checks(
+    db: Session,
+    run: TestRun,
+    test_type: TestType,
+    parsed: ParsedTest,
+    typed: dict[str, Any],
+    unread: list[str],
+) -> list[dict[str, str]]:
+    """**원본과 기록이 다른 것** — 처리 결과로 옮겨 가 채택할 때 확인을 받는다(2026-11-14).
+
+    VOC 53 · 55 · 56: 파일의 값이 기록과 다르거나 기록이 의심스러운데, 말이 화면에만 뜨거나
+    아예 없었다. 막지 않는다 — 어느 쪽이 맞는지는 사람이 안다. `typed` 는 파일이 채우기 전의
+    조건이다.
+    """
+    found = [{"code": "dimension_unread", "message": one} for one in unread]
+    found += _nominal_as_measured(db, run)
+    found += _magnitude_mismatch(db, run)
+    found += _condition_mismatch(db, run, test_type, parsed, typed)
+    found += _orientation_mismatch(db, run, parsed)
+    found += _dimensionless_suspects(parsed)
+    found += _truncated_tables(parsed)
+    found += _duplicates(db, run)
+    return found
+
+
+def _truncated_tables(parsed: ParsedTest) -> list[dict[str, str]]:
+    """**수치 표가 중간에 끊겨 뒤를 안 읽었다**(2026-11-15) — 읽기 경고를 점검으로 올린다.
+
+    천 단위 쉼표 · `#DIV/0!` 한 칸에서 숫자 블록이 끊기면 첫 표만 읽는 기본 규칙이 뒤의 줄을
+    버리고 곡선이 잘린 채 「읽힘」 이 됐다. 경고는 메모(`_warnings`)에만 섞여 처리 · 채택까지
+    안 갔다 — 점검이면 처리 결과로 옮겨 가 채택할 때 확인을 받는다. 막지는 않는다(정말 다른
+    표일 수 있다). 말은 읽는 쪽(`profiles._truncated`)이 만든다.
+    """
+    return [
+        {"code": "table_truncated", "message": one}
+        for one in parsed.warnings
+        if one.startswith(profiles.TRUNCATED)
+    ]
+
+
+#: 중복 점검에 이름을 적는 시험 수 — 나머지는 센다.
+DUPLICATE_NAMES = 3
+
+
+def _duplicates(db: Session, run: TestRun) -> list[dict[str, str]]:
+    """**같은 원본 · 같은 값의 곡선이 다른 시험에 있다**(VOC 54) — 막지 않고 말한다.
+
+    원본 SHA 가 같으면 같은 파일이고, 곡선 지문(`Curve.fingerprint`)이 같으면 줄끝 · 머리말 ·
+    형식 · 단위만 다른 사본이다. 재시험 · 반복 측정이 정상인 자리라 막지 않는다 — 이 점검이
+    처리 결과로 옮겨 가 채택할 때 확인을 받고, 통계는 「같은 지문은 하나로」 를 고를 수 있다.
+    전에는 같은 SHA 만 시험 메모에 적혀 업로드 화면에도 채택에도 안 보였다.
+    """
+    db.flush()
+    found: list[dict[str, str]] = []
+    if run.source_sha256:
+        same_file = db.scalars(
+            select(TestRun.record_name).where(
+                TestRun.source_sha256 == run.source_sha256,
+                TestRun.id != run.id,
+                TestRun.deleted_at.is_(None),
+            )
+        ).all()
+        if same_file:
+            found.append(
+                {
+                    "code": "duplicate_file",
+                    "message": "내용이 같은 원본 파일이 다른 시험에 있습니다 — "
+                    f"{_names(same_file)}. "
+                    "같은 측정을 두 번 올렸으면 통계에 두 번 들어갑니다.",
+                }
+            )
+    prints = {
+        one.fingerprint: one.label or one.key
+        for one in db.scalars(select(Curve).where(Curve.test_run_id == run.id))
+        if one.fingerprint
+    }
+    if prints:
+        rows = db.execute(
+            select(Curve.fingerprint, TestRun.record_name, TestRun.source_sha256)
+            .join(TestRun, TestRun.id == Curve.test_run_id)
+            .where(
+                Curve.fingerprint.in_(list(prints)),
+                Curve.test_run_id != run.id,
+                TestRun.deleted_at.is_(None),
+            )
+        ).all()
+        # 같은 파일이면 위에서 말했다 — 값만 같은 사본(형식 · 단위만 다른 것)을 따로 말한다.
+        copies: dict[str, list[str]] = {}
+        for print_, name, sha in rows:
+            if run.source_sha256 and sha == run.source_sha256:
+                continue
+            copies.setdefault(print_, []).append(name)
+        for print_, names in copies.items():
+            found.append(
+                {
+                    "code": "duplicate_curve",
+                    "message": f"곡선 '{prints[print_]}' 의 값이 다른 시험의 곡선과 같습니다 "
+                    f"— {_names(names)}. 형식 · 단위만 다른 사본일 수 있습니다(SI 로 견줌).",
+                }
+            )
+    found += _near_copies(db, run, same_sha=run.source_sha256)
+    return found
+
+
+#: 근사 사본을 견줄 이웃 곡선의 상한(최근 것부터) — 재료 하나에 시험이 아주 많아도 업로드가
+#: 느려지지 않게. 모양 비교는 쌍 하나에 0.3 ms 안팎(두 방향)이라 이 수면 곡선마다 1초 안이다.
+NEAR_COPY_NEIGHBOURS = 2000
+
+
+def _near_copies(db: Session, run: TestRun, *, same_sha: str | None) -> list[dict[str, str]]:
+    """**같은 재료 · 같은 시험 종류**의 다른 시험에 거의 같은 곡선이 있다(2026-11-17, VOC 54 ·
+    ADR 0091) — 막지 않고 말한다.
+
+    값 지문은 정확히 같은 값만 알아본다. 자릿수를 줄여 저장한 사본 · 점을 솎은 사본 · 단위를
+    잘못 적어 한 열이 배수로 어긋난 사본은 지문이 달라 통계에 두 번 들어갔다. 곡선의 작은
+    모양(`Curve.shape`)끼리 견준다(`matcore.curves.near_copy`, 기준 `NEAR_COPY`). **다른
+    재료와는 견주지 않는다** — 같은 공정의 다른 재료가 비슷한 곡선을 내는 것은 정상이다. 지문이
+    같은 곡선 · 같은 원본 파일은 앞에서 말했으므로 뺀다.
+    """
+    mine = [
+        (one, shaped)
+        for one in db.scalars(select(Curve).where(Curve.test_run_id == run.id))
+        if one.kind == "measured" and (shaped := curves.Shape.of(one.shape)) is not None
+    ]
+    specimen = db.get(Specimen, run.specimen_id)
+    if not mine or specimen is None:
+        return []
+    material_id = db.scalar(select(Sample.material_id).where(Sample.id == specimen.sample_id))
+    prints = {one.fingerprint for one, _ in mine if one.fingerprint}
+    neighbours = db.execute(
+        select(Curve.shape, Curve.fingerprint, TestRun.record_name, TestRun.source_sha256)
+        .join(TestRun, TestRun.id == Curve.test_run_id)
+        .join(Specimen, Specimen.id == TestRun.specimen_id)
+        .join(Sample, Sample.id == Specimen.sample_id)
+        .where(
+            Sample.material_id == material_id,
+            TestRun.test_type_id == run.test_type_id,
+            TestRun.id != run.id,
+            TestRun.deleted_at.is_(None),
+            Curve.kind == "measured",
+            Curve.shape.is_not(None),
+        )
+        .order_by(TestRun.created_at.desc())
+        .limit(NEAR_COPY_NEIGHBOURS)
+    ).all()
+    # 지문이 같은 곡선 · 같은 원본은 앞에서 말했다. 모양은 한 번만 편다.
+    others = [
+        (shaped, name)
+        for stored, print_, name, sha in neighbours
+        if not (print_ and print_ in prints)
+        and not (same_sha and sha == same_sha)
+        and (shaped := curves.Shape.of(stored)) is not None
+    ]
+    found: list[dict[str, str]] = []
+    for curve, shaped in mine:
+        hits: list[tuple[float, str, dict[str, float]]] = []
+        for other, name in others:
+            got = curves.copy_gap(other, shaped)
+            if got is not None and got[0] < curves.NEAR_COPY:
+                hits.append((got[0], name, got[1]))
+        if not hits:
+            continue
+        hits.sort(key=lambda one: one[0])
+        gap, _, factors = hits[0]
+        scaled = ", ".join(
+            f"{key} {_factor_text(value)}배"
+            for key, value in sorted(factors.items())
+            if value != 1.0
+        )
+        found.append(
+            {
+                "code": "near_duplicate_curve",
+                "message": f"곡선 '{curve.label or curve.key}' 이 같은 재료의 다른 시험 "
+                f"곡선과 거의 같습니다 — {_names([one[1] for one in hits])}"
+                f"(모양 차이 {gap:.2%}"
+                + (f", 배율 {scaled}" if scaled else "")
+                + "). 자릿수를 줄이거나 점을 솎거나 단위를 배수로 잘못 적은 사본이면 통계에 "
+                "두 번 들어갑니다.",
+            }
+        )
+    return found
+
+
+def _factor_text(value: float) -> str:
+    return f"{value:g}" if 1e-3 <= value <= 1e4 else f"{value:.0e}"
+
+
+def _names(names: Sequence[str]) -> str:
+    unique = list(dict.fromkeys(names))
+    shown = ", ".join(unique[:DUPLICATE_NAMES])
+    return shown + (
+        f" 외 {len(unique) - DUPLICATE_NAMES}건" if len(unique) > DUPLICATE_NAMES else ""
     )
-    if found:
-        run.dimensions = found
+
+
+def _nominal_as_measured(db: Session, run: TestRun) -> list[dict[str, str]]:
+    """시편의 「실측」 이 규격 공칭과 똑같은데 이 파일이 잰 값과 다르다 — 공칭을 옮겨 적은 것
+    (VOC 56).
+
+    이 시험은 파일 값을 쓰지만, 파일 치수가 없는 같은 시편의 다른 시험은 그 칸을 실측으로 쓴다.
+    개발 DB 에서 24건이 공칭 12.5 · 1.0 mm 를 실측 칸에 들고 있었다(2026-11-14).
+    """
+    specimen = db.get(Specimen, run.specimen_id)
+    if specimen is None or not run.dimensions:
+        return []
+    sizes = specimen_size.sizes_of(db, specimen)
+    found = []
+    for key, value in run.dimensions.items():
+        measured, nominal = sizes.measured.get(key), sizes.nominal.get(key)
+        if measured is None or nominal is None or abs(measured - nominal) > 1e-12:
+            continue
+        if abs(value - measured) <= 0.005 * measured:
+            continue
+        label = sizes.label_of(key)
+        label = specimen_size.LEGACY_LABELS.get(key, label) if label == key else label
+        found.append(
+            {
+                "code": "dimension_nominal_as_measured",
+                "message": f"시편의 실측 {label} {measured * 1000:.4g} mm 가 규격 공칭과 "
+                f"같고 이 파일의 {label} {value * 1000:.4g} mm 와 다릅니다 — 공칭을 실측 "
+                "칸에 적었을 수 있습니다. 이 시험은 파일 값을 씁니다.",
+            }
+        )
+    return found
+
+
+def _magnitude_mismatch(db: Session, run: TestRun) -> list[dict[str, str]]:
+    """같은 치수가 **출처마다 자릿수가 다르다** — 단위를 잘못 넣은 것(2026-11-14, VOC 41c).
+    판정은 시편 치수 화면과 같다(`specimen_size.magnitude_gaps`)."""
+    specimen = db.get(Specimen, run.specimen_id)
+    if specimen is None:
+        return []
+    sizes = specimen_size.sizes_of(db, specimen, run.dimensions or None)
+    return [
+        {
+            "code": "dimension_magnitude",
+            "message": f"{gap.label} 이 출처마다 자릿수가 다릅니다({gap.listed()}) — "
+            f"단위(µm · mm · m)를 잘못 넣었을 수 있습니다. 이 시험은 {gap.seen[0][0]} 값을 "
+            "씁니다.",
+        }
+        for gap in specimen_size.magnitude_gaps(sizes)
+    ]
+
+
+def _condition_mismatch(
+    db: Session, run: TestRun, test_type: TestType, parsed: ParsedTest, typed: dict[str, Any]
+) -> list[dict[str, str]]:
+    """파일이 말한 조건이 사람이 적은 것과 다르다 — 입력값을 쓰되 말한다(VOC 55, 속도 등).
+
+    전에는 이미 값이 있으면 파일 값을 말없이 버렸다(빈 칸만 채운다). 1 % 안의 차이는
+    반올림이다.
+    """
+    if not parsed.conditions:
+        return []
+    fields = {one.key: one for one in conditions.condition_fields(db, test_type.id)}
+    found = []
+    for key, raw in parsed.conditions.items():
+        mine, field = typed.get(key), fields.get(key)
+        if mine in (None, "") or field is None:
+            continue
+        if isinstance(mine, int | float) and field.si_unit:
+            try:
+                theirs = units.to_si(
+                    float(str(raw).strip().replace(",", ".")),
+                    parsed.condition_units.get(key) or field.si_unit,
+                )
+            except (ValueError, units.UnknownUnit):
+                continue
+            if abs(theirs - float(mine)) <= 0.01 * max(abs(float(mine)), 1e-30):
+                continue
+            shown = (run.input_units or {}).get(key) or field.si_unit
+            said = f"{units.from_si(theirs, shown):.4g} {shown}"
+            kept = f"{units.from_si(float(mine), shown):.4g} {shown}"
+        elif str(raw).strip() != str(mine).strip():
+            said, kept = str(raw).strip(), str(mine).strip()
+        else:
+            continue
+        found.append(
+            {
+                "code": "condition_mismatch",
+                "message": f"파일의 {field.label} {said} 가 입력한 {kept} 와 다릅니다 — "
+                "입력값을 씁니다. 다른 조건의 파일이거나 단위를 잘못 적었을 수 있습니다.",
+            }
+        )
+    return found
+
+
+def _orientation_mismatch(
+    db: Session, run: TestRun, parsed: ParsedTest
+) -> list[dict[str, str]]:
+    """파일이 말한 시편 방향이 이 시험의 시편과 다르다(VOC 55). 모르는 표기는 견주지 않는다."""
+    said = str(parsed.identity.get("specimen_orientation") or "").strip().upper()
+    specimen = db.get(Specimen, run.specimen_id)
+    if said not in ("MD", "TD", "DD", "NA") or specimen is None:
+        return []
+    if said == str(specimen.orientation or "").upper():
+        return []
+    return [
+        {
+            "code": "orientation_mismatch",
+            "message": f"파일의 시편 방향 {said} 가 이 시험의 시편({specimen.orientation})과 "
+            "다릅니다 — 다른 시편의 파일이거나 시편을 잘못 골랐을 수 있습니다.",
+        }
+    ]
+
+
+def _dimensionless_suspects(parsed: ParsedTest) -> list[dict[str, str]]:
+    """응력 · 탄성률 · 하중처럼 보이는데 **무차원**으로 읽힌 채널(VOC 53).
+
+    프로파일의 단위 칸이 비면 그 열은 무차원(`1`)이 된다. 정의에 있는 채널은 단위 검사가
+    막지만, 정의 밖 채널(장비가 계산한 저장 탄성률 등)은 그대로 들어와 숫자가 그럴듯한 채
+    쓰였다.
+    """
+    seen: dict[str, str] = {}
+    for curve in parsed.all_curves:
+        for channel in curve.channels:
+            name = f"{channel.key} {channel.label or ''}".lower()
+            if channel.si_unit == "1" and any(word in name for word in _FORCE_LIKE):
+                seen.setdefault(channel.key, channel.label or channel.key)
+    return [
+        {
+            "code": "dimensionless_channel",
+            "message": f"'{label}'({key}) 채널의 단위가 비어 무차원으로 읽혔습니다 — 응력 · "
+            "탄성률 · 하중이면 형식 프로파일에서 단위를 지정하세요.",
+        }
+        for key, label in seen.items()
+    ]
 
 
 def _apply_record(db: Session, run: TestRun, parsed: ParsedTest) -> list[str]:
@@ -765,12 +1170,27 @@ def _apply_conditions(
     try:
         # **이미 있는 것과 함께 넘긴다.** 새 것만 넘기면 이미 적힌 조건이
         # 「안 보낸 것」이 되어 통째로 지워진다.
+        #
+        # **단위는 새 칸에만 준다**(2026-11-14). 이미 있는 값은 SI 로 저장돼 있는데, 사람이
+        # 적은 단위(°C · mm/min)와 함께 넘기면 그 단위로 **한 번 더** 환산됐다 — 파일이 빈 칸
+        # 하나만 채워도 25 °C 가 571.3 K, 10 mm/min 이 6만분의 1 이 됐다. 단위 없이 넘기면 SI
+        # 로 다시 읽혀 그대로다.
         values, units = normalize_conditions(
             db,
             test_type,
             {**already, **fresh},
-            {**(run.input_units or {}), **parsed.condition_units},
+            {key: unit for key, unit in parsed.condition_units.items() if key in fresh},
         )
+        # 「무엇으로 입력했는지」(ADR 0004)는 이미 있던 칸의 원래 기록을 둔다 — 위에서 SI 로
+        # 다시 읽혔으니 그 칸의 단위가 SI 로 바뀌어 돌아온다.
+        units = {
+            **units,
+            **{
+                key: unit
+                for key, unit in (run.input_units or {}).items()
+                if key in already and key not in fresh
+            },
+        }
     except AppError as error:
         return [
             f"파일이 말한 시험 조건({', '.join(sorted(fresh))})을 "
@@ -780,6 +1200,65 @@ def _apply_conditions(
     run.conditions = values
     run.input_units = units
     return []
+
+
+#: 온도 채널을 시험 온도로 읽는 흔들림 상한(K, 5 ~ 95 백분위 폭). 넘으면 온도를 훑은 시험(DMA
+#: 온도 스윕)이라 한 값으로 채우지 않는다.
+STEADY_TEMPERATURE = 2.0
+
+
+def _temperature_from_channel(
+    db: Session, run: TestRun, test_type: TestType, parsed: ParsedTest
+) -> list[dict[str, str]]:
+    """시험 온도가 비었고 파일에 **거의 일정한** 온도 채널이 있으면 그 중앙값으로 채운다
+    (2026-11-14, VOC 52). 채웠으면 점검 한 줄을 돌려준다.
+
+    응력완화의 Prony 는 한 온도의 것이고, DMA 마스터커브와 잇는 시간-온도 중첩도 기준 온도
+    없이는 못 쓴다. 조건이 비면 카드에 기준 온도가 안 서서 덱이 「몇 도의 값」 인지 말하지
+    못했다. 막지 않고 점검에 남긴다 — 그 채널이 시편이 아니라 챔버 온도일 수 있다.
+    """
+    if (run.conditions or {}).get("temperature") not in (None, ""):
+        return []
+    if not any(
+        one.key == "temperature" for one in conditions.condition_fields(db, test_type.id)
+    ):
+        return []
+    found: list[float] = []
+    for curve in parsed.all_curves:
+        if curve.kind != "measured":
+            continue
+        for channel in curve.channels:
+            # **K 로 읽힌 채널만**(2026-11-15 전반 점검). 단위 칸이 빈 `Temperature` 열은
+            # 환산 없이 들어와 23(℃)이 23 K 로 조건에 저장됐다.
+            if channel.key == "temperature" and channel.si_unit == "K":
+                found += [float(one) for one in channel.values if one is not None]
+                break
+    found = [one for one in found if one == one]  # NaN 을 뺀다
+    if not found:
+        return []
+    ordered = sorted(found)
+    low = ordered[int(0.05 * (len(ordered) - 1))]
+    high = ordered[int(0.95 * (len(ordered) - 1))]
+    if high - low > STEADY_TEMPERATURE:
+        return []
+    median = statistics.median(found)
+    try:
+        values, units = normalize_conditions(
+            db, test_type, {**(run.conditions or {}), "temperature": median}, {}
+        )
+    except AppError:
+        return []
+    run.conditions = values
+    # 이미 있던 칸의 「무엇으로 입력했는지」 는 원래 기록을 둔다(`_apply_conditions` 와 같다).
+    run.input_units = {**units, **(run.input_units or {}), "temperature": "K"}
+    return [
+        {
+            "code": "condition_from_channel",
+            "message": f"시험 온도가 비어 있어 파일의 온도 채널 중앙값 "
+            f"{median - 273.15:.1f} °C 로 채웠습니다(흔들림 {high - low:.2g} K) — 시편 "
+            "온도가 맞는지 확인하세요.",
+        }
+    ]
 
 
 def _who_could_read(db: Session, run: TestRun, data: bytes) -> str | None:
@@ -824,12 +1303,15 @@ def _who_could_read(db: Session, run: TestRun, data: bytes) -> str | None:
     suffix = filename[filename.rfind(".") :].lower() if "." in filename else ""
     if suffix:
         parsers.load_builtin()
+        readable: list[TestType] = []
         for kind in db.scalars(
-            select(TestType).where(
+            select(TestType)
+            .where(
                 TestType.id != run.test_type_id,
                 TestType.parser_key.is_not(None),
                 TestType.is_active.is_(True),
             )
+            .order_by(TestType.sort_order, TestType.label)
         ):
             try:
                 plugin = registry.get(kind.parser_key or "")
@@ -837,18 +1319,30 @@ def _who_could_read(db: Session, run: TestRun, data: bytes) -> str | None:
                 continue
             declared = [str(one).lower() for one in plugin.meta.get("extensions", ())]
             if suffix in declared:
-                return f"'{kind.label}' (파서 {kind.parser_key})"
+                readable.append(kind)
+        # 여럿이면(Zwick `.tra` 는 인장 · 굽힘 · 압축) 파일 안의 이름으로 좁혀 본다 — 못 좁히면
+        # 다 적는다. 하나만 찍으면 굽힘 파일에 「인장으로 바꾸세요」 를 말하게 된다.
+        if len(readable) > 1:
+            settled = ingest.settle(readable, data)
+            if settled is not None:
+                readable = [settled[0]]
+        if readable:
+            names = " · ".join(f"'{kind.label}'" for kind in readable)
+            return f"{names} (파서 {readable[0].parser_key})"
     return None
 
 
 def _pick_reader(
     db: Session, test_type: TestType, run: TestRun, data: bytes
-) -> tuple[str, Any] | None:
-    """이 파일을 무엇으로 읽을까. (표시용 이름, 읽는 함수).
+) -> tuple[str, Any, list[str]] | None:
+    """이 파일을 무엇으로 읽을까. (표시용 이름, 읽는 함수, 남길 경고).
 
     프로파일을 먼저 본다 — 그것이 배포 없이 장비를 늘리는 길이기 때문이다.
     맞는 것이 여럿이면 `priority` 가 높은 것이 이긴다. 실제로 생긴다: 같은 장비의
     형식이 조금 달라져 프로파일을 하나 더 만들면 지문이 겹친다.
+
+    **여럿 중에 골랐으면 경고로 남긴다**(2026-10-20). 사용자 보고: 자동이 다른 형식을
+    골라 곡선 하나로 읽혔는데, 무엇을 골랐는지 · 후보가 또 있었는지 어디에도 없었다.
     """
     filename = run.source_filename or ""
 
@@ -864,6 +1358,7 @@ def _pick_reader(
         return (
             f"profile:{chosen.key}",
             lambda raw, rule=chosen.definition: profiles.apply(rule, raw),
+            [],
         )
 
     candidates = list(
@@ -894,16 +1389,33 @@ def _pick_reader(
         except readers.ReadError:
             structure = None
         if structure is not None:
-            for candidate in candidates:
+            # 전부 대 본다 — 첫 번째가 이기지만, 몇 개가 맞았는지를 알아야 말할 수 있다.
+            found = [
+                candidate
+                for candidate in candidates
                 if profiles.matches(
                     candidate.definition, filename=filename, structure=structure
-                ):
-                    return (
-                        f"profile:{candidate.key}",
-                        # 기본 인자로 묶는다. 그냥 닫으면 루프의 마지막 값을
-                        # 잡아, 맞지도 않는 프로파일로 읽는다.
-                        lambda raw, rule=candidate.definition: profiles.apply(rule, raw),
-                    )
+                )
+            ]
+            if found:
+                first = found[0]
+                notes = (
+                    [
+                        f"맞는 형식이 {len(found)}개였습니다 — 우선순위가 높은 "
+                        f"'{first.label}'({first.key}) 로 읽었습니다. 다른 후보: "
+                        f"{', '.join(one.key for one in found[1:])}. 틀렸으면 "
+                        "「다시 읽기」 에서 형식을 고르세요."
+                    ]
+                    if len(found) > 1
+                    else []
+                )
+                return (
+                    f"profile:{first.key}",
+                    # 기본 인자로 묶는다 — 그냥 닫으면 바깥 이름이 바뀔 때 다른 규칙으로
+                    # 읽는다.
+                    lambda raw, rule=first.definition: profiles.apply(rule, raw),
+                    notes,
+                )
 
     if test_type.parser_key:
         parsers.load_builtin()
@@ -911,7 +1423,7 @@ def _pick_reader(
             plugin = registry.get(test_type.parser_key)
         except KeyError:
             return None
-        return f"{plugin.id}:{plugin.version}", plugin.fn
+        return f"{plugin.id}:{plugin.version}", plugin.fn, []
 
     return None
 
@@ -1032,8 +1544,8 @@ def _temperature_steps(parsed: ParsedTest) -> int | None:
     return viscoelastic.count_temperature_levels(found)
 
 
-def _store_curves(db: Session, run: TestRun, parsed: ParsedTest, *, version: str) -> None:
-    """곡선을 전부 Parquet 으로 쓰고 Curve 행을 만든다.
+def _store_curves(db: Session, run: TestRun, parsed: ParsedTest, *, version: str) -> list[str]:
+    """곡선을 전부 Parquet 으로 쓰고 Curve 행을 만든다. **키를 바꿔 저장한 것**을 돌려준다.
 
     **한 파일이 곡선을 여럿 낼 수 있다.** 실측: TA DMA850 주파수-온도 스윕은
     `[step]` 블록이 8개고 온도 구간마다 별개 측정이다. 하나로 이으면 서로 다른
@@ -1048,26 +1560,57 @@ def _store_curves(db: Session, run: TestRun, parsed: ParsedTest, *, version: str
         db.delete(existing)
     db.flush()
 
+    # **마지막 문**(2026-10-20) — 어느 파서가 내든 키는 시험 안에서 하나씩, 칸 길이 안으로.
+    # 같은 키가 둘이면 두 번째 파일이 첫 번째를 덮고(같은 파일 이름) 저장은 막힌다.
+    taken: set[str] = set()
+    renamed: list[str] = []
+    #: 지문에 쓰는 채널 — **시험 종류가 정의한 것만**(VOC 54). 장비가 더 적은 열(시간 · 온도
+    #: 모니터)이 달라도 같은 측정은 같게 본다. 정의가 없으면 곡선의 채널 전부다.
+    defined = set(
+        db.scalars(select(TestChannel.key).where(TestChannel.test_type_id == run.test_type_id))
+    )
     for curve in parsed.all_curves:
         if not curve.channels:
             continue
+        key = unique_key(curve.key, taken)
+        taken.add(key)
+        if key != curve.key:
+            renamed.append(f"곡선 '{curve.label or curve.key}' 을 '{key}' 로 저장했습니다.")
         payload = curves.to_parquet(curve.channels)
         stored = filestore.write_bytes(
-            payload, relative_dir=directory, filename=f"{curve.key}.parquet"
+            payload, relative_dir=directory, filename=f"{key}.parquet"
         )
         db.add(
             Curve(
                 test_run_id=run.id,
-                key=curve.key,
-                label=curve.label or f"원본 정규화 ({version})",
+                key=key,
+                label=(curve.label or f"원본 정규화 ({version})")[:CURVE_LABEL_MAX],
                 kind=curve.kind,
                 storage_path=stored.relative_path,
                 row_count=len(curve.channels[0].values),
                 sha256=stored.sha256,
                 byte_size=stored.size,
                 channels=[channel.key for channel in curve.channels],
+                fingerprint=curves.fingerprint(
+                    {
+                        channel.key: channel.values
+                        for channel in curve.channels
+                        if not defined or channel.key in defined
+                    }
+                ),
+                # 근사 사본을 알아볼 작은 모양(2026-11-17, VOC 54) — 지문과 같은 채널로. 잴 수
+                # 없으면(점이 적다) `{}` — NULL 은 「아직 안 잼」 이라 배포의 채우기가 또 연다.
+                shape=curves.shape(
+                    {
+                        channel.key: channel.values
+                        for channel in curve.channels
+                        if not defined or channel.key in defined
+                    }
+                )
+                or {},
             )
         )
+    return renamed
 
 
 def _store_summary(db: Session, run: TestRun, parsed: ParsedTest) -> None:
@@ -1264,6 +1807,11 @@ def cleanup_storage(
             run.source_path = None
             days = report["retention_days"]
             purged = f"※ 보존기간({days}일)이 지나 파일을 정리했습니다."
+            # **메모는 시험마다 한 번**(2026-11-15). 시험 하나가 폴더 셋(시험 · 처리 ·
+            # 마스터커브)으로 잡히면 이 말이 세 번 붙었다. 이미 있으면 — 같은 정리의 다른
+            # 폴더든, 지난 정리에서 지우다 남은 폴더를 이번에 지운 것이든 — 다시 붙이지 않는다.
+            if purged in (run.note or ""):
+                continue
             run.note = f"{run.note}\n{purged}" if run.note else purged
         db.commit()
 

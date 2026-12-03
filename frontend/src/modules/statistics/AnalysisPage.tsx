@@ -1,7 +1,8 @@
 /**
- * 물성 분석 — **다섯 물음, 한 화면.**
+ * 물성 분석 — **여섯 물음, 한 화면.**
  *
  *     비교        어느 재료가 센가
+ *     카드 항목   어느 재료에서 무엇까지 볼 수 있나 (점탄성·경화식처럼 스칼라가 아닌 것)
  *     분포        우리 값이 보통 어디쯤인가 · 이상치는 무엇인가
  *     사양 대비   카탈로그 값과 우리가 잰 값이 얼마나 다른가
  *     추이        해가 가며 값이 흐르는가
@@ -23,8 +24,12 @@
 import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 
+import { TABLE_PAD, show, showWithUnit } from '@/modules/statistics/analysisFormat'
 import { analysisApi } from '@/modules/statistics/analysisApi'
-import type { AnalysisScalar, Spread } from '@/modules/statistics/analysisApi'
+import { CardItemsTab } from '@/modules/statistics/CardItemsTab'
+import type { AnalysisScalar, SpecGapRow, Spread } from '@/modules/statistics/analysisApi'
+import { temperatureText } from '@/modules/statistics/temperature'
+import { AxisScaleToggle } from '@/shared/components/AxisScaleToggle'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Badge } from '@/shared/components/ui/badge'
@@ -47,41 +52,17 @@ import {
 } from '@/shared/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
 import { useResource } from '@/shared/hooks/useResource'
-import { axisLabel, display, toDisplay } from '@/shared/units'
+import { axisLabel, formatSpan } from '@/shared/units'
 
 const TABS = [
   { key: 'compare', label: '재료 비교' },
+  { key: 'card-items', label: '카드 항목' },
   { key: 'distribution', label: '분포' },
   { key: 'spec', label: '사양 대비' },
   { key: 'trend', label: '추이' },
   { key: 'coverage', label: '커버리지' },
 ] as const
 type Tab = (typeof TABS)[number]['key']
-
-/** SI 값을 표시 단위로. **자릿수는 크기에 맞춘다** — 0.0000002 도 200000 도 안 읽힌다. */
-export function show(value: number, siUnit: string): string {
-  const shown = toDisplay(value, siUnit)
-  const size = Math.abs(shown)
-  if (size === 0) return '0'
-  if (size >= 1000) return shown.toFixed(0)
-  if (size >= 10) return shown.toFixed(1)
-  if (size >= 0.1) return shown.toFixed(3)
-  return shown.toPrecision(3)
-}
-
-/**
- * 값 옆에 단위 — `320.0 MPa`. **머리에 단위를 못 두는 표**에서 쓴다: 줄마다 항목(과
- * 단위)이 다른 「선언 vs 실측」, 열이 연도인 「추이」. 단위가 어디에도 없으면 숫자가
- * Pa 인지 MPa 인지 사람이 짐작해야 한다(2026-09-14 지적).
- */
-export function showWithUnit(value: number, siUnit: string): string {
-  const { unit } = display(siUnit)
-  return unit ? `${show(value, siUnit)} ${unit}` : show(value, siUnit)
-}
-
-const TABLE_PAD =
-  '[&_td]:px-3 [&_th]:px-3 [&_td:first-child]:pl-4 [&_th:first-child]:pl-4 ' +
-  '[&_td:last-child]:pr-4 [&_th:last-child]:pr-4'
 
 export default function AnalysisPage() {
   const [params, setParams] = useSearchParams()
@@ -105,6 +86,7 @@ export default function AnalysisPage() {
       </Tabs>
 
       {tab === 'compare' && <CompareTab />}
+      {tab === 'card-items' && <CardItemsTab />}
       {tab === 'distribution' && <DistributionTab />}
       {tab === 'spec' && <SpecGapTab />}
       {tab === 'trend' && <TrendTab />}
@@ -290,7 +272,7 @@ function CompareTab() {
                               n={cell.count}
                               {/* **1건이면 흩어짐이 없다** — 0 은 「일정하다」 로 읽힌다. */}
                               {cell.sample_sd != null
-                                ? ` · ±${show(cell.sample_sd, cell.si_unit)}`
+                                ? ` · ±${show(cell.sample_sd, cell.si_unit, true)}`
                                 : ''}
                             </div>
                           </>
@@ -347,7 +329,7 @@ function MaterialPickerDialog({
 
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>재료 선택</DialogTitle>
           <DialogDescription>
@@ -498,6 +480,8 @@ const DISTRIBUTION_GROUPS = [
 function DistributionTab() {
   const [scalars, setScalars] = useState<string[]>([])
   const [groupBy, setGroupBy] = useState<string>('family')
+  /** 값 축 로그 눈금(2026-09-29). 0 이하 값이 있는 열은 선형 그대로 — 표에 그렇게 적는다. */
+  const [log, setLog] = useState(false)
   const report = useResource(
     () => analysisApi.distribution(scalars, groupBy),
     [scalars.join(','), groupBy]
@@ -508,16 +492,23 @@ function DistributionTab() {
   /** 눈금은 **항목마다 따로**다 — 인장강도(수백 MPa)와 R²(0~1)를 같은 자로 재면
    *  한쪽이 선이 된다. 열마다 그 열의 범위로 그린다. */
   const bounds = useMemo(() => {
-    const out: Record<string, { low: number; high: number }> = {}
+    const out: Record<string, { low: number; high: number; positive: boolean }> = {}
     for (const one of selected) {
       const spans = (data?.groups ?? []).flatMap((group) => {
         const cell = group.cells[one.key]
         return cell ? [cell.minimum, cell.maximum, ...cell.outliers] : []
       })
-      if (spans.length) out[one.key] = { low: Math.min(...spans), high: Math.max(...spans) }
+      if (spans.length)
+        out[one.key] = {
+          low: Math.min(...spans),
+          high: Math.max(...spans),
+          // 로그 눈금은 전부 양수일 때만 — 한 값이라도 0 이하면 그 열은 선형으로 둔다.
+          positive: spans.every((value) => value > 0),
+        }
     }
     return out
   }, [data, selected])
+  const anyPositive = Object.values(bounds).some((one) => one.positive)
 
   return (
     <div>
@@ -528,6 +519,9 @@ function DistributionTab() {
           onChange={setScalars}
         />
         <GroupPicker value={groupBy} onChange={setGroupBy} options={DISTRIBUTION_GROUPS} />
+        <span className="text-muted-foreground text-xs">
+          <AxisScaleToggle name="값 축" log={log} disabled={!anyPositive} onChange={setLog} />
+        </span>
       </div>
       <ErrorNotice error={report.error} className="mb-3" />
       {data && data.groups.length === 0 && (
@@ -542,6 +536,12 @@ function DistributionTab() {
                 {selected.map((one) => (
                   <TableHead key={one.key} className="text-center">
                     {axisLabel(one.label, one.si_unit)}
+                    {log && bounds[one.key] && !bounds[one.key].positive && (
+                      // 로그를 켰는데 이 열만 선형이면 말한다 — 모르면 눈금을 잘못 읽는다.
+                      <span className="text-muted-foreground block text-xs font-normal">
+                        0 이하 값이 있어 선형
+                      </span>
+                    )}
                   </TableHead>
                 ))}
               </TableRow>
@@ -557,7 +557,12 @@ function DistributionTab() {
                       <TableCell key={one.key} className="min-w-56 text-center">
                         {cell && span ? (
                           <>
-                            <BoxPlot spread={cell} low={span.low} high={span.high} />
+                            <BoxPlot
+                              spread={cell}
+                              low={span.low}
+                              high={span.high}
+                              log={log && span.positive}
+                            />
                             <div className="text-muted-foreground mt-0.5 text-xs tabular-nums">
                               중앙 {show(cell.median, one.si_unit)} · n={cell.count}
                               {cell.outliers.length > 0 && (
@@ -586,10 +591,22 @@ function DistributionTab() {
   )
 }
 
-/** 상자그림 한 칸. 라이브러리 없이 — 상자 하나에 recharts 를 부를 이유가 없다. */
-function BoxPlot({ spread, low, high }: { spread: Spread; low: number; high: number }) {
-  const span = high - low || 1
-  const at = (value: number) => ((value - low) / span) * 100
+/** 상자그림 한 칸. 라이브러리 없이 — 상자 하나에 recharts 를 부를 이유가 없다.
+ *  `log` 면 자리를 log10 으로 잡는다(값은 전부 양수일 때만 켜진다). */
+function BoxPlot({
+  spread,
+  low,
+  high,
+  log = false,
+}: {
+  spread: Spread
+  low: number
+  high: number
+  log?: boolean
+}) {
+  const t = (value: number) => (log ? Math.log10(value) : value)
+  const span = t(high) - t(low) || 1
+  const at = (value: number) => ((t(value) - t(low)) / span) * 100
   return (
     <svg viewBox="0 0 100 20" className="h-5 w-full" role="img" aria-label="흩어짐">
       <line
@@ -629,11 +646,20 @@ function BoxPlot({ spread, low, high }: { spread: Spread; low: number; high: num
 
 // --- ③ 사양 대비 --------------------------------------------------------------
 
+/** 온도가 안 적힌 선언 점을 서버가 이 온도(K)로 보고 견준다(`analysis.ROOM_TEMPERATURE_K`). */
+const ROOM_TEMPERATURE_K = 293.15
+/** 선언 점과 같은 온도로 보는 폭(K) — 서버의 묶음 폭과 같다(`services.TEMPERATURE_TOLERANCE_K`). */
+const TEMPERATURE_TOLERANCE_K = 2
+
 /**
- * 선언한 값 vs 잰 값. **이 화면 아니면 알 수 없는 숫자다** — 공급사와 이야기할 때
- * 그대로 쓴다.
+ * 선언한 값 vs **같은 온도에서** 잰 값. **이 화면 아니면 알 수 없는 숫자다** — 공급사와
+ * 이야기할 때 그대로 쓴다.
  *
  * 못 견준 항목을 숨기지 않는다. 「차이 없음」 과 「견줄 값이 없음」 은 다르다.
+ *
+ * 온도를 맞춘다(2026-11-15) — 전에는 80 °C 선언 · 상온 선언이 그 재료의 모든 온도의 잰 값
+ * 평균과 견줘졌다. 그 온도의 잰 값이 없는 줄은 「견줄 잰 값 없음」 으로 남고, 미기재를 넣은
+ * 수 · 다른 온도라 뺀 수가 잰 값 칸에 선다.
  */
 function SpecGapTab() {
   const report = useResource(() => analysisApi.specGap(), [])
@@ -649,23 +675,27 @@ function SpecGapTab() {
         </p>
       )}
       {data && data.rows.length > 0 && (
-        <div className={`overflow-x-auto rounded-md border ${TABLE_PAD}`}>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>재료</TableHead>
-                <TableHead>항목</TableHead>
-                <TableHead className="text-center">선언값</TableHead>
-                <TableHead className="text-center">잰 값</TableHead>
-                <TableHead className="text-center">차이</TableHead>
-                <TableHead>근거</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {data.rows.map((row) => {
-                const percent = row.gap_ratio * 100
-                const big = Math.abs(percent) >= 10
-                return (
+        <>
+          <p className="text-muted-foreground mb-2 text-xs">
+            잰 값은 선언 점과 같은 온도(±
+            {formatSpan(TEMPERATURE_TOLERANCE_K, 'K', 'temperature')})의 것만 견줍니다. 상온
+            선언에는 시험 온도가 안 적힌 값도 넣습니다.
+          </p>
+          <div className={`overflow-x-auto rounded-md border ${TABLE_PAD}`}>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>재료</TableHead>
+                  <TableHead>항목</TableHead>
+                  <TableHead className="text-center">온도</TableHead>
+                  <TableHead className="text-center">선언값</TableHead>
+                  <TableHead className="text-center">잰 값</TableHead>
+                  <TableHead className="text-center">차이</TableHead>
+                  <TableHead>근거</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.rows.map((row) => (
                   <TableRow key={`${row.material_id}-${row.item}`}>
                     <TableCell className="font-medium">
                       <Link
@@ -677,31 +707,35 @@ function SpecGapTab() {
                     </TableCell>
                     <TableCell>{row.item}</TableCell>
                     <TableCell className="text-center tabular-nums">
+                      {row.temperature_k != null ? (
+                        temperatureText(row.temperature_k)
+                      ) : (
+                        <span
+                          className="text-muted-foreground"
+                          title={`선언에 온도가 없어 상온(${temperatureText(ROOM_TEMPERATURE_K)})으로 보고 견줬습니다.`}
+                        >
+                          미기재 · 상온으로 봄
+                        </span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-center tabular-nums">
                       {showWithUnit(row.declared_si, row.si_unit)}
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
-                      {showWithUnit(row.measured_mean, row.si_unit)}
-                      <span className="text-muted-foreground ml-1 text-xs">
-                        n={row.measured_count}
-                      </span>
+                      <MeasuredCell row={row} />
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
-                      {/* **부호가 방향을 말한다.** 절댓값만 보이면 "우리가 더 센가"
-                          를 알 수 없다. 10% 를 넘으면 눈에 띄게. */}
-                      <span className={big ? 'font-medium text-amber-700' : ''}>
-                        {percent > 0 ? '+' : ''}
-                        {percent.toFixed(1)}%
-                      </span>
+                      <GapRatio ratio={row.gap_ratio} />
                     </TableCell>
                     <TableCell>
                       {row.declared_reference ?? row.declared_source ?? '—'}
                     </TableCell>
                   </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </div>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </>
       )}
       {data && data.unmatched_items.length > 0 && (
         <p className="text-muted-foreground mt-2 text-xs">
@@ -709,6 +743,50 @@ function SpecGapTab() {
         </p>
       )}
     </div>
+  )
+}
+
+/**
+ * 잰 값 칸 — 평균과 n, 그리고 **온도로 넣고 뺀 수.** 그 온도의 잰 값이 없으면 「견줄 잰 값
+ * 없음」(못 견준 항목과 다르다: 잰 값은 있는데 온도가 다르다).
+ */
+function MeasuredCell({ row }: { row: SpecGapRow }) {
+  return (
+    <>
+      {row.measured_mean != null ? (
+        <>
+          {showWithUnit(row.measured_mean, row.si_unit)}
+          <span className="text-muted-foreground ml-1 text-xs">n={row.measured_count}</span>
+        </>
+      ) : (
+        <span className="text-muted-foreground">견줄 잰 값 없음</span>
+      )}
+      {(row.measured_unknown_temperature > 0 || row.measured_other_temperature > 0) && (
+        <div className="text-muted-foreground text-xs">
+          {[
+            row.measured_unknown_temperature > 0 &&
+              `시험 온도 미기재 ${row.measured_unknown_temperature}건 포함`,
+            row.measured_other_temperature > 0 &&
+              `다른 온도 ${row.measured_other_temperature}건 뺌`,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </div>
+      )}
+    </>
+  )
+}
+
+/** 차이 — **부호가 방향을 말한다.** 절댓값만 보이면 "우리가 더 센가" 를 알 수 없다. 10% 를
+ *  넘으면 눈에 띄게. 견줄 잰 값이 없으면 「—」. */
+function GapRatio({ ratio }: { ratio: number | null }) {
+  if (ratio == null) return <span className="text-muted-foreground">—</span>
+  const percent = ratio * 100
+  return (
+    <span className={Math.abs(percent) >= 10 ? 'font-medium text-amber-700' : ''}>
+      {percent > 0 ? '+' : ''}
+      {percent.toFixed(1)}%
+    </span>
   )
 }
 

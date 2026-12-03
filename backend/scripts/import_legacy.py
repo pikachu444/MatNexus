@@ -140,8 +140,9 @@ STEPS: list[dict[str, Any]] = [
 ]
 
 
-#: 이 칸들은 **단위를 선언해야** 받는다. 안 그러면 API 기본값(mm · tonne/mm3)
-#: 으로 조용히 읽히는데, m 로 적어 온 파일에서 그것은 1000배다.
+#: 이 칸들은 **단위를 선언해야** 받는다. 안 그러면 API 기본값(SI — m · kg/m3)으로 조용히
+#: 읽히는데, mm 로 적어 온 파일에서 그것은 1000배다. 기본값은 바뀐다 — 2026-09-24 전에는
+#: mm · tonne/mm3 였다. 그래서 기본값에 기대지 않는다.
 #:
 #: `poisson_ratio` 는 없다 — 비율이라 단위가 없다.
 NEEDS_UNIT = {"spec_thickness", "density"}
@@ -154,7 +155,7 @@ def _numeric_problem(where: str, values: dict[str, str], units: dict[str, str]) 
         return None
     return (
         f"{where}의 {', '.join(naked)} 에 단위가 없습니다. "
-        f"프로파일에서 그 칸의 단위를 적으세요 — 안 적으면 mm · tonne/mm3 로 "
+        f"프로파일에서 그 칸의 단위를 적으세요 — 안 적으면 SI(m · kg/m3)로 "
         f"읽힙니다."
     )
 
@@ -507,8 +508,9 @@ def _body(
     를 기본값 없이 둔 것과 같은 판단이다 — 값이 있으면 "사람이 일부러 정했다" 는
     뜻이고, 그때만 파일보다 먼저다.
 
-    **단위는 값과 함께 간다.** 값만 보내고 단위를 안 보내면 API 가 기본값(mm ·
-    tonne/mm3)으로 읽는다 — 그래서 `_numeric_problem` 이 먼저 막는다.
+    **단위는 값과 함께 간다.** 값만 보내고 단위를 안 보내면 API 가 기본값(SI — m ·
+    kg/m3, 2026-09-24 전에는 mm · tonne/mm3)으로 읽는다 — 그래서 `_numeric_problem` 이
+    먼저 막는다.
     """
     body: dict[str, Any] = {"note": note}
     for key, raw in values.items():

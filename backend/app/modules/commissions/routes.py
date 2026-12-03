@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.modules.accounts.models import User
-from app.modules.commissions import services
+from app.modules.commissions import labs, services
 from app.modules.commissions.models import (
     PRIORITY_LABELS,
     STATUS_LABELS,
@@ -35,6 +35,9 @@ from app.modules.commissions.schemas import (
     CommissionOut,
     CommissionStatusOut,
     CommissionUpdateRequest,
+    ItemCardOut,
+    LabSuggestionRequest,
+    LabSuggestionsOut,
     LinkedRunOut,
     LinkRunRequest,
     NamedOut,
@@ -45,7 +48,7 @@ from app.modules.commissions.schemas import (
 )
 from app.modules.materials.models import Specimen
 from app.modules.tests.models import TestRun, TestType
-from app.shared import conditions
+from app.shared import audit, conditions
 from app.shared.auth import current_user
 from app.shared.errors import AppError, Forbidden, NotFound
 from app.shared.pagination import Page, clamp_limit
@@ -165,6 +168,7 @@ def _detail(db: Session, item: Commission, viewer: User) -> CommissionDetailOut:
         else {}
     )
     linked = services.linked_runs(db, [one.id for one in rows])
+    cards = services.item_cards(db, linked)
     lab_side = services.is_lab_side(side, viewer)
     candidates = services.candidate_runs(db, item, rows) if lab_side else {}
     every_run = [run for runs in linked.values() for run in runs] + [
@@ -214,6 +218,18 @@ def _detail(db: Session, item: Commission, viewer: User) -> CommissionDetailOut:
                 candidates=[
                     _run_out(run, specimen_names) for run in candidates.get(one.id, [])
                 ],
+                cards=[
+                    ItemCardOut(
+                        id=card.id,
+                        label=card.label,
+                        status=card.status,
+                        material_id=card.material_id,
+                        has_deliverable=bool(
+                            one.deliverable and one.deliverable in (card.blocks or {})
+                        ),
+                    )
+                    for card in cards.get(one.id, [])
+                ],
             )
             for one in rows
         ],
@@ -236,6 +252,7 @@ def _detail(db: Session, item: Commission, viewer: User) -> CommissionDetailOut:
         can_link=services.can_link(item, side, viewer),
         can_assign=can_assign,
         can_resolve=services.can_resolve(item, side, viewer),
+        can_comment=services.can_comment(side, viewer),
         assignees=(
             [
                 NamedOut(id=user_id, name=name)
@@ -253,9 +270,22 @@ def list_statuses(user: User = Depends(current_user)) -> list[CommissionStatusOu
     return [CommissionStatusOut(key=one, label=STATUS_LABELS[one]) for one in STATUSES]
 
 
+@router.post("/lab-suggestions", response_model=LabSuggestionsOut)
+def lab_suggestions(
+    payload: LabSuggestionRequest,
+    _user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> LabSuggestionsOut:
+    """**받는 부서 추천** — 항목을 할 보유 장비가 있는 부서(TestScope). 읽기만 한다.
+
+    POST 인 까닭은 항목 목록을 몸에 싣기 때문이다 — 아무것도 저장하지 않는다.
+    """
+    return labs.suggest(db, payload)
+
+
 @router.get("", response_model=Page[CommissionOut])
 def list_commissions(
-    scope: str = Query(default="all", pattern="^(mine|received|all)$"),
+    scope: str = Query(default="all", pattern="^(ours|mine|received|all)$"),
     status: str | None = Query(default=None),
     q: str | None = Query(default=None, max_length=200),
     limit: int | None = Query(default=None, le=1000),
@@ -263,7 +293,7 @@ def list_commissions(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> Page[CommissionOut]:
-    """낸 부서·받는 부서가 보는 게시판. 최신이 위다."""
+    """의뢰 게시판. 최신이 위다. **누구나 본다** — 작성 중은 낸 사람만(ADR 0035)."""
     query = services.visible(db, user)
     clause = services.scope_clause(db, user, scope)
     if clause is not None:
@@ -330,6 +360,18 @@ def create_commission(
     db.flush()
     if status == "submitted":
         services.notify_submitted(db, item, user)
+    # **AI 가 지었으면 남긴다.** 의뢰 이력(`CommissionEvent`)은 누가·언제를 적지만 어느 길로
+    # 들어왔는지는 모른다 — MCP 도 사람이 「내라」 고 하면 바로 낸다(ADR 0061).
+    audit.record_by_client(
+        db,
+        action=audit.COMMISSION_CREATED_BY_CLIENT,
+        actor=user,
+        target_table="commissions",
+        target_id=item.id,
+        target_label=item.title,
+        workspace_id=requester.id,
+        changes={"status": status, "lab_workspace_id": str(lab.id)},
+    )
     db.commit()
     return _detail(db, item, user)
 
@@ -436,6 +478,16 @@ def assign(
                 "MNX-COMMISSIONS-0017", "담당자는 받는 부서의 멤버여야 합니다.", status=422
             )
     item.assignee_id = payload.assignee_id
+    audit.record_by_client(
+        db,
+        action=audit.COMMISSION_ASSIGNED_BY_CLIENT,
+        actor=user,
+        target_table="commissions",
+        target_id=item.id,
+        target_label=item.title,
+        workspace_id=item.lab_workspace_id,
+        changes={"assignee_id": str(payload.assignee_id) if payload.assignee_id else None},
+    )
     db.commit()
     return _detail(db, item, user)
 
@@ -447,9 +499,19 @@ def add_event(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> CommissionDetailOut:
-    """상태를 옮기거나 말을 보탠다. **갈 수 있는 곳만 간다.**"""
+    """상태를 옮기거나 말을 보탠다. **갈 수 있는 곳만 간다.**
+
+    **낸 쪽과 받는 쪽만.** 보기는 전원이지만(ADR 0035) 이 건의 흐름에 말을 얹는 것은
+    약속한 두 쪽이다 — 제3부서가 끼어들면 누구에게 답해야 하는지가 흐려진다.
+    """
     item = services.get(db, user, commission_id)
     side = services.side_of(db, item, user)
+    if not services.can_comment(side, user):
+        raise Forbidden(
+            "MNX-COMMISSIONS-0033",
+            "이 의뢰는 낸 부서와 받는 부서만 움직이고 말을 보탤 수 있습니다 — "
+            "읽기만 됩니다. 물을 것이 있으면 낸 사람에게 직접 물어 주세요.",
+        )
     note = (payload.note or "").strip() or None
     target = payload.status
     if target is not None:
@@ -470,6 +532,16 @@ def add_event(
         services.notify_submitted(db, item, user)
     else:
         services.notify_changed(db, item, event, user, previous_handler)
+    audit.record_by_client(
+        db,
+        action=audit.COMMISSION_MOVED_BY_CLIENT,
+        actor=user,
+        target_table="commissions",
+        target_id=item.id,
+        target_label=item.title,
+        workspace_id=item.requester_workspace_id,
+        changes={"from": event.from_status, "to": target, "note": note},
+    )
     db.commit()
     return _detail(db, item, user)
 
@@ -551,6 +623,16 @@ def link_run(
         note=f"{row.position + 1}번 항목에 시험 연결: {run.record_name}",
     )
     services.auto_start(db, item, actor=user)
+    audit.record_by_client(
+        db,
+        action=audit.COMMISSION_RUN_LINKED_BY_CLIENT,
+        actor=user,
+        target_table="commissions",
+        target_id=item.id,
+        target_label=item.title,
+        workspace_id=item.lab_workspace_id,
+        changes={"item": row.position + 1, "run_id": str(run.id), "linked": True},
+    )
     db.commit()
     return _detail(db, item, user)
 
@@ -578,6 +660,16 @@ def unlink_run(
         actor=user,
         target=None,
         note=f"{row.position + 1}번 항목의 시험 연결 해제: {run.record_name}",
+    )
+    audit.record_by_client(
+        db,
+        action=audit.COMMISSION_RUN_LINKED_BY_CLIENT,
+        actor=user,
+        target_table="commissions",
+        target_id=item.id,
+        target_label=item.title,
+        workspace_id=item.lab_workspace_id,
+        changes={"item": row.position + 1, "run_id": str(run.id), "linked": False},
     )
     db.commit()
     return _detail(db, item, user)
@@ -642,7 +734,7 @@ def resolve_item(
             "시험이 붙은 항목의 종류는 바꿀 수 없습니다 — 먼저 시험 연결을 푸세요.",
             status=422,
         )
-    test_type = services.visible_test_type(db, user, payload.test_type_key)
+    test_type = services.visible_test_type(db, payload.test_type_key)
     values, input_units = conditions.normalize_conditions(
         db, test_type, dict(payload.conditions), dict(payload.condition_units)
     )

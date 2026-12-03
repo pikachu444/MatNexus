@@ -28,12 +28,29 @@
  * 골라서 한꺼번에 지우는 길은 **요청 하나**로 간다. 화면이 하나씩 부르면, 재료와
  * 그 아래 시료를 함께 골랐을 때 두 번째 요청이 「없는 행」 으로 터지고 **앞엣것은
  * 이미 지워져 되돌릴 수도 없다.** 겹친 선택을 푸는 것은 계층을 아는 쪽의 일이다.
+ *
+ * ## 누구나 연다 — 보이는 것은 내가 되살릴 수 있는 것 (ADR 0035 3단계)
+ *
+ * 전에는 시스템 관리자의 화면이었다. 등록자가 지울 수는 있는데 되살릴 수는 없어서, 잘못
+ * 누른 사람이 제 손으로 되돌릴 길이 없었다. 이제 **지울 수 있는 사람이 되살린다** —
+ * 목록도 서버가 그 사람 것으로 거른다. **영구 삭제는 그대로 시스템 관리자다** — 되돌릴
+ * 수 없고 디스크를 치우는 일이다. 관리 › 서버 › 휴지통은 같은 화면이다(탭이 붙는다).
+ *
+ * ## 파일이 정리된 시험은 되살리기 전에 한 번 묻는다 (2026-11-15)
+ *
+ * 보존기간이 지나 저장소 정리가 원본 · 곡선 파일을 치운 시험은 되살려도 **곡선 없는 시험**으로
+ * 돌아온다. 막지 않는다 — 이름 · 계보를 되찾는 것도 쓸모다. 서버가 세어 준 「파일이 정리된 시험
+ * N건」(`notice`)을 줄에 적고, 그런 줄은 복원을 누르면 그 말로 한 번 묻는다. 파일이 그대로인
+ * 줄은 전처럼 바로 되살린다 — 늘 묻는 확인은 진짜 경고 앞에서도 안 읽힌다.
  */
 
 import { useState } from 'react'
+import { useLocation } from 'react-router-dom'
 
 import { TRASH_GROUPS, trashApi } from '@/modules/trash/api'
 import type { TrashItem } from '@/modules/trash/api'
+import { useAuth } from '@/shared/auth/AuthContext'
+import { isSystemAdmin } from '@/shared/auth/roles'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
@@ -61,9 +78,18 @@ function below(counts: Record<string, number>): string {
 }
 
 export default function TrashPage() {
+  // **영구 삭제는 시스템 관리자만** — 서버도 막는다. 다른 사람에게는 단추도 고르는 칸도
+  // 안 보인다(눌러 보고 403 을 알게 하지 않는다).
+  const canPurge = isSystemAdmin(useAuth().user)
+  // 관리 › 서버 아래에서 열렸나 — 그때만 서버 탭을 붙인다.
+  const underServer = useLocation().pathname.startsWith('/admin/')
   const [kind, setKind] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [said, setSaid] = useState<string | null>(null)
+  /** 되살리기 응답이 남긴 안내 — 곡선 없이 돌아온 시험이 있으면 서버가 그 말을 준다. */
+  const [notice, setNotice] = useState<string | null>(null)
+  /** 파일이 정리된 시험이 낀 줄 — 되살리기 전에 묻는다. */
+  const [restoring, setRestoring] = useState<TrashItem | null>(null)
   const [failed, setFailed] = useState<Error | null>(null)
   const [purging, setPurging] = useState<TrashItem | null>(null)
   const [purgingMany, setPurgingMany] = useState(false)
@@ -80,12 +106,16 @@ export default function TrashPage() {
   const byKey = new Map(rows.map((row) => [keyOf(row), row]))
   const chosen = selection.chosen.map((key) => byKey.get(key)!).filter(Boolean)
 
-  async function run(job: () => Promise<{ said: string }>, what: string) {
+  async function run(
+    job: () => Promise<{ said: string; notice?: string | null }>,
+    what: string
+  ) {
     setBusy(what)
     setFailed(null)
     try {
       const done = await job()
       setSaid(done.said)
+      setNotice(done.notice ?? null)
       items.reload()
     } catch (error) {
       setFailed(error as Error)
@@ -103,6 +133,7 @@ export default function TrashPage() {
       const done = await trashApi.purgeMany(targets)
       // **건너뛴 것을 말한다.** 다섯을 골랐는데 「셋 지움」 만 뜨면 나머지가 어떻게
       // 됐는지 사람이 모른다 — 겹쳐 고른 것은 사고가 아니라 정상이다.
+      setNotice(null)
       setSaid(
         done.skipped > 0
           ? `${done.purged}건을 지웠습니다 (${done.skipped}건은 함께 사라져 건너뜀) — ${done.said}`
@@ -120,17 +151,24 @@ export default function TrashPage() {
   return (
     <div className="space-y-4">
       {/* **휴지통은 서버의 한 면이다.** 지운 것이 어디로 갔는지(휴지통)와 무엇이 쌓였는지
-          (저장소 정리)는 같은 「공간」 의 물음이라 서버 탭 아래 나란히 선다(2026-09-14). */}
-      <SubTabs
-        items={[
-          { to: '/server', label: '서버 정보' },
-          { to: '/admin/storage', label: '저장소 정리' },
-          { to: '/admin/trash', label: '휴지통' },
-        ]}
-      />
+          (저장소 정리)는 같은 「공간」 의 물음이라 서버 탭 아래 나란히 선다(2026-09-14).
+          누구나 여는 `/trash` 에서는 탭이 없다 — 나머지 둘은 시스템 관리자의 것이다. */}
+      {underServer && (
+        <SubTabs
+          items={[
+            { to: '/server', label: '서버 정보' },
+            { to: '/admin/storage', label: '저장소 정리' },
+            { to: '/admin/trash', label: '휴지통' },
+          ]}
+        />
+      )}
       <PageHeader
         title="휴지통"
-        description="지운 재료·시료·시편·시험입니다. 삭제는 행을 남기므로 되살릴 수 있습니다 — 다만 영구 삭제는 되돌릴 수 없습니다."
+        description={
+          canPurge
+            ? '지운 것 전부입니다. 삭제는 행을 남기므로 되살릴 수 있습니다 — 다만 영구 삭제는 되돌릴 수 없습니다.'
+            : '내가 되살릴 수 있는 것 — 내가 등록했거나 편집을 받은 부서의 것입니다. 함께 돌아올 것 중 남의 자료가 있으면 그 사람이 되살립니다.'
+        }
       />
 
       <ErrorNotice error={failed ?? items.error} />
@@ -138,6 +176,7 @@ export default function TrashPage() {
       {said && (
         <div className="rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3 text-sm">
           끝났습니다 — <b>{said}</b>
+          {notice && <p className="mt-1 text-amber-700 dark:text-amber-500">{notice}</p>}
         </div>
       )}
 
@@ -196,7 +235,7 @@ export default function TrashPage() {
 
       {/* **고른 것이 있을 때만 뜬다.** 늘 떠 있으면 「0개 선택」 이라는 빈 줄이
           표 위를 차지하고, 실제로 고른 순간의 변화가 안 보인다. */}
-      {chosen.length > 0 && (
+      {canPurge && chosen.length > 0 && (
         <div className="flex flex-wrap items-center gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
           <span>
             <b>{chosen.length}건</b> 선택
@@ -227,17 +266,19 @@ export default function TrashPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="w-8">
-                  <input
-                    type="checkbox"
-                    aria-label="이 쪽 전부 선택"
-                    checked={selection.allOn}
-                    ref={(node) => {
-                      if (node) node.indeterminate = selection.someOn
-                    }}
-                    onChange={(event) => selection.setAll(event.target.checked)}
-                  />
-                </TableHead>
+                {canPurge && (
+                  <TableHead className="w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="이 쪽 전부 선택"
+                      checked={selection.allOn}
+                      ref={(node) => {
+                        if (node) node.indeterminate = selection.someOn
+                      }}
+                      onChange={(event) => selection.setAll(event.target.checked)}
+                    />
+                  </TableHead>
+                )}
                 <TableHead className="whitespace-nowrap">언제 지웠나</TableHead>
                 <TableHead>종류</TableHead>
                 <TableHead>이름</TableHead>
@@ -248,16 +289,18 @@ export default function TrashPage() {
             <TableBody>
               {rows.map((row) => (
                 <TableRow key={keyOf(row)}>
-                  <TableCell>
-                    <input
-                      type="checkbox"
-                      aria-label={`${row.name || '이름 없음'} 선택`}
-                      checked={selection.picked.has(keyOf(row))}
-                      // **`onClick` 이다.** `onChange` 에는 shiftKey 가 안 실린다.
-                      onClick={(event) => selection.toggle(keyOf(row), event)}
-                      onChange={() => {}}
-                    />
-                  </TableCell>
+                  {canPurge && (
+                    <TableCell>
+                      <input
+                        type="checkbox"
+                        aria-label={`${row.name || '이름 없음'} 선택`}
+                        checked={selection.picked.has(keyOf(row))}
+                        // **`onClick` 이다.** `onChange` 에는 shiftKey 가 안 실린다.
+                        onClick={(event) => selection.toggle(keyOf(row), event)}
+                        onChange={() => {}}
+                      />
+                    </TableCell>
+                  )}
                   <TableCell className="whitespace-nowrap tabular-nums">
                     {stamp(row.deleted_at)}
                   </TableCell>
@@ -273,6 +316,12 @@ export default function TrashPage() {
                         {row.blocked}
                       </p>
                     )}
+                    {/* **막지는 않고 알린다** — 되살려도 곡선 없는 시험으로 돌아온다. */}
+                    {row.notice && (
+                      <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-500">
+                        {row.notice}
+                      </p>
+                    )}
                   </TableCell>
                   <TableCell>
                     {below(row.below) || '—'}
@@ -284,20 +333,24 @@ export default function TrashPage() {
                       className="h-7 text-xs"
                       disabled={!!row.blocked || busy !== null}
                       onClick={() =>
-                        run(() => trashApi.restore(row.kind, row.id), `restore-${row.id}`)
+                        row.notice
+                          ? setRestoring(row)
+                          : run(() => trashApi.restore(row.kind, row.id), `restore-${row.id}`)
                       }
                     >
                       {busy === `restore-${row.id}` ? '되살리는 중…' : '복원'}
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-destructive ml-1 h-7 text-xs"
-                      disabled={busy !== null}
-                      onClick={() => setPurging(row)}
-                    >
-                      영구 삭제
-                    </Button>
+                    {canPurge && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-destructive ml-1 h-7 text-xs"
+                        disabled={busy !== null}
+                        onClick={() => setPurging(row)}
+                      >
+                        영구 삭제
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
@@ -305,6 +358,41 @@ export default function TrashPage() {
           </Table>
         </div>
       )}
+
+      {/* **곡선 없이 돌아오는 것을 알고 누르게 한다.** 되돌릴 수 있는 일이라(다시 지우면
+          된다) 삭제의 빨간 경고를 달지 않는다. */}
+      <ConfirmDialog
+        open={restoring !== null}
+        title="되살리기 — 파일이 정리된 시험이 있습니다"
+        confirmLabel="그래도 되살리기"
+        undoable="되살린 것은 다시 지울 수 있습니다."
+        busy={busy !== null}
+        body={
+          restoring && (
+            <>
+              <p>
+                <b>
+                  {restoring.kind_label} {restoring.name || '(이름 없음)'}
+                </b>
+                {below(restoring.below) && <> 와 그 아래 {below(restoring.below)}</>} 를
+                되살립니다.
+              </p>
+              <p className="mt-2 text-amber-700 dark:text-amber-500">{restoring.notice}</p>
+              <p className="text-muted-foreground mt-1">
+                이름 · 계보는 돌아오지만 곡선은 돌아오지 않습니다 — 그 시험은 곡선을 열거나 다시
+                처리할 수 없습니다.
+              </p>
+            </>
+          )
+        }
+        onClose={() => setRestoring(null)}
+        onConfirm={() => {
+          const target = restoring
+          if (!target) return
+          setRestoring(null)
+          void run(() => trashApi.restore(target.kind, target.id), `restore-${target.id}`)
+        }}
+      />
 
       {/* **무엇이 사라지는지 이름과 수로 적는다.** 「정말 지울까요?」 만으로는
           사람이 무엇에 동의하는지 모른다. */}

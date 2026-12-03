@@ -18,16 +18,17 @@ import {
   SheetTitle,
 } from '@/shared/components/ui/sheet'
 import { REALMS, REALM_ORDER, itemHref, visibleGroups } from '@/shared/layout/navigation'
+import type { NavCounter } from '@/shared/layout/navigation'
 import { rememberRealm, useRealm } from '@/shared/layout/realm'
+import { useUnreadNotices } from '@/shared/layout/useUnreadNotices'
 import { useResource } from '@/shared/hooks/useResource'
 
 interface SidebarProps {
   collapsed: boolean
-  workspaceSlug: string
   onNavigate?: () => void
 }
 
-function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapsed'>) {
+function SidebarBody({ onNavigate }: Omit<SidebarProps, 'collapsed'>) {
   const { user } = useAuth()
   // **서버가 정본이다.** 번들에 박으면 그것은 빌드된 버전이지 지금 도는 서버가
   // 아니다 — 배포가 반쯤 끝난 상태에서 둘이 갈리고, 그때 화면이 거짓말을 한다.
@@ -49,6 +50,11 @@ function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapse
   // 있는지 헷갈린다(navigation.ts 의 `NavRealm`).
   const realm = useRealm()
   const navigate = useNavigate()
+  // 항목 옆의 수(`NavItem.counter`). 지금은 안 읽은 공지 하나뿐이다.
+  const unreadNotices = useUnreadNotices()
+  const counts: Record<NavCounter, { value: number; title: string }> = {
+    unreadNotices: { value: unreadNotices, title: `안 읽은 공지 ${unreadNotices}건` },
+  }
   const groups = visibleGroups(
     {
       isSystemAdmin: isSystemAdmin(user),
@@ -111,7 +117,7 @@ function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapse
               title={REALMS[key].hint}
               onClick={() => {
                 rememberRealm(key)
-                navigate(REALMS[key].home(workspaceSlug))
+                navigate(REALMS[key].home)
                 onNavigate?.()
               }}
               className={cn(
@@ -143,7 +149,7 @@ function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapse
               {group.items.map((item) => (
                 <li key={item.label}>
                   <NavLink
-                    to={itemHref(item, workspaceSlug)}
+                    to={itemHref(item)}
                     end={item.end}
                     onClick={onNavigate}
                     className={({ isActive }) =>
@@ -157,6 +163,14 @@ function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapse
                   >
                     <item.icon className="size-4 shrink-0" />
                     <span className="truncate">{item.label}</span>
+                    {item.counter && counts[item.counter].value > 0 && (
+                      <span
+                        className="bg-primary text-primary-foreground ml-auto shrink-0 rounded-full px-1.5 text-[10px] leading-4 font-medium tabular-nums"
+                        title={counts[item.counter].title}
+                      >
+                        {counts[item.counter].value > 99 ? '99+' : counts[item.counter].value}
+                      </span>
+                    )}
                     {item.pending && (
                       <span className="text-muted-foreground/70 ml-auto shrink-0 rounded border px-1 text-[10px] leading-4">
                         미구현
@@ -185,11 +199,9 @@ function SidebarBody({ workspaceSlug, onNavigate }: Omit<SidebarProps, 'collapse
 export function SidebarDrawer({
   open,
   onOpenChange,
-  workspaceSlug,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  workspaceSlug: string
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -197,13 +209,13 @@ export function SidebarDrawer({
         <SheetHeader className="sr-only">
           <SheetTitle>메뉴</SheetTitle>
         </SheetHeader>
-        <SidebarBody workspaceSlug={workspaceSlug} onNavigate={() => onOpenChange(false)} />
+        <SidebarBody onNavigate={() => onOpenChange(false)} />
       </SheetContent>
     </Sheet>
   )
 }
 
-export function Sidebar({ collapsed, workspaceSlug }: SidebarProps) {
+export function Sidebar({ collapsed }: SidebarProps) {
   return (
     <aside
       data-app-chrome="sidebar"
@@ -215,7 +227,7 @@ export function Sidebar({ collapsed, workspaceSlug }: SidebarProps) {
         collapsed ? 'w-0 border-r-0' : 'w-60 border-r',
       )}
     >
-      <SidebarBody workspaceSlug={workspaceSlug} />
+      <SidebarBody />
     </aside>
   )
 }

@@ -75,8 +75,8 @@ SI_UNITS = {
     #
     # **차원 이름은 물리량으로 짓는다.** 차원이 같아도(N/m 과 J/m² 는 같다) 뜻이 다른
     # 물성은 다른 이름을 준다 — 잇지 못하는 쪽이 엉뚱한 것끼리 이어지는 쪽보다 낫다.
-    # 눈금(HV·Shore·HR·HBW·HK·GU)은 **넣지 않는다** — 환산할 수 없는 것을 표에 넣으면
-    # 환산할 수 있는 척하게 된다.
+    # 눈금(HV·Shore·HR·HBW·HK·GU · IRHD)은 **넣지 않는다** — 환산할 수 없는 것을 표에 넣으면
+    # 환산할 수 있는 척하게 된다. 눈금은 따로 적는다(`SCALES`).
     "line_force": "N/m",  # 선하중 (박리·택)
     "energy_per_area": "J/m2",  # 단위면적당 에너지
     "resistivity": "ohm.m",  # 체적저항률
@@ -146,6 +146,11 @@ UNITS: dict[str, Unit] = {
         # kgf/mm2 는 국내 성적서에, psi 는 북미 장비에 나온다.
         _u("kgf/mm2", "stress", "9806650"),
         _u("psi", "stress", "6894.757293168"),
+        # **뉴턴 계열의 기준 한 줄**(2026-09-20). 물리적으로 Pa 와 같은데, 조합(ADR 0031)이
+        # 접두어를 풀려면 서명이 같은 줄이 표에 있어야 한다 — 없으면 `kN/mm2`(= 1 GPa,
+        # 규격서가 탄성계수를 이렇게 적는다)·`N/cm2`·`MN/m2` 가 전부 「모르는 단위」 다.
+        # 이 한 줄이 그 계열 전부를 연다. `N/mm2` 는 전부터 별칭(→ MPa)으로 됐다.
+        _u("N/m2", "stress", "1"),
         # **변형률은 물리적으로 무차원이다.** `1` 을 strain 차원에 두면 tan δ 나
         # 비율 같은 다른 무차원 값과 같은 단위를 쓰면서 차원만 달라져, 정의
         # 검증이 서로를 거절한다. 실제로 DMA 정의를 만들다 걸렸다.
@@ -200,6 +205,15 @@ UNITS: dict[str, Unit] = {
         # 기존 앱이 쓰던 단위. 흡수 경로에서 그대로 들어온다.
         _u("tonne/mm3", "density", "1000000000000"),
         _u("1/K", "inverse_temperature", "1"),
+        # **역수 온도에는 영점이 없다.** `1/°C` 는 `1/K` 와 크기가 같다 — 선팽창계수는
+        # 「온도 1도 올릴 때」 의 변화율이고, 1도의 크기는 두 눈금이 같기 때문이다.
+        # (절대온도 `degC` 는 영점이 있어 조합에서 빠지지만, 그 역수는 안 그렇다.)
+        #
+        # 데이터시트는 이 값을 `23 ppm/°C` 로 적는다. 사람이 `2.3e-5 1/K` 로 고쳐
+        # 치게 두면 10⁻⁶ 을 손으로 곱하는 자리가 생기고, 그 자리는 한 번 틀리면
+        # 아무도 못 본다 — 이 저장소가 밀도에서 이미 겪었다(10¹² 배).
+        _u("1/degC", "inverse_temperature", "1"),
+        _u("ppm/degC", "inverse_temperature", "0.000001"),
         _u("1/Pa", "compliance", "1"),
         _u("1/MPa", "compliance", "0.000001"),
         _u("rad", "angle", "1"),
@@ -270,6 +284,43 @@ UNITS: dict[str, Unit] = {
         _u("m3/C", "hall_coefficient", "1"),  # 홀 계수
         _u("m3/(mol.s)", "rate_constant", "1"),  # 반응속도상수
         _u("W/m2", "heat_flux", "1"),  # 열유속
+        # --- mm·N·tonne 계의 기호 — 나가는 파일이 쓴다(ADR 0036, 2026-09-24) ---------------
+        #
+        # 재료·문헌 내보내기가 기본 계(mm·N·tonne)로 나가면서, 카드 블록이 안 드는 역학
+        # 물리량(선하중·표면에너지·파괴인성 …)도 그 계로 옮기게 됐다. 옮길 기호가 **이 표에
+        # 있어야** 계를 유도할 때(`export.systems.derive`) 같은 기호를 찾는다 — 붙박이 계와
+        # 유도한 계가 다른 기호를 쓰면 어느 쪽이 틀렸는지 파일을 열어도 모른다.
+        #
+        # 기호는 SI 기호의 m·kg·Pa·J·W 를 그 계의 mm·tonne·MPa·mJ·mW 로 바꾼 것이다. 인수는
+        # 둘이 지킨다 — 접두어로 지어지는 것은 아래 `test_표와_어긋나지_않는다` 가, tonne·
+        # cycle 이 든 것은 차원식(`systems.EXPONENTS`)과 대조하는 유도 시험이 본다.
+        #
+        # **`mJ` 가 들어오면서 `MJ`(메가줄)는 「대소문자로 갈린다」 로 거절된다** — 글자
+        # 그대로면 메가, 되돌리면 밀리라 10⁹ 배다. `MPa.s` 와 같은 규칙이다(`canonical`).
+        _u("N/mm", "line_force", "1000"),
+        _u("mJ", "energy", "0.001"),
+        _u("mJ/mm", "energy_per_length", "1"),
+        _u("mJ/mm2", "energy_per_area", "1000"),
+        _u("mJ/mm3", "energy_density", "1000000"),
+        _u("mJ/tonne", "specific_energy", "0.000001"),
+        _u("mW/mm2", "heat_flux", "1000"),
+        _u("K.mm2/mW", "thermal_resistance", "0.001"),
+        # 1e6·√0.001 — 조합이 짓는 값 그대로 적는다. 손으로 자르면 표와 조합이 갈린다.
+        _u("MPa.mm0.5", "fracture_toughness", "31622.77660168379331998893544"),
+        _u("tonne/(mm2.s)", "mass_flux", "1000000000"),
+        _u("tonne/(mm.s)", "mass_permeability", "1000000"),
+        _u("tonne/mm2", "areal_density", "1000000000"),
+        _u("mm2/tonne", "specific_area", "0.000000001"),
+        _u("mm3/tonne", "specific_volume", "0.000000000001"),
+        # 음향 임피던스. `MPa.s/mm` 로 적으면 사람이 `mPa.s` 로 읽는다 — 점도(`N.s/mm2`)와
+        # 같은 이유로 힘·시간·길이로 적는다.
+        _u("N.s/mm3", "acoustic_impedance", "1000000000"),
+        _u("mm/cycle", "crack_growth_rate", "0.001"),
+        # 부피 플럭스는 속도(`mm/s`)와 서명이 같아 조합이 안 된다(`compose`) — 표에 적는다.
+        _u("mm3/(mm2.s)", "volumetric_flux", "0.001"),
+        _u("mm3/(N.mm)", "specific_wear_rate", "0.000001"),
+        _u("1/mm3", "number_density", "1000000000"),
+        _u("mm3/(mm2.s.MPa)", "gas_permeance_volumetric", "0.000000001"),
     )
 }
 
@@ -343,7 +394,17 @@ def _styled(symbol: str) -> str:
     다릅니다」 로 막혔고, 선언 물성 147건이 화면에 단위 없이 떴다 — 전부 같은
     단위였다. 곱 기호 셋과 캐럿을 지우는 것뿐이라 다른 단위로 바뀔 길이 없다.
     """
-    return symbol.replace("*", ".").replace("·", ".").replace("⋅", ".").replace("^", "")
+    # **섭씨 기호도 여기서 되돌린다**(2026-09-24). `°C` 하나짜리는 표에 있지만
+    # 조합 안에 들어가면(`ppm/°C` — 데이터시트의 선팽창계수) 아무도 못 읽었다.
+    # 뜻이 바뀔 길이 없는 표기 교체라 위 곱 기호들과 같은 자리다.
+    return (
+        symbol.replace("*", ".")
+        .replace("·", ".")
+        .replace("⋅", ".")
+        .replace("^", "")
+        .replace("℃", "degC")
+        .replace("°C", "degC")
+    )
 
 
 def _case_index() -> dict[str, str]:
@@ -369,9 +430,48 @@ def _case_index() -> dict[str, str]:
 CASE_INDEX = _case_index()
 
 
+#: **눈금** — 단위가 아니라 시험의 읽음이다(2026-10-20). 단위표(`UNITS`)에 넣지 않는다 —
+#: 넣으면 환산할 수 있는 척하게 된다(`HV 200` 과 `HB 200` 은 다른 값이고 환산식이 없다). 문헌
+#: 원본(MaterialTwin)이 정의의 단위 자리에 이 기호를 그대로 들고 있고, 사내 물성 항목은 「시험
+#: 척도」(`scales`)로 고른다. 여기 목록은 **새 정의를 만들 때 받아 줄 눈금 기호**다 — 원본에
+#: 있는 여덟과, 고무 경도 IRHD(사용자 보고: 쇼어는 만들어지는데 IRHD 만 「단위표에
+#: 없습니다」 로 거절돼, 단위 1 에 기호 IRHD 로 만들 수밖에 없었다).
+SCALES: tuple[str, ...] = (
+    "HV",
+    "HBW",
+    "HK",
+    "HR",
+    "ShoreA",
+    "ShoreD",
+    "ShoreOO",
+    "IRHD",
+    "GU",
+)
+
+
+def scale(symbol: str) -> str | None:
+    """눈금 기호의 정본 표기(`shore a` · `ShoreA` → `ShoreA`). 눈금이 아니면 `None`."""
+    key = loose_key(symbol)
+    return next((one for one in SCALES if loose_key(one) == key), None)
+
+
 def loose_key(symbol: str) -> str:
     """표기 차이를 다 지운 비교용 열쇠. **환산에는 안 쓴다** — 같은 글자인지만 본다."""
     return _normalize(_styled(symbol.strip()))
+
+
+def unwrap(text: str) -> str:
+    """`(mm)` · `[N]` 처럼 **한 겹 싼** 단위를 벗긴다. 안 쌌으면 그대로(앞뒤 공백만 뗀다).
+
+    Instron Bluehill 이 단위 줄을 괄호에 싸서 적는다(2026-10-16). 안 벗기면 단위를 몰라
+    원값으로 남는다 — mm 가 m 인 척 저장된다. 가운데의 괄호(`W/(m*K)`)는 건드리지 않는다.
+    """
+    stripped = text.strip()
+    if len(stripped) >= 2 and (stripped[0], stripped[-1]) in (("(", ")"), ("[", "]")):
+        inner = stripped[1:-1]
+        if "(" not in inner and ")" not in inner:
+            return inner.strip()
+    return stripped
 
 
 def canonical(symbol: str) -> str | None:
@@ -468,6 +568,20 @@ BASE_SYMBOLS = frozenset(
     {"m", "g", "s", "K", "N", "Pa", "W", "J", "V", "A", "C", "T", "S", "ohm", "Hz", "mol"}
 )
 
+#: 차원이 없는 **곱수 낱말**. 단위가 아니라 크기라서 서명에 안 들어간다.
+#:
+#: `ppm/K`(선팽창계수) · `ppm`(수분 함량)처럼 데이터시트가 그대로 쓰는 표기를 받기
+#: 위한 것이다. 접두어 표(`PREFIXES`)에 못 넣는 까닭은 접두어가 **밑기호에 붙는**
+#: 글자이기 때문이다 — `ppm` 은 그 자체로 한 낱말이다.
+#:
+#: **`%` 는 여기 없다.** 변형률을 퍼센트로 받는 것을 이미 한 번 접었다(§10) —
+#: 0.2 와 20 이 같은 칸에 섞이면 어느 쪽인지 숫자만 봐서는 못 가른다. `ppm` 은
+#: 그런 혼동이 없다(1 ppm 을 1 로 적는 사람은 없다).
+SCALE_TOKENS: dict[str, Decimal] = {
+    "ppm": Decimal("0.000001"),
+    "ppb": Decimal("0.000000001"),
+}
+
 #: 「글자 + 지수」. 지수는 `m2`·`m0.5`·`m-1` 처럼 붙는다.
 _TOKEN = re.compile(r"^([A-Za-z]+)(-?\d+(?:\.\d+)?)?$")
 
@@ -486,6 +600,9 @@ def _token(text: str) -> tuple[str, Decimal, Decimal] | None:
         return None
     letters, power = matched.groups()
     exponent = Decimal(power) if power else Decimal(1)
+    # 곱수 낱말은 **밑기호가 없다** — 서명에 안 들어가고 크기만 낸다(`ppm/K`).
+    if letters in SCALE_TOKENS:
+        return "", SCALE_TOKENS[letters], exponent
     if letters in BASE_SYMBOLS:
         return letters, Decimal(1), exponent
     prefix = PREFIXES.get(letters[:1])
@@ -522,7 +639,8 @@ def _factors(symbol: str) -> tuple[Signature, Decimal] | None:
             if read is None:
                 return None
             base, prefix, exponent = read
-            powers[base] = powers.get(base, Decimal(0)) + exponent * sign
+            if base:
+                powers[base] = powers.get(base, Decimal(0)) + exponent * sign
             scale *= prefix ** (exponent * sign)
     return tuple(sorted((k, v) for k, v in powers.items() if v != 0)), scale
 
@@ -626,7 +744,12 @@ def from_si(value: float | Decimal | str, symbol: str) -> float:
 
 #: 이름은 다르지만 같은 차원. 변형률·무차원은 물리적으로 하나다 —
 #: 구분해 부르는 것은 사람이 뜻을 알아보기 위해서지 단위가 다르기 때문이 아니다.
-DIMENSION_ALIASES = {"strain": "dimensionless"}
+#: **변형률 속도와 주파수도 하나다**(2026-09-24). 둘 다 `1/s` 인데 표는 그 기호를
+#: 변형률 속도로만 읽는다. 그래서 같은 `1/s` 값이 주파수 자리에 가면 「차원이
+#: 다릅니다」 로 막혔다 — 문헌의 1차 반응 속도상수(광분해·가수분해)가 그 자리다.
+#: 숫자는 바뀌지 않으므로 막을 이유가 없다. 이름은 각자 그대로 쓴다 — 사람이
+#: 「주파수」 라고 읽어야 맞는 자리가 있고, 「변형률 속도」 가 맞는 자리가 있다.
+DIMENSION_ALIASES = {"strain": "dimensionless", "strain_rate": "frequency"}
 
 
 def normalize_dimension(dimension: str) -> str:

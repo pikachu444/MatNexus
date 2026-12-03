@@ -11,7 +11,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardList,
-  Globe2,
+  Combine,
   ListTree,
   Pencil,
   Plus,
@@ -22,7 +22,9 @@ import { DeleteMaterialDialog } from '@/modules/materials/DeleteMaterialDialog'
 import { materialsApi } from '@/modules/materials/api'
 import { FittingPanel } from '@/modules/fitting/FittingPanel'
 import { EditMaterialDialog } from '@/modules/materials/EditMaterialDialog'
+import { MaterialMergeDialog } from '@/modules/materials/MaterialMergeDialog'
 import { MaterialListPanel } from '@/modules/materials/MaterialListPanel'
+import { MaterialPartsTab } from '@/modules/materials/MaterialPartsTab'
 import { SampleExplorer } from '@/modules/materials/SampleExplorer'
 import { NewSampleDialog } from '@/modules/materials/NewSampleDialog'
 import { PropertiesPanel } from '@/modules/statistics/PropertiesPanel'
@@ -30,22 +32,30 @@ import { PropertyCoverageTable } from '@/modules/materials/PropertyCoverageTable
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { LinkedCatalogSection } from '@/modules/catalog/LinkedCatalogSection'
 import { DeclaredPropertiesCard } from '@/modules/materials/DeclaredPropertiesCard'
+import { DeclaredApprovalAsk } from '@/modules/materials/DeclaredApprovalAsk'
 import { tabOf } from '@/modules/materials/tabs'
 import { MasterCurveNotice } from '@/modules/materials/MasterCurveNotice'
 import { groupsApi } from '@/modules/materials/api.groups'
 import { PropertySourcesSheet } from '@/modules/materials/PropertySourcesSheet'
+import { canEdit, lockedTitle } from '@/modules/ownership/access'
+import { AccessLine } from '@/modules/ownership/AccessLine'
+import { useMaybeAuth } from '@/shared/auth/AuthContext'
+import { isDataSteward } from '@/shared/auth/roles'
+import { CodeChip } from '@/shared/components/CodeChip'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
 import { useResource } from '@/shared/hooks/useResource'
-import { formatScalar, fromDisplay } from '@/shared/units'
+import { formatScalar } from '@/shared/units'
 import { RecordName } from '@/shared/components/RecordName'
 
 export default function MaterialDetailPage() {
   const { id = '' } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const material = useResource(() => materialsApi.get(id), [id])
+  // 선언 물성 승인 단추를 세울지(ADR 0049). 제공자 밖(시험)에서는 안 세운다.
+  const steward = isDataSteward(useMaybeAuth()?.user)
   /** 지금 켠 탭. **안내가 눌러서 데려간다** — 「그 시험 보기」 가 말만 하고 사람이
    *  탭을 다시 찾아야 하면 그 안내는 절반만 한 것이다. */
   // **탭을 주소에 담는다.** 「그 재료의 CAE 카드로」 같은 안내가 링크로 보내는데
@@ -80,6 +90,8 @@ export default function MaterialDetailPage() {
   )
   const groupKinds = useResource(() => groupsApi.kinds(), [])
   const [removing, setRemoving] = useState(false)
+  /** 같은 재료를 두 번 등록한 것을 하나로(2026-11-17, VOC 59). */
+  const [merging, setMerging] = useState(false)
 
   const item = material.data
 
@@ -96,10 +108,9 @@ export default function MaterialDetailPage() {
           item ? (
             <span className="inline-flex items-baseline gap-2">
               <RecordName name={item.record_name} />
-              {/* 불변 고유 번호 — 문서·라벨이 이 번호로 재료를 가리킨다. */}
-              <span className="text-muted-foreground font-mono text-sm font-normal">
-                {item.code}
-              </span>
+              {/* 불변 고유 번호 — 문서·라벨이 이 번호로 재료를 가리킨다. **흐린 글씨로만
+                  두었더니 「번호가 안 보인다」 는 말을 들었다**(2026-09-30) — 눌러 복사한다. */}
+              <CodeChip code={item.code} />
             </span>
           ) : (
             '재료'
@@ -135,14 +146,35 @@ export default function MaterialDetailPage() {
                 </Link>
               </Button>
             )}
-            <Button variant="outline" onClick={() => setEditing(true)} disabled={!item}>
+            <Button
+              variant="outline"
+              onClick={() => setEditing(true)}
+              disabled={!item || !canEdit(item.access)}
+              title={lockedTitle(item?.access)}
+            >
               <Pencil className="size-4" />
               수정
             </Button>
             {/* **확인이 없었다.** 누르면 바로 지우려 들었고, 시료가 남아 있으면
                 그제서야 실패 이유가 떴다 — 그리고 거기서 할 수 있는 일이 없었다.
                 이제 무엇이 함께 사라지는지 먼저 보여 준다. */}
-            <Button variant="outline" onClick={() => setRemoving(true)} disabled={!item}>
+            {/* **같은 재료를 두 번 등록했을 때**(VOC 59) — 시료 이동은 시료만 옮겨, 재료에 붙은
+                선언 물성 · 카드 · 기록이 빈 재료와 함께 휴지통으로 갔다. */}
+            <Button
+              variant="outline"
+              onClick={() => setMerging(true)}
+              disabled={!item || !canEdit(item.access)}
+              title={lockedTitle(item?.access)}
+            >
+              <Combine className="size-4" />
+              다른 재료와 합치기
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setRemoving(true)}
+              disabled={!item || !canEdit(item.access)}
+              title={lockedTitle(item?.access)}
+            >
               삭제
             </Button>
           </div>
@@ -157,7 +189,30 @@ export default function MaterialDetailPage() {
         />
       )}
 
+      {/* **누가 고치나를 누르기 전에 말한다**(ADR 0035). 전에는 잠긴 이유가 소속에
+          숨어 있어서, 수정을 눌러 403 을 받고서야 알았다. */}
+      {item && (
+        <div className="-mt-2 mb-3">
+          <AccessLine
+            kind="material"
+            id={item.id}
+            access={item.access}
+            onChanged={material.reload}
+          />
+        </div>
+      )}
+
       <ErrorNotice error={material.error} className="mb-4" />
+
+      {item && (
+        <MaterialMergeDialog
+          materialId={item.id}
+          materialName={item.record_name}
+          open={merging}
+          onClose={() => setMerging(false)}
+          onDone={(done) => navigate(`/materials/${done.target_id}`)}
+        />
+      )}
 
       {item && (
         <DeleteMaterialDialog
@@ -185,34 +240,40 @@ export default function MaterialDetailPage() {
             value={
               item.spec_thickness == null
                 ? '—'
-                : `${item.spec_thickness} ${item.spec_thickness_unit}`
+                : formatScalar(item.spec_thickness, item.spec_thickness_unit)
             }
           />
-          {/* **표시 단위로, 표의 기호로.** 서버가 밀도를 늘 표시 단위(tonne/mm3)로 주므로
-              값을 SI 로 되돌려 다른 화면과 같은 함수로 적는다 — 넣은 단위를 그대로 붙였더니
-              「7850 kg/m3」 과 「7.85e-9 tonne/mm3」 이 한 목록에 섞였다(2026-09-05). */}
+          {/* **표시는 화면의 일이다.** API 는 밀도·두께를 SI 로 준다(2026-09-24) — 다른 칸과 같은
+              함수로 표시 단위(mm · tonne/mm³)로 적는다. 서버가 표시 단위로 주던 때는 여기서
+              SI 로 되돌렸다가 다시 표시 단위로 바꾸는 왕복이 있었다. */}
           <Field
             label="밀도"
             value={
-              item.density == null
-                ? '—'
-                : formatScalar(fromDisplay(item.density, 'kg/m3'), 'kg/m3', 'density')
-            }
-          />
-          <Field label="푸아송비" value={item.poisson_ratio == null ? '—' : String(item.poisson_ratio)} />
-          <Field
-            label="소속"
-            value={
-              item.is_global ? (
-                <Badge variant="outline" className="gap-1">
-                  <Globe2 className="size-3" />
-                  전역
-                </Badge>
+              item.density == null ? (
+                '—'
               ) : (
-                (item.owner_workspace_name ?? '—')
+                <>
+                  {formatScalar(item.density, item.density_unit, 'density')}
+                  <ColumnSource source={item.column_sources?.density} />
+                </>
               )
             }
           />
+          <Field
+            label="푸아송비"
+            value={
+              item.poisson_ratio == null ? (
+                '—'
+              ) : (
+                <>
+                  {String(item.poisson_ratio)}
+                  <ColumnSource source={item.column_sources?.poisson_ratio} />
+                </>
+              )
+            }
+          />
+          {/* 등록한 부서 — 권한이 아니다(ADR 0035). 누가 고치는지는 머리의 한 줄이 말한다. */}
+          <Field label="소속" value={item.owner_workspace_name ?? '—'} />
           <Field label="시료" value={`${item.sample_count}건`} />
           <Field
             label="등록"
@@ -225,10 +286,23 @@ export default function MaterialDetailPage() {
             한 칸에 넣으면 줄바꿈으로 옆 칸의 짝을 밀어낸다.
 
             **재료의 성질이다.** 시료에 있을 때는 로트를 전부 뒤져야 「이 재료
-            어디에 쓰나」 를 알 수 있었다. */}
+            어디에 쓰나」 를 알 수 있었다.
+
+            **여기는 요약이다**(ADR 0064). 부품 50개가 칩으로 늘어서면 머리가 화면을 다
+            먹는다 — 앞의 몇 개와 수만 보이고 줄은 「적용 부품」 탭이 든다. */}
         <dl className="space-y-3 rounded-md border p-4 text-sm">
           <Field label="적용 제품" value={<Uses items={item.applied_products} />} />
           <Field label="적용 파트" value={<Uses items={item.applied_parts} />} />
+          {item.part_count > 0 && (
+            <Button
+              size="sm"
+              variant="link"
+              className="h-auto p-0"
+              onClick={() => setTab('parts')}
+            >
+              적용 부품 {item.part_count.toLocaleString('ko-KR')}줄 보기
+            </Button>
+          )}
         </dl>
         </div>
       )}
@@ -250,6 +324,14 @@ export default function MaterialDetailPage() {
             <TabsTrigger value="properties">물성</TabsTrigger>
             <TabsTrigger value="coverage">물성 지도</TabsTrigger>
             <TabsTrigger value="cards">CAE 카드</TabsTrigger>
+            <TabsTrigger value="parts">
+              적용 부품
+              {item && item.part_count > 0 && (
+                <Badge variant="secondary" className="ml-1.5 px-1.5 font-normal tabular-nums">
+                  {item.part_count}
+                </Badge>
+              )}
+            </TabsTrigger>
           </TabsList>
       {/* **계층을 한 줄로.** 시료 ▸ 시편 ▸ 시험이 아코디언 3단이라, 펼치기
           전에는 무엇이 얼마나 있는지 알 수 없었다 — 「구조가 한눈에 안 들어온다」
@@ -291,8 +373,12 @@ export default function MaterialDetailPage() {
             표에 `[묶음]` 배지로 서고, 만들기는 그 시험종류의 상세 안으로 간다 —
             묶을 방법이 없는 종류에서는 아예 안 뜬다. */}
         <TabsContent value="properties" className="mt-2 min-h-0 flex-1">
+          {/* **재료가 바뀌면 처음부터**(`key`, 2026-11-28 전반 점검) — 재료 A 에서 고른 시험종류 ·
+              카드 종류 거르기가 B 로 가도 남아, 그 종류가 없는 B 의 목록이 텅 비고 「전체」 로 되돌릴
+              칩 줄도 안 섰다. 「… 통계를 남겼습니다」 안내도 B 에 그대로 섰다. */}
           {id && (
             <PropertiesPanel
+              key={id}
               materialId={id}
               declared={item?.declared_properties}
               parameterSets={parameterSets.data ?? []}
@@ -311,7 +397,11 @@ export default function MaterialDetailPage() {
                       material={item}
                       onChanged={() => material.reload()}
                     />
+                    {/* **재료가 바뀌면 새로 선다**(2026-10-04). 이 화면은 다른 재료로 넘어가도
+                        다시 마운트되지 않아, 카드가 앞 재료의 초안을 들고 있다가 새 재료에
+                        통째로 저장한 일이 있다 — 서버는 선언 물성을 갈아 끼운다. */}
                     <DeclaredPropertiesCard
+                      key={item.id}
                       level="재료"
                       list={false}
                       openItem={editingDeclared}
@@ -321,7 +411,21 @@ export default function MaterialDetailPage() {
                         await materialsApi.update(item.id, { declared_properties: rows })
                         material.reload()
                       }}
+                      // **승인은 자료 관리자만**(ADR 0049) — 단추를 미리 가린다. 판정은 서버다.
+                      onApprove={
+                        steward
+                          ? async (declaredItem, approve, note) => {
+                              await (approve
+                                ? materialsApi.approveDeclared(item.id, declaredItem, note)
+                                : materialsApi.unapproveDeclared(item.id, declaredItem))
+                              material.reload()
+                            }
+                          : undefined
+                      }
                     />
+                    {/* **승인을 부탁할 길**(2026-10-15) — 고칠 수 있는 사람에게만. 자료
+                        관리자는 위 단추로 바로 승인한다. */}
+                    {!steward && canEdit(item.access) && <DeclaredApprovalAsk material={item} />}
                   </>
                 )
               }
@@ -333,13 +437,31 @@ export default function MaterialDetailPage() {
             그 거동을 솔버가 읽는 모양으로 굳힌다. 옆 탭인 이유는 입력이 옆
             탭의 대표 곡선이기 때문이다. */}
         <TabsContent value="cards" className="mt-2 min-h-0 flex-1 overflow-y-auto pr-2">
-          {id && <FittingPanel materialId={id} />}
+          {id && (
+            <FittingPanel
+              key={id}
+              materialId={id}
+              onGroupsChanged={() => groupRows.reload()}
+            />
+          )}
         </TabsContent>
 
         {/* 물성 탭이 통계를 곡선·표로 보인다면, 여기는 **무엇이 있고 없나**다 — 시험·선언·
             문헌을 물성 하나 아래 조건·등급과 함께 한 장으로(2026-09-16). */}
         <TabsContent value="coverage" className="mt-2 min-h-0 flex-1 overflow-y-auto pr-2">
           {id && <PropertyCoverageTable materialId={id} />}
+        </TabsContent>
+
+        {/* 「어디에 쓰나」 의 줄 — 파트 · 제품 · 부품코드 · 사업부 · 출처(ADR 0064). */}
+        <TabsContent value="parts" className="mt-2 min-h-0 flex-1 overflow-y-auto pr-2">
+          {item && (
+            <MaterialPartsTab
+              materialId={item.id}
+              editable={canEdit(item.access)}
+              lockedTitle={lockedTitle(item.access)}
+              onChanged={material.reload}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="samples" className="mt-2 min-h-0 flex-1 overflow-y-auto pr-2">
@@ -374,7 +496,11 @@ export default function MaterialDetailPage() {
       <SampleExplorer
         materialId={id}
         samples={samples.data ?? []}
-        onChanged={() => samples.reload()}
+        onChanged={() => {
+          samples.reload()
+          // 머리의 「시료 N건」 은 재료가 센다 — 시료를 지우거나 옮기면 그것도 다시 읽는다(2026-11-28).
+          material.reload()
+        }}
         onAddSample={() => setAddingSample(true)}
         // 주소가 시료·시편을 지목하면 그 자리를 열어 준다 — 시편에는 제 화면이
         // 없어서, 밖에서 「그 시편으로」 보내는 길이 이것뿐이다.
@@ -422,17 +548,58 @@ export default function MaterialDetailPage() {
  * **쉼표로 이으면 어디까지가 한 항목인지 안 보인다.** 「이너 패널, 아우터 패널,
  * 리인포스먼트…」 가 열 개쯤 이어지면 눈이 쉼표를 세게 되고, 값 자체에 띄어쓰기가
  * 있어서 더 그렇다 — 배지는 그 경계를 자리로 말한다.
+ *
+ * **앞의 몇 개만**(ADR 0064). 부품 50개가 배지로 늘어서면 머리가 화면을 다 먹는다 — 나머지는
+ * 수로 말하고 줄은 「적용 부품」 탭이 든다.
  */
-export function Uses({ items }: { items?: string[] | null }) {
+export function Uses({ items, max = 8 }: { items?: string[] | null; max?: number }) {
   const rows = items ?? []
   if (rows.length === 0) return <span className="text-muted-foreground">—</span>
+  const rest = rows.length - max
   return (
     <span className="flex flex-wrap gap-1">
-      {rows.map((one) => (
+      {rows.slice(0, max).map((one) => (
         <Badge key={one} variant="secondary" className="font-normal">
           {one}
         </Badge>
       ))}
+      {rest > 0 && (
+        <Badge variant="outline" className="font-normal" title={rows.slice(max).join(', ')}>
+          외 {rest}개
+        </Badge>
+      )}
+    </span>
+  )
+}
+
+/** 출처 이름 — 선언 물성과 같은 목록(`materials.declared.SOURCES`). */
+const COLUMN_SOURCE_LABELS: Record<string, string> = {
+  literature: '문헌',
+  standard: '규격',
+  datasheet: '제품 데이터시트',
+  millsheet: '밀시트',
+  estimate: '추정',
+}
+
+/**
+ * 기본 칸의 근거(2026-11-14, VOC 50) — 문헌에서 받아 온 값이면 출처 · 문헌 등급, 근거 문서는 마우스를
+ * 대면. 근거가 없으면 「출처 모름」 — 카드가 그 값을 재료 공칭(등급 3)으로 본다.
+ */
+function ColumnSource({
+  source,
+}: {
+  source?: { source: string; reference: string; catalog_tier?: number | null } | null
+}) {
+  if (!source) {
+    return <span className="text-muted-foreground ml-1 text-xs">(출처 모름)</span>
+  }
+  const parts = [
+    COLUMN_SOURCE_LABELS[source.source] ?? source.source,
+    source.catalog_tier ? `문헌 ${source.catalog_tier}등급` : null,
+  ].filter(Boolean)
+  return (
+    <span className="text-muted-foreground ml-1 text-xs" title={source.reference}>
+      ({parts.join(' · ')})
     </span>
   )
 }

@@ -12,25 +12,37 @@ import {
   Boxes,
   ChevronLeft,
   ChevronRight,
-  Download,
-  Globe2,
+  FileSpreadsheet,
   Plus,
   Search,
+  SlidersHorizontal,
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
 
 import { CatalogHits } from '@/modules/catalog/CatalogHits'
+import { ValueRangeFilter } from '@/modules/catalog/ValueRangeFilter'
+import type { ValueRange } from '@/modules/catalog/ValueRangeFilter'
 import { materialsApi } from '@/modules/materials/api'
 import type { BulkDeletePlan } from '@/modules/materials/api'
 import { categoriesOf, familiesOf } from '@/modules/materials/classification'
 import { BulkMaterialDialog } from '@/modules/materials/BulkMaterialDialog'
+import { MaterialSearchFields } from '@/modules/materials/MaterialSearchFields'
+import {
+  EMPTY_DETAIL,
+  detailCount,
+  detailQuery,
+  sameDetail,
+} from '@/modules/materials/materialSearch'
+import type { MaterialDetail } from '@/modules/materials/materialSearch'
 import { NewMaterialDialog } from '@/modules/materials/NewMaterialDialog'
+import { testsApi } from '@/modules/tests/api'
 import { fetchAll } from '@/shared/api/paging'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { AddToBasket } from '@/shared/components/AddToBasket'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
+import { ExportJsonMenu } from '@/shared/components/ExportJsonMenu'
 import {
   ColumnFilter,
   ColumnLabel,
@@ -38,9 +50,10 @@ import {
   FILTER_ROW,
 } from '@/shared/components/ColumnFilter'
 import { downloadFile } from '@/shared/api/client'
+import type { UnitSystem } from '@/shared/api/unitSystems'
 import { PageHeader } from '@/shared/components/PageHeader'
+import { MatchBadge, SearchModeToggle } from '@/shared/components/SearchMode'
 import { Stamp } from '@/shared/components/Stamp'
-import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import {
@@ -56,6 +69,8 @@ import { ROW_FOCUS_STYLE, useRowFocus } from '@/shared/hooks/useRowFocus'
 import { useRowSelection } from '@/shared/hooks/useRowSelection'
 import { useSort } from '@/shared/hooks/useSort'
 import { RecordName } from '@/shared/components/RecordName'
+import type { SearchMode } from '@/shared/searchModes'
+import { formatScalar } from '@/shared/units'
 
 /**
  * 한 쪽에 몇 건. `'all'` 은 200건씩 이어 받아 모은다(`shared/api/paging.ts`).
@@ -72,6 +87,16 @@ export default function MaterialsPage() {
   const collecting = asked.get('collect') === 'material'
   const [query, setQuery] = useState('')
   const [applied, setApplied] = useState('')
+  // **찾는 방식** — 전체 검색과 같은 셋(2026-09-29). 「포함」 하나였을 때는 오타 하나면
+  // 0건이었다. 바꾸면 곧바로 다시 찾는다 — 방식은 고르는 것이지 적는 것이 아니다.
+  const [mode, setMode] = useState<SearchMode>('contains')
+  // **상세 조건** — 이름 말고 다른 것으로. 적는 중(`draft`)과 걸린 것(`detail`)을 가른다 —
+  // 찾기 상자와 같은 이유로, 찾기를 누를 때 건다.
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [draft, setDraft] = useState<MaterialDetail>(EMPTY_DETAIL)
+  const [detail, setDetail] = useState<MaterialDetail>(EMPTY_DETAIL)
+  // **물성 값 범위**(2026-10-04) — 문헌 목록과 같은 칸. 「걸기」 를 누를 때 걸린다.
+  const [valueRange, setValueRange] = useState<ValueRange | null>(null)
   const [registering, setRegistering] = useState(false)
   const [bulk, setBulk] = useState(false)
   const [size, setSize] = useState<PageSize>(PAGE_SIZES[0])
@@ -125,18 +150,30 @@ export default function MaterialsPage() {
 
   const filters = {
     q: applied,
+    // 「포함」 은 서버 기본값이라 안 보낸다 — 주소가 짧고, 내보낸 파일의 조건에도 안 남는다.
+    mode: mode === 'contains' ? undefined : mode,
     name,
     alias,
     code,
     family,
     category,
-    // 값이 `global` 이면 전역만, 부서 slug 면 그 부서만. 서버가 둘을 다른 칸으로
-    // 받는다 — 「전역」 은 소유가 없는 것이라 부서 목록에 낄 수 없다.
-    scope: (scope === 'global' ? 'global' : undefined) as 'global' | undefined,
-    workspace: scope && scope !== 'global' ? scope : undefined,
+    // 부서 slug 면 그 부서가 등록한 것만. 「전역」 칸은 걷었다(ADR 0035) — 부서 없는
+    // 재료는 만들 길이 없고, 그 말을 다른 시스템이 「공식」 으로 읽었다.
+    workspace: scope || undefined,
+    ...detailQuery(detail),
+    value_key: valueRange?.key,
+    value_unit: valueRange?.siUnit,
+    value_min: valueRange?.min,
+    value_max: valueRange?.max,
     sort: sort.key,
     desc: sort.descending,
   }
+  const detailOn = detailCount(detail) + (valueRange ? 1 : 0)
+  // 시험 종류는 **상세 조건을 열 때만** 읽는다 — 목록을 볼 때마다 부를 까닭이 없다.
+  const testTypes = useResource(
+    () => (detailOpen ? testsApi.types() : Promise.resolve([])),
+    [detailOpen]
+  )
 
   // 소속 거르기의 선택지. **부서 이름을 보여야** 「고분자팀 재료」 를 고를 수 있다.
   const workspaces = useResource(() => materialsApi.workspaces(), [])
@@ -146,7 +183,22 @@ export default function MaterialsPage() {
       all
         ? fetchAll((limit, from) => materialsApi.list({ ...filters, limit, offset: from }))
         : materialsApi.list({ ...filters, limit: size, offset }),
-    [applied, name, alias, code, family, category, scope, sort, size, offset, all]
+    [
+      applied,
+      mode,
+      detail,
+      valueRange,
+      name,
+      alias,
+      code,
+      family,
+      category,
+      scope,
+      sort,
+      size,
+      offset,
+      all,
+    ]
   )
 
   async function removePicked() {
@@ -195,25 +247,25 @@ export default function MaterialsPage() {
    * **목록이 서버에 보내는 것과 같은 값을 보낸다** — 여기서 다르게 만들면
    * 「화면에서 본 것」 과 「받아 간 파일」 이 갈리고, 받아 간 쪽이 틀렸다는 것을
    * 알아챌 방법이 없다.
+   *
+   * 값은 고른 단위계 하나로 나간다(ADR 0036) — 밀도·두께·선언 물성이 같은 계다.
    */
-  async function exportJson() {
+  async function exportJson(system: UnitSystem, filename: string) {
     setExporting(true)
+    setFailure(null)
     try {
-      const query = new URLSearchParams()
-      for (const [key, value] of [
-        ['q', applied],
-        ['name', name],
-        ['alias', alias],
-        ['code', code],
-        ['family', family],
-        ['category', category],
-        ['scope', scope === 'global' ? 'global' : ''],
-        ['workspace', scope && scope !== 'global' ? scope : ''],
-      ] as const) {
-        if (value) query.set(key, value)
+      const query = new URLSearchParams({ units: system.key })
+      // **목록의 조건을 그대로 싣는다** — 하나씩 옮겨 적었더니 새 조건(방식·상세)이 생길 때
+      // 여기만 빠질 자리가 됐다. 정렬은 파일에 뜻이 없어 뺀다(서버가 번호순으로 담는다).
+      for (const [key, value] of Object.entries(filters)) {
+        if (key === 'sort' || key === 'desc') continue
+        if (value !== undefined && value !== '') query.set(key, String(value))
       }
-      const suffix = query.toString() ? `?${query}` : ''
-      await downloadFile(`/materials/export${suffix}`, 'matnexus_materials.json')
+      await downloadFile(`/materials/export?${query}`, filename)
+    } catch (caught) {
+      // **받기 실패를 말한다**(2026-10-04). 전에는 잡지 않아 422 · 500 이 나도 화면에 아무것도
+      // 안 떴다 — 사람은 파일이 왔는지 몰라 다시 누르거나, 옛 파일로 일한다.
+      setFailure(caught instanceof Error ? caught : new Error('파일을 받지 못했습니다.'))
     } finally {
       setExporting(false)
     }
@@ -242,12 +294,21 @@ export default function MaterialsPage() {
               <Plus className="size-4" />
               여러 개 등록
             </Button>
+            {/* **부품 정보는 BOM 에서 온다**(ADR 0064) — 한 장에 재료가 여럿이라 재료 화면이 아니라
+                여기서 연다. 재질로 재료를 찾아 나눠 넣는다. */}
+            <Button variant="outline" asChild>
+              <Link to="/materials/parts-import">
+                <FileSpreadsheet className="size-4" />
+                BOM 가져오기
+              </Link>
+            </Button>
             {/* **지금 거른 것을 그대로 받는다.** 화면과 다른 것이 내려오면
                 사람은 그 사실을 모른 채 그 파일로 계산한다. */}
-            <Button variant="outline" onClick={() => void exportJson()} disabled={exporting}>
-              <Download className="size-4" />
-              {exporting ? '내보내는 중…' : 'JSON 내보내기'}
-            </Button>
+            <ExportJsonMenu
+              stem="matnexus_materials"
+              busy={exporting}
+              onExport={(system, filename) => void exportJson(system, filename)}
+            />
             <Button onClick={() => setRegistering(true)}>
               <Plus className="size-4" />
               재료 등록
@@ -257,26 +318,80 @@ export default function MaterialsPage() {
       />
 
       <form
-        className="mb-4 flex gap-2"
+        className="mb-4 space-y-2"
         onSubmit={(event) => {
           event.preventDefault()
           setApplied(query.trim())
+          setDetail(draft)
           // 검색은 결과 집합을 바꾼다. 3페이지에 머문 채로 좁히면 빈 화면이 뜬다.
           setOffset(0)
         }}
       >
-        <div className="relative flex-1">
-          <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-          <Input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="이름 · 별칭 · Grade 로 찾기"
-            className="pl-9"
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[16rem] flex-1">
+            <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
+            {/* **이름 밖의 말도 찾는다**(2026-09-29) — 용도·제조사·로트. 자리표시가
+                「이름 · 별칭 · Grade」 였고 실제로 그것밖에 못 찾았다. */}
+            <Input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="이름 · 별칭 · 번호 · 분류 · 용도 · 제조사 · 로트로 찾기"
+              aria-label="재료 찾기"
+              className="pl-9"
+            />
+          </div>
+          <SearchModeToggle
+            mode={mode}
+            onChange={(next) => {
+              setMode(next)
+              setOffset(0)
+            }}
           />
+          <Button
+            type="button"
+            variant={detailOn > 0 ? 'secondary' : 'ghost'}
+            aria-expanded={detailOpen}
+            onClick={() => setDetailOpen((open) => !open)}
+          >
+            <SlidersHorizontal className="size-4" />
+            상세 조건{detailOn > 0 && ` · ${detailOn}`}
+          </Button>
+          <Button type="submit" variant="secondary">
+            찾기
+          </Button>
         </div>
-        <Button type="submit" variant="secondary">
-          찾기
-        </Button>
+        {detailOpen && (
+          <MaterialSearchFields
+            value={draft}
+            onChange={setDraft}
+            testTypes={testTypes.data ?? []}
+            dirty={!sameDetail(draft, detail)}
+            onReset={() => {
+              // **푸는 것은 곧바로 건다.** 비운 칸을 보고도 목록이 그대로면 초기화가 안 먹은
+              // 것처럼 보인다.
+              setDraft(EMPTY_DETAIL)
+              setDetail(EMPTY_DETAIL)
+              setOffset(0)
+            }}
+          />
+        )}
+        {detailOpen && (
+          <ValueRangeFilter
+            world="internal"
+            applied={valueRange}
+            onApply={(next) => {
+              setValueRange(next)
+              setOffset(0)
+            }}
+          />
+        )}
+        {/* **「비슷」 은 가까운 순이다.** 말하지 않으면 등록순인 줄 알고 열 정렬을 의심한다. */}
+        {mode === 'similar' && applied && (
+          <p className="text-muted-foreground text-xs">
+            「비슷」 은 오타·표기 흔들림과 뜻이 가까운 재료까지 찾아 가까운 순으로 세웁니다 — 열
+            정렬은 같은 가까움 안에서만 먹습니다.
+          </p>
+        )}
       </form>
 
       {/* **분류 피커를 표 위에서 걷어냈다**(v1.128.0). 어느 상자가 어느 열을
@@ -421,8 +536,10 @@ export default function MaterialsPage() {
       {!materials.loading && rows.length === 0 && (
         <div className="text-muted-foreground rounded-md border py-12 text-center text-sm">
           <Boxes className="mx-auto mb-2 size-5 opacity-50" />
-          {applied || family || category
-            ? '조건에 맞는 재료가 없습니다. 검색어나 분류를 넓혀 보세요.'
+          {applied || name || alias || code || family || category || scope || detailOn > 0
+            ? mode === 'similar'
+              ? '조건에 맞는 재료가 없습니다. 검색어나 조건을 넓혀 보세요.'
+              : '조건에 맞는 재료가 없습니다. 검색어나 조건을 넓히거나 「비슷」 으로 찾아 보세요.'
             : '등록된 재료가 없습니다.'}
         </div>
       )}
@@ -546,13 +663,10 @@ export default function MaterialsPage() {
                   <ColumnFilter
                     label="소속"
                     value={scope}
-                    options={[
-                      { value: 'global', label: '전역' },
-                      ...(workspaces.data ?? []).map((one) => ({
-                        value: one.slug,
-                        label: one.name,
-                      })),
-                    ]}
+                    options={(workspaces.data ?? []).map((one) => ({
+                      value: one.slug,
+                      label: one.name,
+                    }))}
                     onChange={(next) => {
                       setScope(next)
                       setOffset(0)
@@ -589,6 +703,8 @@ export default function MaterialsPage() {
                     >
                       <RecordName name={material.record_name} />
                     </Link>
+                    {/* 「비슷」 으로 찾았을 때만 선다 — 왜 걸렸는지 모르면 엉뚱한 결과로 읽힌다. */}
+                    <MatchBadge matched={material.matched} />
                   </TableCell>
                   <TableCell>{material.alias ?? '—'}</TableCell>
                   <TableCell>{material.family}</TableCell>
@@ -596,26 +712,17 @@ export default function MaterialsPage() {
                     {material.category}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
+                    {/* API 는 SI(m)다 — 표시 단위(mm)로 바꾸는 것은 화면의 일이다. */}
                     {material.spec_thickness == null
                       ? '—'
-                      : `${material.spec_thickness} ${material.spec_thickness_unit}`}
+                      : formatScalar(material.spec_thickness, material.spec_thickness_unit)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{material.sample_count}</TableCell>
                   <TableCell>
                     <Stamp at={material.created_at} />
                   </TableCell>
-                  <TableCell>
-                    {material.is_global ? (
-                      <Badge variant="outline" className="gap-1">
-                        <Globe2 className="size-3" />
-                        전역
-                      </Badge>
-                    ) : (
-                      <span className="text-muted-foreground text-sm">
-                        {material.owner_workspace_name ?? '—'}
-                      </span>
-                    )}
-                  </TableCell>
+                  {/* 등록한 부서 — 권한이 아니다(ADR 0035). 누가 고치는지는 상세가 말한다. */}
+                  <TableCell>{material.owner_workspace_name ?? '—'}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

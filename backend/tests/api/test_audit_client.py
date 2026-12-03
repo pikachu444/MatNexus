@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session
 from app.modules.materials.models import Material
 from app.modules.tests import services
 from app.modules.tests.definitions import ensure_builtin_test_types
+from app.modules.tests.legacy_profiles import ensure_builtin_format_profiles
+from app.modules.workspaces.models import Workspace
 
 TRA = Path(__file__).resolve().parents[1] / "fixtures" / "Example.tra"
 
@@ -453,3 +455,587 @@ class Test처리_실행:
         )
         assert done.status_code == 200, done.text
         assert not _actions(client, admin_headers, "processing.run_by_client")
+
+
+#: 문헌 카탈로그에 직접 넣는 정의·출처 — `test_catalog_contribute.py` 와 같은 모양.
+PROPERTY: dict[str, Any] = {
+    "name": "습윤 굴곡탄성률",
+    "domain": "mechanical",
+    "slug": "flexural_modulus_wet",
+    "si_unit": "Pa",
+}
+SOURCE = {"kind": "datasheet", "title": "PA66-GF30 기술자료", "year": 2024}
+
+
+def _mine(
+    client: TestClient, headers: dict[str, str], action: str, target: str
+) -> list[dict[str, Any]]:
+    return [one for one in _actions(client, headers, action) if one["target_id"] == target]
+
+
+def _catalog_value(
+    client: TestClient, headers: dict[str, str], material_id: str, key: str, gpa: float
+) -> Any:
+    return client.post(
+        f"/api/catalog/materials/{material_id}/values",
+        json={
+            "property_key": key,
+            "value_num": gpa,
+            "unit": "GPa",
+            "method": "handbook",
+            "quality_tier": 2,
+            "source": SOURCE,
+        },
+        headers=headers,
+    )
+
+
+class Test등록_문헌_의뢰도_남는다:
+    """**그러고도 샜던 자리**(2026-09-25).
+
+    MCP 쓰기 도구를 경로마다 감사와 맞대 보니 재료·시료·시편 등록, 문헌 카탈로그 쓰기, 측정
+    의뢰 작성이 아무 흔적도 안 남겼다 — AI 가 문헌 값을 지어 넣어도 사람이 넣은 값과 구별할
+    길이 없었다(등록자 칸은 토큰 주인이다). 다시 새지 않게 구조 시험
+    (`test_mcp_writes_audited.py`)이 도구마다 본다. 여기는 **실제로 남는가**를 본다.
+    """
+
+    def test_AI_가_등록한_재료_시료_시편이_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        material_id = _material(client, mcp)
+        sample = client.post(f"/api/materials/{material_id}/samples", json={}, headers=mcp)
+        assert sample.status_code == 201, sample.text
+        specimen = client.post(
+            f"/api/samples/{sample.json()['id']}/specimens",
+            json={"orientation": "MD", "thickness": 1.2, "length_unit": "mm"},
+            headers=mcp,
+        )
+        assert specimen.status_code == 201, specimen.text
+
+        for action, target in (
+            ("material.created_by_client", material_id),
+            ("sample.created_by_client", sample.json()["id"]),
+            ("specimen.created_by_client", specimen.json()["id"]),
+        ):
+            mine = _mine(client, admin_headers, action, target)
+            assert len(mine) == 1, f"AI 가 만들었는데 {action} 이 안 남았다"
+            assert mine[0]["client"] == "mcp"
+        # 시편은 **적은 치수**까지 남긴다 — 응력의 분모라, AI 가 지어 적었는지 볼 자리다.
+        made = _mine(
+            client, admin_headers, "specimen.created_by_client", specimen.json()["id"]
+        )
+        assert made[0]["changes"]["thickness_m"] == pytest.approx(0.0012)
+
+    def test_사람이_등록한_것은_안_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """**규칙을 안 뒤집는다** — 만들기는 원래 감사 대상이 아니다."""
+        material_id = _material(client, admin_headers)
+        sample = client.post(
+            f"/api/materials/{material_id}/samples", json={}, headers=admin_headers
+        ).json()
+        specimen = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD"},
+            headers=admin_headers,
+        ).json()
+        assert not _mine(client, admin_headers, "material.created_by_client", material_id)
+        assert not _mine(client, admin_headers, "sample.created_by_client", sample["id"])
+        assert not _mine(client, admin_headers, "specimen.created_by_client", specimen["id"])
+
+    def test_AI_가_넣은_문헌_정의_재료_값이_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """출처가 붙어도 「그 출처에 정말 그 값이 있나」 는 사람이 확인할 일이다 — 확인이
+        필요한 값을 여기서 고른다."""
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        prop = client.post("/api/catalog/properties", json=PROPERTY, headers=mcp)
+        assert prop.status_code == 201, prop.text
+        key = prop.json()["key"]
+        material = client.post(
+            "/api/catalog/materials",
+            json={"name": "PA66-GF30W", "category": "polymer"},
+            headers=mcp,
+        )
+        assert material.status_code == 201, material.text
+        material_id = material.json()["id"]
+        value = _catalog_value(client, mcp, material_id, key, 5.1)
+        assert value.status_code == 201, value.text
+
+        defined = [
+            one
+            for one in _actions(client, admin_headers, "catalog_property.created_by_client")
+            if one["target_label"] == key
+        ]
+        assert defined and defined[0]["client"] == "mcp"
+        made = _mine(client, admin_headers, "catalog_material.created_by_client", material_id)
+        assert made and made[0]["target_label"] == "PA66-GF30W"
+        value_id = value.json()["value"]["id"]
+        added = _mine(client, admin_headers, "catalog_value.added_by_client", value_id)
+        assert added and added[0]["client"] == "mcp"
+        # 무엇을 넣었는지 이름만으로 읽힌다 — 재료 · 키 = 값(정의 단위로 환산된 것).
+        assert added[0]["target_label"].startswith(f"PA66-GF30W · {key} = ")
+        assert added[0]["changes"] == {"tier": 2, "method": "handbook"}
+
+        # 사람이 화면에서 넣은 값은 안 남는다.
+        human = _catalog_value(client, admin_headers, material_id, key, 5.3)
+        assert human.status_code == 201, human.text
+        human_id = human.json()["value"]["id"]
+        assert not _mine(client, admin_headers, "catalog_value.added_by_client", human_id)
+
+    def test_문헌_값을_지운_것은_사람이_해도_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        """되살릴 수 없고 이미 덱에 실렸을 수 있다 — 삭제는 누가 했든 남긴다(재료·카드 삭제와
+        같은 규칙). **지우기 전의 값**이 기록에 있어야 무엇이 사라졌는지 안다."""
+        prop = client.post("/api/catalog/properties", json=PROPERTY, headers=admin_headers)
+        key = prop.json()["key"]
+        material_id = client.post(
+            "/api/catalog/materials",
+            json={"name": "PA66-DEL", "category": "polymer"},
+            headers=admin_headers,
+        ).json()["id"]
+        made = _catalog_value(client, admin_headers, material_id, key, 5.1)
+        value_id = made.json()["value"]["id"]
+
+        gone = client.delete(f"/api/catalog/values/{value_id}", headers=admin_headers)
+        assert gone.status_code == 204, gone.text
+        entry = _mine(client, admin_headers, "catalog_value.deleted", value_id)
+        assert len(entry) == 1
+        assert not entry[0]["client"], "화면에서 지운 것 — 길은 빈 값이다"
+        assert entry[0]["target_label"].startswith(f"PA66-DEL · {key} = ")
+        assert entry[0]["changes"]["value"] == pytest.approx(5.1e9)
+        assert entry[0]["changes"]["unit"] == "Pa"
+
+        # 없는 값을 지우려 하면 404 이고 아무것도 안 남는다 — 기록은 변경과 한 트랜잭션이다.
+        missing = str(uuid.uuid4())
+        lost = client.delete(f"/api/catalog/values/{missing}", headers=admin_headers)
+        assert lost.status_code == 404
+        assert not _mine(client, admin_headers, "catalog_value.deleted", missing)
+
+    def test_키를_폐기하고_옮긴_일이_남고_미리보기는_안_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        old = client.post(
+            "/api/catalog/properties",
+            json={**PROPERTY, "name": "옛 굴곡탄성률", "slug": "flexural_old"},
+            headers=admin_headers,
+        ).json()["key"]
+        new = client.post("/api/catalog/properties", json=PROPERTY, headers=admin_headers)
+        new_key = new.json()["key"]
+        material_id = client.post(
+            "/api/catalog/materials",
+            json={"name": "PA66-MIG", "category": "polymer"},
+            headers=admin_headers,
+        ).json()["id"]
+        _catalog_value(client, admin_headers, material_id, old, 5.1)
+
+        deprecated = client.post(
+            f"/api/catalog/properties/{old}/deprecate",
+            json={"superseded_by": new_key, "note": "이름이 겹쳐 합친다"},
+            headers=mcp,
+        )
+        assert deprecated.status_code == 200, deprecated.text
+        marked = [
+            one
+            for one in _actions(client, admin_headers, "catalog_property.deprecated_by_client")
+            if one["target_label"] == old
+        ]
+        assert marked and marked[0]["client"] == "mcp"
+        assert marked[0]["changes"] == {"superseded_by": new_key}
+        assert marked[0]["reason"] == "이름이 겹쳐 합친다"
+
+        # 미리보기는 아무것도 안 바꾸니 남길 일이 없다.
+        plan = client.post(
+            f"/api/catalog/properties/{old}/migrate", json={}, headers=admin_headers
+        )
+        assert plan.status_code == 200, plan.text
+        assert not _actions(client, admin_headers, "catalog_property.migrated")
+
+        done = client.post(
+            f"/api/catalog/properties/{old}/migrate",
+            json={"dry_run": False},
+            headers=admin_headers,
+        )
+        assert done.status_code == 200, done.text
+        moved = _actions(client, admin_headers, "catalog_property.migrated")
+        assert len(moved) == 1, "옮긴 일은 사람이 해도 남는다"
+        assert moved[0]["target_label"] == f"{old} → {new_key}"
+        assert moved[0]["changes"]["values"] == 1
+
+    def test_AI_가_지은_측정_의뢰가_남는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """MCP 는 작성 중으로만 짓는다. 의뢰 이력은 누가·언제를 적지만 어느 길로 들어왔는지는
+        모른다 — 그것을 여기 남긴다."""
+        ensure_builtin_test_types(db)
+        db.add(Workspace(slug="reliability", name="신뢰성그룹"))
+        db.commit()
+        body = {
+            "title": "SECC 인장 물성",
+            "purpose": "성형 해석용",
+            "material_hint": "SECC 1.0t",
+            "lab_workspace_slug": "reliability",
+            "items": [{"test_type_key": "tensile", "deliverable": "curves"}],
+            "submit": False,
+        }
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        by_ai = client.post("/api/commissions", json=body, headers=mcp)
+        assert by_ai.status_code == 201, by_ai.text
+        by_hand = client.post("/api/commissions", json=body, headers=admin_headers)
+        assert by_hand.status_code == 201, by_hand.text
+
+        mine = _mine(client, admin_headers, "commission.created_by_client", by_ai.json()["id"])
+        assert mine and mine[0]["client"] == "mcp"
+        assert mine[0]["changes"]["status"] == "draft"
+        hand_id = by_hand.json()["id"]
+        assert not _mine(client, admin_headers, "commission.created_by_client", hand_id)
+
+
+class Test사람만_하던_일을_AI_에게:
+    """**사람만 하던 일을 AI 에게 열면서 남기는 자리**(2026-10-14, ADR 0061).
+
+    채택 · 시험 파일 올리기 · 의뢰 옮기기 · 기준정보 별칭은 화면에서는 감사에 안 남던 일이다.
+    MCP 가 그 일을 하게 되면서 「사람이 한 건가」 가 다시 물어진다 — 채택된 값은 통계 · 카드로
+    가고, 의뢰 상태는 두 부서의 약속이다. 규칙은 같다: **화면에서 한 것은 안 남는다.**
+    """
+
+    def test_AI_가_한_채택과_되돌리기가_남는다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        result = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": STEPS},
+            headers=admin_headers,
+        )
+        assert result.status_code == 201, result.text
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        took = client.post(
+            "/api/processing/adopt-many",
+            json={"items": [{"test_run_id": run_id, "result_id": result.json()["id"]}]},
+            headers=mcp,
+        )
+        assert took.status_code == 200, took.text
+        assert took.json()["changed"] == 1
+        back = client.post(
+            "/api/processing/adopt-many",
+            json={"items": [{"test_run_id": run_id, "result_id": None}]},
+            headers=mcp,
+        )
+        assert back.json()["changed"] == 1
+
+        mine = _mine(client, admin_headers, "results.adopted_by_client", run_id)
+        assert len(mine) == 2, "채택과 되돌리기가 한 줄씩 남는다"
+        assert {one["changes"]["to"] for one in mine} == {result.json()["id"], None}
+        assert all(one["client"] == "mcp" for one in mine)
+
+    def test_사람이_한_채택은_안_남는다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        result = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": STEPS},
+            headers=admin_headers,
+        ).json()
+        took = client.post(
+            "/api/processing/adopt-many",
+            json={"items": [{"test_run_id": run_id, "result_id": result["id"]}]},
+            headers=admin_headers,
+        )
+        assert took.json()["changed"] == 1
+        assert not _actions(client, admin_headers, "results.adopted_by_client")
+
+    def test_AI_가_올린_시험_파일이_남는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """MCP 의 `upload_test_run` 이 보내는 그 폼 — 조건은 JSON 글자로 온다."""
+        ensure_builtin_test_types(db)
+        db.commit()
+        material = client.post(
+            "/api/materials",
+            json={
+                "family": "Metal",
+                "category": "Steel",
+                "grade": "AUDU",
+                "spec_thickness": 1.0,
+            },
+            headers=admin_headers,
+        ).json()
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=admin_headers
+        ).json()
+        specimen = client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD"},
+            headers=admin_headers,
+        ).json()
+        form = {
+            "specimen_id": specimen["id"],
+            "test_type": "tensile",
+            "conditions": "{}",
+            "condition_units": "{}",
+        }
+        by_ai = client.post(
+            "/api/test-runs",
+            data=form,
+            files={"file": ("Example.tra", TRA.read_bytes(), "application/octet-stream")},
+            headers={**admin_headers, "X-Client": "mcp"},
+        )
+        assert by_ai.status_code == 202, by_ai.text
+        by_hand = client.post(
+            "/api/test-runs",
+            data=form,
+            files={"file": ("Example.tra", TRA.read_bytes())},
+            headers=admin_headers,
+        )
+        assert by_hand.status_code == 202, by_hand.text
+
+        mine = _mine(client, admin_headers, "test_run.uploaded_by_client", by_ai.json()["id"])
+        assert mine and mine[0]["changes"]["source_filename"] == "Example.tra"
+        assert not _mine(
+            client, admin_headers, "test_run.uploaded_by_client", by_hand.json()["id"]
+        )
+
+        # **다시 읽기도 남는다**(2026-10-20, MCP `reparse_test_run`) — 곡선이 새로 서고 형식
+        # 고정이 바뀐다. 화면에서 다시 읽은 것은 안 남는다.
+        run_id = by_hand.json()["id"]
+        again = client.post(
+            f"/api/test-runs/{run_id}/reparse",
+            json={"profile_key": None},
+            headers={**admin_headers, "X-Client": "mcp"},
+        )
+        assert again.status_code == 202, again.text
+        reread = _mine(client, admin_headers, "test_run.reparsed_by_client", run_id)
+        assert reread and reread[0]["changes"]["profile_key"] is None
+        by_hand_again = client.post(
+            f"/api/test-runs/{by_ai.json()['id']}/reparse", headers=admin_headers
+        )
+        assert by_hand_again.status_code == 202, by_hand_again.text
+        assert not _mine(
+            client, admin_headers, "test_run.reparsed_by_client", by_ai.json()["id"]
+        )
+
+    def test_AI_가_낸_의뢰가_남는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """작성 중 → 의뢰(접수 대기). 받는 부서에 알림이 가는 일이라 길이 남아야 한다."""
+        ensure_builtin_test_types(db)
+        db.add(Workspace(slug="reliability", name="신뢰성그룹"))
+        db.commit()
+        body = {
+            "title": "SECC 인장 물성",
+            "purpose": "성형 해석용",
+            "material_hint": "SECC 1.0t",
+            "lab_workspace_slug": "reliability",
+            "items": [{"test_type_key": "tensile", "deliverable": "curves"}],
+            "submit": False,
+        }
+        by_ai = client.post("/api/commissions", json=body, headers=admin_headers).json()
+        by_hand = client.post("/api/commissions", json=body, headers=admin_headers).json()
+
+        moved = client.post(
+            f"/api/commissions/{by_ai['id']}/events",
+            json={"status": "submitted"},
+            headers={**admin_headers, "X-Client": "mcp"},
+        )
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["status"] == "submitted"
+        client.post(
+            f"/api/commissions/{by_hand['id']}/events",
+            json={"status": "submitted"},
+            headers=admin_headers,
+        )
+
+        mine = _mine(client, admin_headers, "commission.moved_by_client", by_ai["id"])
+        assert mine and mine[0]["changes"]["from"] == "draft"
+        assert mine[0]["changes"]["to"] == "submitted"
+        assert not _mine(client, admin_headers, "commission.moved_by_client", by_hand["id"])
+
+    def test_AI_가_단_기준정보_별칭이_남는다(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        term = client.post(
+            "/api/vocabularies/manufacturer/terms",
+            json={"value": f"감사제조-{uuid.uuid4().hex[:6]}"},
+            headers=admin_headers,
+        )
+        assert term.status_code == 201, term.text
+        term_id = term.json()["id"]
+        added = client.post(
+            f"/api/vocabularies/manufacturer/terms/{term_id}/aliases",
+            json={"alias": f"AUD-{uuid.uuid4().hex[:6]}"},
+            headers={**admin_headers, "X-Client": "mcp"},
+        )
+        assert added.status_code == 201, added.text
+
+        mine = _mine(client, admin_headers, "vocabulary.alias_added_by_client", term_id)
+        assert mine and mine[0]["client"] == "mcp"
+
+
+FREQ_TEMP = Path(__file__).resolve().parents[1] / "fixtures" / "dma_freq_temp.csv"
+
+
+@pytest.fixture
+def dma_run_id(client: TestClient, admin_headers: dict[str, str], db: Session) -> str:
+    """읽힌 DMA 시험 하나 — 온도 스윕 여섯."""
+    ensure_builtin_test_types(db)
+    ensure_builtin_format_profiles(db)
+    db.commit()
+    material = client.post(
+        "/api/materials",
+        json={
+            "family": "Polymer",
+            "category": "EPDM",
+            "grade": "AUDVE",
+            "spec_thickness": 1.0,
+        },
+        headers=admin_headers,
+    ).json()
+    sample = client.post(
+        f"/api/materials/{material['id']}/samples", json={}, headers=admin_headers
+    ).json()
+    specimen = client.post(
+        f"/api/samples/{sample['id']}/specimens",
+        json={"orientation": "MD"},
+        headers=admin_headers,
+    ).json()
+    created = client.post(
+        "/api/test-runs",
+        data={"specimen_id": specimen["id"], "test_type": "dma_sweep", "conditions": "{}"},
+        files={"file": ("Example FreqTemp2.csv", FREQ_TEMP.read_bytes())},
+        headers=admin_headers,
+    ).json()
+    assert services.parse_run(db, uuid.UUID(created["id"])) == "parsed"
+    return str(created["id"])
+
+
+def _curve(client: TestClient, headers: dict[str, str], run_id: str) -> Any:
+    sweeps = client.get(f"/api/viscoelastic/runs/{run_id}/sweeps", headers=headers).json()
+    ordered = sorted(sweeps["items"], key=lambda one: one["temperature_k"])
+    return client.post(
+        f"/api/viscoelastic/runs/{run_id}/master-curves",
+        json={
+            "reference_temperature_k": ordered[0]["temperature_k"],
+            "method": "manual",
+            "manual_shifts": {
+                str(one["temperature_k"]): -1.0 * index for index, one in enumerate(ordered)
+            },
+        },
+        headers=headers,
+    )
+
+
+class Test표_입력과_점탄성도_남는다:
+    """MCP 에 연 셋(2026-10-15) — 표로 시험 입력 · 마스터커브 · Prony 적합.
+
+    셋 다 곡선 · 카드의 **근거**가 되는 일이다. 표로 넣은 요약값은 통계 · 카드로 가고,
+    마스터커브와 Prony 벌은 점탄성 카드와 덱으로 간다. 규칙은 같다 — 화면은 안 남는다.
+    """
+
+    def test_AI_가_표로_넣은_시험이_남는다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        ensure_builtin_test_types(db)
+        db.commit()
+        material = client.post(
+            "/api/materials",
+            json={
+                "family": "Metal",
+                "category": "Steel",
+                "grade": "AUDIM",
+                "spec_thickness": 1.0,
+            },
+            headers=admin_headers,
+        ).json()
+        sample = client.post(
+            f"/api/materials/{material['id']}/samples", json={}, headers=admin_headers
+        ).json()
+        client.post(
+            f"/api/samples/{sample['id']}/specimens",
+            json={"orientation": "MD", "seq_no": 1},
+            headers=admin_headers,
+        )
+        header = "시편\t방향\t원본 파일명\t항복강도 (MPa)"
+
+        def send(path: str, line: str, headers: dict[str, str]) -> Any:
+            return client.post(
+                path,
+                json={
+                    "sample_id": sample["id"],
+                    "test_type": "tensile",
+                    "values": [header, line],
+                    "create_missing": False,
+                },
+                headers=headers,
+            )
+
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        # 미리보기는 아무것도 안 쓴다 — 남을 것도 없다.
+        assert (
+            send("/api/test-runs/import/preview", "MD-1\tMD\ta.tra\t320", mcp).status_code
+            == 200
+        )
+        by_ai = send("/api/test-runs/import", "MD-1\tMD\ta.tra\t320", mcp)
+        assert by_ai.status_code == 200, by_ai.text
+        by_hand = send("/api/test-runs/import", "MD-1\tMD\tb.tra\t330", admin_headers)
+        assert by_hand.status_code == 200, by_hand.text
+
+        mine = _mine(client, admin_headers, "test_runs.imported_by_client", sample["id"])
+        assert len(mine) == 1, "미리보기 · 화면에서 넣은 것은 안 남는다"
+        assert mine[0]["changes"]["created"] == 1
+        assert mine[0]["changes"]["test_type"] == "tensile"
+
+    def test_AI_가_겹친_마스터커브와_Prony_가_남는다(
+        self, client: TestClient, admin_headers: dict[str, str], dma_run_id: str
+    ) -> None:
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        curve = _curve(client, mcp, dma_run_id)
+        assert curve.status_code == 201, curve.text
+        fit = client.post(
+            f"/api/viscoelastic/master-curves/{curve.json()['id']}/prony", json={}, headers=mcp
+        )
+        assert fit.status_code == 201, fit.text
+
+        built = _mine(client, admin_headers, "master_curve.built_by_client", dma_run_id)
+        assert built and built[0]["changes"]["master_curve_id"] == curve.json()["id"]
+        assert built[0]["changes"]["method"] == "manual"
+        fitted = _mine(client, admin_headers, "prony.fitted_by_client", dma_run_id)
+        assert fitted and fitted[0]["changes"]["prony_fit_id"] == fit.json()["id"]
+        # **맡겼으면 고른 항 수가 남는다** — 요청한 값(None)만 남기면 무엇이 됐는지 모른다.
+        assert fitted[0]["changes"]["terms"] == len(fit.json()["terms"])
+        assert fitted[0]["changes"]["terms_asked"] is None
+
+    def test_AI_가_지은_온도별_탄성률_표가_남고_화면은_안_남는다(
+        self, client: TestClient, admin_headers: dict[str, str], dma_run_id: str
+    ) -> None:
+        """DMA 온도별 카드의 근거(2026-10-25) — MCP 가 카드를 지으며 표를 만든다."""
+        sweeps = client.get(
+            f"/api/viscoelastic/runs/{dma_run_id}/sweeps", headers=admin_headers
+        ).json()["items"]
+        low = max(one["minimum_frequency_hz"] for one in sweeps)
+        high = min(one["maximum_frequency_hz"] for one in sweeps)
+        url = f"/api/viscoelastic/runs/{dma_run_id}/modulus-tables"
+        by_hand = client.post(url, json={"frequency_hz": low}, headers=admin_headers)
+        assert by_hand.status_code == 201, by_hand.text
+        assert not _mine(client, admin_headers, "modulus_table.built_by_client", dma_run_id)
+        mcp = {**admin_headers, "X-Client": "mcp"}
+        by_ai = client.post(url, json={"frequency_hz": (low * high) ** 0.5}, headers=mcp)
+        assert by_ai.status_code == 201, by_ai.text
+        (entry,) = _mine(client, admin_headers, "modulus_table.built_by_client", dma_run_id)
+        assert entry["changes"]["modulus_table_id"] == by_ai.json()["id"]
+        assert entry["changes"]["rows"] == len(by_ai.json()["rows"])
+
+    def test_화면에서_겹친_것은_안_남는다(
+        self, client: TestClient, admin_headers: dict[str, str], dma_run_id: str
+    ) -> None:
+        curve = _curve(client, admin_headers, dma_run_id)
+        assert curve.status_code == 201, curve.text
+        client.post(
+            f"/api/viscoelastic/master-curves/{curve.json()['id']}/prony",
+            json={"terms": 2},
+            headers=admin_headers,
+        )
+        assert not _mine(client, admin_headers, "master_curve.built_by_client", dma_run_id)
+        assert not _mine(client, admin_headers, "prony.fitted_by_client", dma_run_id)

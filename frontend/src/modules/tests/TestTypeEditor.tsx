@@ -17,7 +17,8 @@
 import { useEffect, useState } from 'react'
 import { Lock, Plus, Rows3, Trash2 } from 'lucide-react'
 
-import { WorkspacePicker } from '@/modules/workspaces/WorkspacePicker'
+import { RegisteringWorkspaceField } from '@/modules/workspaces/RegisteringWorkspaceField'
+import { defaultRegisteringSlug } from '@/modules/workspaces/registering'
 import { testsApi } from '@/modules/tests/api'
 import { useAuth } from '@/shared/auth/AuthContext'
 import type { Parser, StandardCondition, TestType, TestTypeCapability } from '@/modules/tests/api'
@@ -67,7 +68,17 @@ interface ConditionRow {
   is_required: boolean
   /** 어느 표준 조건인가. **비우면 서버가 이름으로 짐작한다**(`temp` → 온도). */
   canonical_key: string | null
+  /**
+   * 「선택」 조건의 보기 — 쉼표로 적은 글자 그대로. **받은 것을 그대로 돌려보낸다**(2026-11-28):
+   * 전에는 늘 `null` 을 보내 라벨만 고쳐도 DMA 「변형 모드」 의 보기가 지워졌다.
+   */
+  choices: string
   existing: boolean
+}
+
+/** 쉼표로 적은 보기를 목록으로 — 빈 것 · 겹친 것은 뺀다. */
+function choiceList(text: string): string[] {
+  return [...new Set(text.split(',').map((one) => one.trim()).filter(Boolean))]
 }
 
 interface Props {
@@ -89,15 +100,7 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
     () => (open ? testsApi.standardConditions() : Promise.resolve([])),
     [open]
   )
-  /** 내가 관리자인 부서만. 아닌 부서 것으로 만들면 서버가 거절한다. */
-  const managed = (user?.memberships ?? [])
-    .filter((membership) => membership.role === 'manager')
-    .map((membership) => ({
-      slug: membership.slug,
-      name: membership.name,
-      path: membership.path,
-      depth: membership.depth,
-    }))
+  /** 등록 부서 — `null` 이면 부서 없이(자료 관리자만). 권한이 아니다(ADR 0035 3단계). */
   const [owner, setOwner] = useState<string | null>(null)
   const [form, setForm] = useState({
     key: '',
@@ -120,7 +123,7 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
   useEffect(() => {
     if (!open) return
     setError(null)
-    setOwner(type?.owner_workspace_slug ?? null)
+    setOwner(type ? type.owner_workspace_slug : defaultRegisteringSlug(user))
     setForm({
       key: type?.key ?? '',
       label: type?.label ?? '',
@@ -148,9 +151,13 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
         si_unit: field.si_unit,
         is_required: field.is_required,
         canonical_key: field.canonical_key ?? null,
+        choices: (field.choices ?? []).join(', '),
         existing: true,
       }))
     )
+    // `user` 는 일부러 안 건다 — 토큰이 갱신될 때마다 로그인 정보가 새로 오는데, 그때마다
+    // 쓰던 폼이 처음으로 돌아가면 안 된다. 등록 부서의 기본값은 열 때 한 번 정한다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, type])
 
   async function save() {
@@ -163,7 +170,8 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
         description: form.description || null,
         parser_key: form.parser_key || null,
         is_active: form.is_active,
-        sort_order: type?.channels.length ? 0 : 0,
+        // **차례도 받은 것을 그대로.** 늘 0 을 보내 라벨만 고쳐도 종류가 목록 맨 앞으로 갔다.
+        sort_order: type?.sort_order ?? 0,
         // **받은 것을 그대로 돌려보낸다.** 정의는 한 벌 통째로 갈아 끼우므로
         // `null` 을 박으면 부서가 올려 둔 한도가 저장 한 번에 사라진다.
         // `null` 자체는 "전역 설정을 따른다" 는 뜻이라 새로 만들 때는 맞다.
@@ -182,7 +190,7 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
           value_type: field.value_type,
           dimension: field.dimension,
           si_unit: field.si_unit,
-          choices: null,
+          choices: field.value_type === 'choice' ? choiceList(field.choices) : null,
           is_required: field.is_required,
           sort_order: index * 10,
           canonical_key: field.canonical_key,
@@ -245,24 +253,11 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
         <ErrorNotice error={parsers.error ?? error} />
 
         <div className="space-y-1.5">
-          <Label className="text-xs">누구 것인가</Label>
+          <Label className="text-xs">등록 부서</Label>
           {creating ? (
             <>
-              <WorkspacePicker
-                workspaces={managed}
-                value={owner}
-                onChange={setOwner}
-                placeholder={
-                  user?.is_system_admin ? '전역 — 모든 부서가 씁니다' : '부서를 고르세요'
-                }
-                className="w-full"
-                emptyLabel="관리하는 부서가 없습니다"
-              />
+              <RegisteringWorkspaceField value={owner} onChange={setOwner} />
               <p className="text-muted-foreground text-xs">
-                {user?.is_system_admin
-                  ? '비워 두면 전역입니다 — 모든 부서가 쓰고, 시스템 관리자만 고칠 수 있습니다.'
-                  : '부서 관리자인 부서만 고를 수 있습니다. 전역은 시스템 관리자가 만듭니다.'}
-                {' '}
                 <b>채널 이름은 전사에서 뜻이 같아야 합니다</b> — 이미 다른 종류가 쓰는
                 이름을 다른 차원·단위로 정의하면 서버가 거절합니다. 곡선을 겹쳐 그릴 때
                 축이 어긋나기 때문입니다.
@@ -270,15 +265,12 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
             </>
           ) : (
             <p className="text-sm">
-              {type?.is_global ? (
-                <>
-                  <b>전역</b> — 모든 부서가 씁니다. 시스템 관리자만 고칠 수 있습니다.
-                </>
-              ) : (
-                <>
-                  <b>{type?.owner_workspace_name}</b> 소유
-                </>
-              )}
+              <b>{type?.owner_workspace_name ?? '부서 없음'}</b>
+              <span className="text-muted-foreground">
+                {' '}
+                — 등록자 {type?.access?.registrant ?? '없음'} · 편집 부서{' '}
+                {type?.access?.edit_workspace ?? '없음'}
+              </span>
             </p>
           )}
         </div>
@@ -378,6 +370,7 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
                   si_unit: row.si_unit,
                   is_required: row.is_required,
                   canonical_key: null,
+                  choices: '',
                   // **새 줄이다.** 잠금은 이미 저장돼 있던 줄에만 걸린다.
                   existing: false,
                 })),
@@ -449,6 +442,7 @@ export function TestTypeEditor({ type, open, onClose, onSaved }: Props) {
                 si_unit: 'K',
                 is_required: false,
                 canonical_key: null,
+                choices: '',
                 existing: false,
               },
             ])
@@ -490,6 +484,7 @@ interface RowLike {
   is_required: boolean
   value_type?: string
   canonical_key?: string | null
+  choices?: string
   existing: boolean
 }
 
@@ -683,6 +678,20 @@ function RowEditor({
                     ))}
                   </SelectContent>
                 </Select>
+              </div>
+            )}
+
+            {withValueType && row.value_type === 'choice' && (
+              <div className="w-48 space-y-1">
+                <Label className="text-muted-foreground text-xs">보기 (쉼표로)</Label>
+                {/* **보기가 없으면 어떤 값도 못 받는다** — 서버가 저장을 거절한다. */}
+                <Input
+                  className="h-8"
+                  value={row.choices ?? ''}
+                  placeholder="인장, 압축, 전단"
+                  aria-label={`${row.key || '조건'} 보기`}
+                  onChange={(event) => onChange(index, { choices: event.target.value })}
+                />
               </div>
             )}
 

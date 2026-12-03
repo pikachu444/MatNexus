@@ -58,6 +58,10 @@ ORIENTATIONS = ("MD", "TD", "DD", "NA")
 #: 그날이 오면 자릿수를 늘리는 마이그레이션 한 장이면 된다.
 MATERIAL_CODE_SEQ = Sequence("material_code_seq", metadata=Base.metadata, maxvalue=999_999)
 
+#: 시료 · 시편 번호의 채번기(ADR 0043) — 재료와 같은 까닭으로 maxvalue 를 둔다.
+SAMPLE_CODE_SEQ = Sequence("sample_code_seq", metadata=Base.metadata, maxvalue=999_999)
+SPECIMEN_CODE_SEQ = Sequence("specimen_code_seq", metadata=Base.metadata, maxvalue=999_999)
+
 
 class Material(Base):
     """재료 규격.
@@ -183,8 +187,9 @@ class Material(Base):
     쓰는 것은 시편의 실측 두께(`Specimen.thickness_m`)다. 1.0t 판재를 재면
     0.98 이 나오는데, 둘을 합치면 규격이 흔들리거나 계산이 틀린다."""
 
-    # 용도(적용 제품·부위)는 `material_uses` 에 있다. 한 재료가 여러 제품에
-    # 들어가는 것이 보통이라 칸 하나로는 못 담는다 — v1.89.0 에 옮겼다.
+    # 용도(적용 제품·부위)는 적용 부품(`material_parts`) 줄에 있다. 한 재료가 여러 부품에
+    # 들어가는 것이 보통이라 칸 하나로는 못 담는다 — v1.89.0 에 칸에서 옮겼고, ADR 0064 에서
+    # 부품코드 · 사업부 · 출처를 함께 담는 줄이 됐다.
 
     density_si: Mapped[float | None] = mapped_column(Float, nullable=True)
     """공칭 밀도 SI(kg/m³). 문헌값·등급값이다.
@@ -202,6 +207,13 @@ class Material(Base):
 
     전에는 시료에 있었다. 로트 5개에 0.3 을 다섯 번 적어야 했고, 그중 하나를
     0.28 로 고치면 같은 재료가 두 값을 갖게 됐다."""
+
+    column_evidence: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default="{}"
+    )
+    """기본 칸(`density` · `poisson_ratio`)의 **근거** — 선언 물성 줄과 같은 모양(2026-11-14,
+    VOC 50). 문헌에서 받아 온 값이면 출처 · 근거 문서 · 문헌 등급을 든다. 없으면 출처를 모르는
+    값이다(카드 등급 3). `materials/column_evidence.py` 가 쓴다."""
 
     declared_properties: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, default=list, server_default="[]"
@@ -245,7 +257,19 @@ class Material(Base):
         PgUUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True
     )
     """소유 컬럼 이름 규약(개발계획 Phase 1-3). 이 이름을 쓰면 계정 삭제 시
-    자료 승계가 자동으로 편입된다."""
+    자료 승계가 자동으로 편입된다. **고칠 권한의 첫째 자리다**(ADR 0035)."""
+    edit_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    """**편집을 받은 부서**(ADR 0035). 등록자 말고 이 부서 사람도 고친다. 비어 있으면
+    등록자와 자료 관리자만 고친다.
+
+    소속(`owner_workspace_id`)과 다른 칸이다 — 소속은 누구 팀 자료인지와 이름이
+    겹치는 범위를 정하고, 이 칸은 권한만 정한다. 둘을 한 칸에 두면 「새 자료는
+    등록자만」 을 표현할 수 없다(소속은 비울 수 없다). 부서를 지우면 부여만 끊긴다."""
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -263,33 +287,44 @@ class Material(Base):
 USE_AXES = ("product", "part")
 
 
-class MaterialUse(Base):
-    """재료의 용도 한 줄 — 적용 제품 또는 적용 파트.
+#: 적용 부품의 출처 — 직접 입력 · BOM 가져오기 · 예전 「적용 제품 · 파트」 칸에서 옮겨 온 것.
+PART_SOURCES = ("manual", "bom", "legacy")
 
-    ## 왜 칸이 아니라 표인가
 
-    한 재료가 여러 제품에 들어간다. 도어 이너용 강판이 후드 이너에도 쓰이고,
-    부위도 마찬가지다. 칸 하나로 받던 동안 사람들은 `도어이너/후드이너` 처럼
-    **한 칸에 두 값을 밀어 넣었고**, 그러면 기준정보가 그 덩어리를 새 용어로
-    만든다 — 「도어 이너」 로는 검색이 안 되고 「쓰는 곳」 도 갈라진다.
+class MaterialPart(Base):
+    """재료가 쓰이는 **부품 한 줄** — 파트명 · 제품 · 부품코드 · 사업부 · 출처(ADR 0064).
+
+    ## 왜 칩이 아니라 줄인가
+
+    처음에는 「적용 제품」 · 「적용 파트」 를 따로 칩으로 받았다(`material_uses`, v1.89.0 —
+    한 칸에 `도어이너/후드이너` 를 밀어 넣던 것을 막으려고). 그런데 한 재료가 **부품 50개**에
+    들어가자(2026-10-21 사용자 보고) 칩 스무 개 상한에 걸렸고, 무엇보다 「어느 제품의 어느
+    파트인지」 · 부품코드 · 사업부를 담을 자리가 없었다. BOM 에서 오는 것은 이 넷이 한 줄이다.
+
+    ## 이름 셋은 기준정보다
+
+    파트명 · 제품 · 사업부는 기준정보 값(축 `part` · `product` · `division`)을 가리킨다(ADR
+    0010) — 이름을 고치거나 합치면 여기도 따라오고, 「쓰는 곳」 을
+    센다(`vocabulary._COUNT_SOURCES`).
+    **부품코드는 글자 그대로다** — 사업부 · BOM 마다 체계가 달라 기준정보로 묶을 것이 아니다.
+
+    ## 같은 줄은 서비스가 가린다
+
+    같은 BOM 을 두 번 붙여넣는 것이 가장 흔하다 — 파트 · 제품 · 부품코드 · 사업부의 비교키가
+    같으면
+    같은 줄이다(`parts._row_key`). 열쇠를 칸으로 저장하지 않는다: 기준정보 이름을 고치거나
+    합치면
+    이 표의 이름이 SQL 로 바뀌는데(`vocabulary.rename` · `merge`) 저장해 둔 열쇠는 그대로
+    남는다.
 
     ## 이름에는 안 들어간다
 
-    Grade 와 달리 용도를 고쳐도 재료 이름이 안 바뀐다(ADR 0004). 그래서 연쇄
-    변경 훅이 필요 없고, 여기서 값을 늘리거나 줄여도 하위 이름이 흔들리지 않는다.
-
-    ## 문자열과 term 을 함께 든다
-
-    나머지 축과 같은 Expand 단계다(ADR 0010) — 읽는 쪽이 아직 문자열을 본다.
-    어긋남은 `vocabulary.drift` 가 이 표까지 센다.
+    Grade 와 달리 고쳐도 재료 이름이 안 바뀐다(ADR 0004). 재료 응답의 `applied_products` ·
+    `applied_parts` 는 이 줄들에서 뽑은 이름 목록이다(`parts.summary`) — 목록 · 검색 · MCP 가
+    그대로 읽는다.
     """
 
-    __tablename__ = "material_uses"
-    __table_args__ = (
-        # 같은 재료에 같은 용도를 두 번 적을 이유가 없다. 목록에 같은 칩이 둘
-        # 보이면 사람은 둘 중 하나가 다른 뜻이라고 읽는다.
-        UniqueConstraint("material_id", "axis", "term_id", name="uq_material_uses_axis_term"),
-    )
+    __tablename__ = "material_parts"
 
     id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -297,15 +332,36 @@ class MaterialUse(Base):
     material_id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("materials.id"), index=True
     )
-    axis: Mapped[str] = mapped_column(String(20), index=True)
-    """`product` 또는 `part`. `USE_AXES` 를 본다."""
-
-    term_id: Mapped[uuid.UUID] = mapped_column(
+    part_term_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("vocabulary_terms.id"), index=True
     )
-    value: Mapped[str] = mapped_column(String(100))
-    position: Mapped[int] = mapped_column(Integer, default=0)
-    """사람이 적은 순서. 첫 번째가 대표값처럼 읽히므로 흔들리면 안 된다."""
+    part_name: Mapped[str | None] = mapped_column(String(200))
+    product_term_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("vocabulary_terms.id"), index=True
+    )
+    product_name: Mapped[str | None] = mapped_column(String(200))
+    part_code: Mapped[str | None] = mapped_column(String(100), index=True)
+    """부품코드(품번) — 글자 그대로. 사업부마다 체계가 달라 기준정보가 아니다."""
+    division_term_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("vocabulary_terms.id"), index=True
+    )
+    division_name: Mapped[str | None] = mapped_column(String(200))
+    source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual")
+    """`manual` · `bom` · `legacy`(예전 칩에서 옮김)."""
+    source_ref: Mapped[str | None] = mapped_column(String(200))
+    """어느 BOM 에서 왔나 — 사람이 적은 이름(파일명 · 모델명)."""
+    note: Mapped[str | None] = mapped_column(Text)
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    """사람이 적은 순서. 이름 목록(`applied_*`)이 이 차례로 선다."""
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class Sample(Base):
@@ -358,6 +414,14 @@ class Sample(Base):
     )
 
     seq_no: Mapped[int] = mapped_column(Integer)
+    code: Mapped[str] = mapped_column(
+        String(20),
+        unique=True,
+        server_default=text("'S-' || lpad(nextval('sample_code_seq')::text, 6, '0')"),
+    )
+    """**불변 고유 번호** — `S-000041`(ADR 0043). 이름은 밑줄로 엮여 길고 재료 개명 · 다른
+    두께로 옮기기에 따라 바뀐다 — 말 · 문서 · 라벨이 가리킬 손잡이는 이것이다. 지워도
+    재사용하지 않는다."""
     record_name: Mapped[str] = mapped_column(String(300), index=True)
     alias: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
@@ -434,6 +498,14 @@ class Sample(Base):
     registered_by_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True
     )
+    edit_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    """편집을 받은 부서(ADR 0035) — 등록자 말고 이 부서 사람도 고친다. 뜻은
+    `Material.edit_workspace_id` 와 같다. 소속(`workspace_id`)은 권한이 아니다."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -496,6 +568,14 @@ class Specimen(Base):
     seq_no: Mapped[int] = mapped_column(Integer)
     orientation: Mapped[str] = mapped_column(String(10), index=True)
     """MD/TD/DD/NA. 이름의 한 칸이므로 비울 수 없다 — 모르면 `NA`."""
+    code: Mapped[str] = mapped_column(
+        String(20),
+        unique=True,
+        server_default=text("'P-' || lpad(nextval('specimen_code_seq')::text, 6, '0')"),
+    )
+    """**불변 고유 번호** — `P-000187`(ADR 0043). 이름은 밑줄로 엮여 길고 재료 개명 · 다른
+    두께로 옮기기에 따라 바뀐다 — 말 · 문서 · 라벨이 가리킬 손잡이는 이것이다. 지워도
+    재사용하지 않는다."""
     record_name: Mapped[str] = mapped_column(String(300), index=True)
 
     standard: Mapped[str | None] = mapped_column(String(100), nullable=True)
@@ -545,6 +625,14 @@ class Specimen(Base):
     registered_by_id: Mapped[uuid.UUID | None] = mapped_column(
         PgUUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True
     )
+    edit_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    """편집을 받은 부서(ADR 0035) — 등록자 말고 이 부서 사람도 고친다. 뜻은
+    `Material.edit_workspace_id` 와 같다. 소속(`workspace_id`)은 권한이 아니다."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -583,8 +671,18 @@ class MaterialParameterSet(Base):
     __table_args__ = (
         # 같은 재료에 같은 출처의 같은 벌을 두 번 담지 않는다. 논문이 다르면
         # `source_ref` 가 달라 둘 다 남는다 — **후보를 여럿 두는 것이 목적이다.**
+        #
+        # **출처 문헌 재료가 열쇠에 든다**(2026-11-15). 출처 이름(`set_id`)이 빈 벌은
+        # `source_ref` 가 둘 다 "" 라, 다른 문헌 재료에서 받은 같은 모델의 벌이 서로를 조용히
+        # 덮었다. 손으로 적은 벌(`catalog_material_id` 없음)끼리도 같은 규칙이어야 해서 NULL 을
+        # 같은 값으로 본다(`nulls_not_distinct`).
         UniqueConstraint(
-            "material_id", "model", "source_ref", name="uq_material_parameter_sets"
+            "material_id",
+            "model",
+            "catalog_material_id",
+            "source_ref",
+            name="uq_material_parameter_sets",
+            postgresql_nulls_not_distinct=True,
         ),
     )
 
@@ -610,6 +708,12 @@ class MaterialParameterSet(Base):
     source_ref: Mapped[str] = mapped_column(String(200), default="")
     """출처를 가리키는 손잡이 — 문헌이면 `set_id`, 손으로 적었으면 사람이 준 이름.
     **같은 재료의 두 벌을 가르는 열쇠**라 빈 문자열도 값으로 쓴다."""
+    catalog_material_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), index=True, nullable=True
+    )
+    """어느 **문헌 재료**에서 받아 왔나(2026-11-15). `source_ref` 와 함께 열쇠다 — 출처 이름이
+    빈 벌끼리 문헌 재료가 다르면 다른 벌이다. 손으로 적은 벌 · 이 칸이 생기기 전의 줄은 비어
+    있다. **FK 를 안 건다** — `property_key` 와 같은 판단(이관이 문헌 재료를 지웠다 넣는다)."""
     source_detail: Mapped[str | None] = mapped_column(Text)
     """어느 논문·데이터시트인가. 값만 있고 근거가 없으면 나중에 되짚을 수 없다."""
     quality_tier: Mapped[int | None] = mapped_column()
@@ -628,4 +732,42 @@ class MaterialParameterSet(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MaterialApprovalRequest(Base):
+    """선언 값 **승인 요청** 한 번 — 자료 관리자에게 부탁한 기록(2026-10-16).
+
+    부탁은 알림으로 가지만, 알림은 받는 사람마다 마지막 키 하나만 견줘서 사이에 다른
+    요청이 끼면 같은 부탁이 다시 갔다(2026-10-15 의 한계). 카드는 코멘트로 하루 한 번을
+    막는데 재료에는 적어 둘 자리가 없었다 — 여기가 그 자리다. 「승인 대기 값」 화면의
+    「요청됨」 도 이것을 읽는다.
+
+    상태가 아니다 — 큐도 아니다(ADR 0049 결정 5). 승인 여부는 값의 `approval` 이 말하고, 이
+    줄은 「누가 언제 부탁했나」 만 남긴다.
+    """
+
+    __tablename__ = "material_approval_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    material_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("materials.id", ondelete="CASCADE"), index=True
+    )
+    pending: Mapped[int] = mapped_column(Integer)
+    """부탁할 때 센 승인 대기 값 수(재료와 그 시료)."""
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    client: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    """사람이 아닌 길(`mcp` …)로 들어왔으면 그 이름 — 화면은 「AI(MCP) 경유」 로 적는다."""
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        # 요청한 사람 — 계정을 지우면 「알 수 없음」(SET NULL). 승계하지
+        # 않는다(`dependents.AUTHORED`).
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
     )

@@ -19,6 +19,7 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 
 import { DENSITY_UNIT, materialsApi } from '@/modules/materials/api'
+import { editableText, unreadableMessage, unreadableNumbers } from '@/shared/units'
 import type { Sample } from '@/modules/materials/api'
 import { SampleFields, samplePayload } from '@/modules/materials/SampleFields'
 import type { SampleForm } from '@/modules/materials/SampleFields'
@@ -50,7 +51,8 @@ function initial(sample: Sample): SampleForm {
     primary_vendor: sample.primary_vendor ?? '',
     sales_type: sample.sales_type ?? '',
     production_date: sample.production_date ?? '',
-    density: sample.density == null ? '' : String(sample.density),
+    // API 는 SI 다 — 상자는 표시 단위(tonne/mm³)로 받는다(재료 수정 창과 같다).
+    density: editableText(sample.density, sample.density_unit),
     note: sample.note ?? '',
   }
 }
@@ -69,6 +71,13 @@ export function EditSampleDialog({ sample, open, onClose, onSaved }: Props) {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    // **숫자로 못 읽는 밀도는 보내지 않는다**(2026-11-28) — `NaN` 이 `null` 로 가 이 로트의 실측
+    // 밀도가 지워진 채 닫혔다.
+    const unreadable = unreadableNumbers([['밀도', form.density]])
+    if (unreadable.length > 0) {
+      setFailure(unreadableMessage(unreadable))
+      return
+    }
     setBusy(true)
     setFailure(null)
     try {

@@ -17,12 +17,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from matcore import ParamSpec, Produced, register
+from matcore import ParamSpec, Produced, register, slopes
 from matcore.processing import (
     Frame,
     ProcessingError,
@@ -76,6 +78,46 @@ def _pair(frame: Frame, options: dict[str, Any]) -> tuple[np.ndarray, np.ndarray
     _require_dimensionless_strain(frame, strain_key)
     _require_pascal_stress(frame, stress_key)
     return strain, stress, strain_key, stress_key
+
+
+def _already_true(key: str) -> bool:
+    """이미 진(true) 값인 열인가 — 이 모듈의 `stress_true` · 장비가 보낸 `true_stress`."""
+    words = key.lower().split("_")
+    return key in (TRUE_STRAIN, TRUE_STRESS, PLASTIC_STRAIN) or "true" in words
+
+
+def _require_engineering(strain_key: str, stress_key: str) -> None:
+    """진응력 변환에 **이미 진 값인 열**을 넣지 못하게 막는다(2026-11-14, VOC 53).
+
+    장비가 계산한 진응력(`true_stress`)도 Pa 열이라 단위 검사를 지난다. 그것을 응력 열로 고르면
+    σ(1+ε) 가 두 번 곱해져 진응력이 그만큼 커진 채 **그럴듯한 숫자로** 카드까지 간다 — 경고로는
+    모자라 막는다.
+    """
+    wrong = [key for key in (strain_key, stress_key) if _already_true(key)]
+    if wrong:
+        raise ProcessingError(
+            f"'{', '.join(wrong)}' 는 이미 진(true) 값인 열로 보입니다 — 이 단계는 "
+            "공칭 변형률 · 공칭 응력을 받아 진값으로 바꾸므로, 한 번 더 바꾸면 σ(1+ε) 가 "
+            f"두 번 곱해집니다. 공칭 열(기본 '{STRAIN}' · '{STRESS}')을 고르세요."
+        )
+
+
+def _peak_index(stress: np.ndarray) -> int:
+    """최대응력 점. **빠진 칸(NaN)을 건너뛴다.**
+
+    `np.argmax` 는 NaN 을 최대로 친다 — 응력 열에 빈 칸 하나만 있어도 그 자리가 「최대
+    하중점」 이 되어 인장강도가 NaN 으로 나갔다(2026-10-04).
+    """
+    finite = np.isfinite(stress)
+    if not finite.any():
+        raise ProcessingError("응력 값이 모두 비어 있습니다(NaN) — 최대점을 찾을 수 없습니다.")
+    return int(np.argmax(np.where(finite, stress, -np.inf)))
+
+
+def _last_finite(values: np.ndarray) -> float:
+    """끝에서부터 처음 만나는 유한한 값 — 기록이 빈 칸으로 끝나도 「관측의 끝」 을 낸다."""
+    finite = values[np.isfinite(values)]
+    return float(finite[-1]) if finite.size else float("nan")
 
 
 def _require_dimensionless_strain(frame: Frame, key: str) -> None:
@@ -192,11 +234,39 @@ TOE_MIN_POINTS = 5
 TOE_MIN_R_SQUARED = 0.995
 
 
-@register(
-    id="tensile.toe_compensation",
-    kind="processing",
-    label="토우 보정",
-    params=(
+#: 토우 점을 어떻게 하나(2026-11-14, VOC 44) — ASTM D790 부록 A1 은 토우를 접선으로 바꾼다.
+TOE_POINTS = {
+    "shift": "옮기기만",
+    "tangent": "토우 점을 접선값으로 (ASTM D790 A1)",
+    "remove": "토우 점 지우기",
+}
+
+
+def toe_params(
+    strain: str, stress: str, *, points_default: str = "shift"
+) -> tuple[ParamSpec, ...]:
+    """토우 보정의 입력 — **열 이름만 시험마다 다르다**(2026-10-20).
+
+    굽힘(`flexural_strain`) · 압축(`compressive_strain`)도 같은 계산을 쓴다(사용자 보고: 압축
+    처리에 토우 보정이 없다 — 기존 단계 재사용). 계산은 하나이고, 확장이 자기 열 이름으로
+    같은 함수를 등록한다 — 두 벌이면 한쪽만 고쳐진다.
+
+    `points_default` 는 **화면이 새로 깔 때의 값**이다(굽힘은 접선값 — D790 A1). 옵션에 그 칸이
+    없는 옛 레시피는 지금처럼 「옮기기만」 으로 돈다 — 저장된 결과가 조용히 바뀌지 않게.
+    """
+    return (
+        ParamSpec(
+            name="window",
+            label="구간 기준",
+            type="choice",
+            default="strain",
+            choices=("strain", "stress"),
+            choice_labels={"strain": "변형률", "stress": "최대 응력의 비율"},
+            help=(
+                "변형률로 잡으면 토우가 긴 시편에서 구간이 토우 안에 들어갑니다 — 그때는 최대 "
+                "응력의 비율로 잡으세요(2026-11-14)."
+            ),
+        ),
         ParamSpec(
             name="minimum_strain",
             dimension="strain",
@@ -204,6 +274,7 @@ TOE_MIN_R_SQUARED = 0.995
             type="float",
             default=0.001,
             unit="1",
+            when={"window": ("strain",)},
             help="토우가 끝난 뒤의 직선 구간을 잡습니다. 곡선을 보고 정하세요.",
         ),
         ParamSpec(
@@ -213,34 +284,94 @@ TOE_MIN_R_SQUARED = 0.995
             type="float",
             default=0.004,
             unit="1",
+            when={"window": ("strain",)},
             help="**공칭 변형률**입니다. 토우가 끝난 뒤의 직선 구간을 잡습니다.",
         ),
-        ParamSpec(name="strain", label="변형률 열", type="str", role="column", default=STRAIN),
-        ParamSpec(name="stress", label="응력 열", type="str", role="column", default=STRESS),
+        ParamSpec(
+            name="band_low",
+            label="응력 띠 아래끝",
+            type="float",
+            default=0.1,
+            unit="1",
+            when={"window": ("stress",)},
+            help="최대 응력에 대한 비율 — 오르는 가지에서 처음 닿은 점(다섯 점 연속)부터.",
+        ),
+        ParamSpec(
+            name="band_high",
+            label="응력 띠 위끝",
+            type="float",
+            default=0.4,
+            unit="1",
+            when={"window": ("stress",)},
+            help="최대 응력에 대한 비율 — 처음 닿은 점(다섯 점 연속)까지.",
+        ),
+        ParamSpec(
+            name="toe_points",
+            label="토우 점",
+            type="choice",
+            default=points_default,
+            choices=tuple(TOE_POINTS),
+            choice_labels=dict(TOE_POINTS),
+            help=(
+                "옮긴 뒤 구간 앞의 점(토우)을 어떻게 할지. 남겨 두면 탄성률이 토우만큼 낮게 "
+                "나옵니다 — 접선값으로 바꾸면 그 점들이 구간의 직선 위로 갑니다."
+            ),
+        ),
+        ParamSpec(name="strain", label="변형률 열", type="str", role="column", default=strain),
+        ParamSpec(name="stress", label="응력 열", type="str", role="column", default=stress),
+    )
+
+
+def toe_compensation_on(strain: str, stress: str) -> Any:
+    """`strain` · `stress` 를 **이 시험의 열**로 채워 부르는 토우 보정(2026-10-20).
+
+    처리 엔진은 열 이름 칸의 기본값을 채워 넘기지 않는다 — 비우면 함수가 인장의 열을 집는다.
+    그래서 확장이 자기 열을 기본으로 채운 손잡이를 등록한다. 계산은 `toe_compensation` 하나다.
+    """
+
+    def step(frame: Frame, options: dict[str, Any]) -> StepResult:
+        given = {key: value for key, value in options.items() if value not in (None, "")}
+        done: StepResult = toe_compensation(
+            frame, {"strain": strain, "stress": stress, **given}
+        )
+        return done
+
+    step.__doc__ = toe_compensation.__doc__
+    return step
+
+
+#: 토우 보정이 남기는 값 — 어느 시험에서 돌든 같은 이름이다.
+TOE_VALUES = (
+    Produced(
+        key="toe_strain_offset",
+        label="토우 보정량",
+        si_unit="1",
+        help=(
+            "변형률 축을 왼쪽으로 민 양. 물린 시편이 자리를 잡는 동안 생긴 가짜 변형입니다."
+        ),
     ),
+    Produced(
+        key="toe_r_squared",
+        label="토우 구간 R²",
+        si_unit="1",
+        help=("보정에 쓴 직선이 그 구간에 얼마나 맞는가. 낮으면 구간을 잘못 잡은 것입니다."),
+    ),
+)
+
+
+@register(
+    id="tensile.toe_compensation",
+    kind="processing",
+    label="토우 보정",
+    params=toe_params(STRAIN, STRESS),
     applies_to=("tensile",),
     # 열을 새로 만들지 않는다 — **고른 변형률 열을 그 자리에서 민다.**
-    makes_values=(
-        Produced(
-            key="toe_strain_offset",
-            label="토우 보정량",
-            si_unit="1",
-            help=(
-                "변형률 축을 왼쪽으로 민 양. "
-                "물린 시편이 자리를 잡는 동안 생긴 가짜 변형입니다."
-            ),
-        ),
-        Produced(
-            key="toe_r_squared",
-            label="토우 구간 R²",
-            si_unit="1",
-            help=(
-                "보정에 쓴 직선이 그 구간에 얼마나 맞는가. 낮으면 구간을 잘못 잡은 것입니다."
-            ),
-        ),
-    ),
+    makes_values=TOE_VALUES,
     order=30,
-    version="1",
+    # 이 옵션이 가리키는 열로 정렬된 곡선을 받는다 — 화면이 정렬이 없으면 앞에 깐다(VOC 44).
+    sorted_by="strain",
+    # 2: 응력 기준 구간의 「닿음」 을 다섯 점 연속으로(2026-11-14) — 변형률 기준은 그대로다.
+    version="2",
 )
 def toe_compensation(frame: Frame, options: dict[str, Any]) -> StepResult:
     """초기 토우 구간만큼 변형률 원점을 옮긴다. **응력은 안 건드린다.**
@@ -289,15 +420,25 @@ def toe_compensation(frame: Frame, options: dict[str, Any]) -> StepResult:
     빠뜨리면 보정을 넣었는데 아무 일도 안 일어난다 — 이 도메인에서 가장 나쁜
     실패다. 전/후 비교는 파이프라인이 단계마다의 `Frame` 을 들고 있어서 그대로 된다.
     """
-    strain, stress, strain_key, _stress_key = _pair(frame, options)
+    strain, stress, strain_key, stress_key = _pair(frame, options)
     require_increasing(strain, what=f"'{strain_key}'")
 
-    low = option_float(options, "minimum_strain", 0.001)
-    high = option_float(options, "maximum_strain", 0.004)
-    if low >= high:
-        raise ProcessingError(f"구간 시작({low})이 끝({high}) 이상입니다.")
-
-    mask = (strain >= low) & (strain <= high)
+    window = str(options.get("window") or "strain")
+    if window == "stress":
+        mask, low, high = _toe_stress_band(strain, stress, options)
+    elif window == "strain":
+        low = option_float(options, "minimum_strain", 0.001)
+        high = option_float(options, "maximum_strain", 0.004)
+        if low >= high:
+            raise ProcessingError(f"구간 시작({low})이 끝({high}) 이상입니다.")
+        mask = (strain >= low) & (strain <= high)
+    else:
+        raise ProcessingError(f"구간 기준은 strain · stress 중 하나입니다: {window}")
+    # **옛 레시피는 옮기기만**(2026-11-14) — 칸이 없으면 지금처럼. 새로 깔 때의 값은 등록이
+    # 정한다.
+    points = str(options.get("toe_points") or "shift")
+    if points not in TOE_POINTS:
+        raise ProcessingError(f"토우 점은 {', '.join(TOE_POINTS)} 중 하나입니다: {points}")
     count = int(np.sum(mask))
     if count < TOE_MIN_POINTS:
         raise ProcessingError(
@@ -340,11 +481,54 @@ def toe_compensation(frame: Frame, options: dict[str, Any]) -> StepResult:
             f"보정량이 음수({offset:.6g})입니다 — 원점을 오른쪽으로 옮깁니다. "
             f"토우 보정이 기대하는 방향이 아니니 구간이 맞는지 확인하세요."
         )
-    return StepResult(
-        frame.with_columns({strain_key: strain - offset}, {strain_key: "1"}),
-        notes=tuple(notes),
-        scalars=tuple(scalars),
-    )
+    shifted = strain - offset
+    out = frame.with_columns({strain_key: shifted}, {strain_key: "1"})
+    # **토우 점**(2026-11-14, VOC 44) — 옮기기만 하면 구간 앞의 눕은 점이 남아 그 뒤 탄성률 ·
+    # 항복이 토우를 함께 본다(굽힘 토우 0.9 % 시편에서 E 0.87 GPa, 참값 3 GPa).
+    start = float(np.min(shifted[mask]))
+    toe = shifted < start
+    if points == "tangent" and np.any(toe):
+        replaced = np.where(toe, np.maximum(slope * shifted, 0.0), stress)
+        out = out.with_columns(
+            {stress_key: replaced}, {stress_key: frame.units.get(stress_key, "Pa")}
+        )
+        notes.append(
+            f"토우 점 {int(np.sum(toe))}개의 응력을 구간 직선의 값으로 바꿨습니다"
+            "(ASTM D790 A1) — "
+            "그 앞(음의 변형률)은 0 입니다."
+        )
+    elif points == "remove" and np.any(toe):
+        out = out.select(~toe)
+        notes.append(
+            f"토우 점 {int(np.sum(toe))}개를 지웠습니다 — 곡선은 구간 시작에서 시작합니다."
+        )
+    return StepResult(out, notes=tuple(notes), scalars=tuple(scalars))
+
+
+def _toe_stress_band(
+    strain: np.ndarray, stress: np.ndarray, options: dict[str, Any]
+) -> tuple[np.ndarray, float, float]:
+    """최대 응력의 a ~ b 비율 — 오르는 가지에서 **처음 닿은 점 사이 전부**(굽힘 응력 띠와 같은
+    규칙, `matcore.slopes`). 토우가 긴 시편에서 변형률 구간이 토우 안에 들던 것(VOC 44)."""
+    band_low = option_float(options, "band_low", 0.1)
+    band_high = option_float(options, "band_high", 0.4)
+    if not 0 <= band_low < band_high <= 1:
+        raise ProcessingError(
+            f"응력 띠는 0~1 사이 비율이어야 합니다: {band_low} ~ {band_high}"
+        )
+    end = _peak_index(stress) + 1  # 빈 칸(NaN)을 최대로 치지 않는다
+    peak = float(stress[end - 1])
+    if not peak > 0:
+        raise ProcessingError("최대 응력이 0 이하라 응력 띠를 정할 수 없습니다.")
+    rising = stress[:end]
+    # 「닿았다」 는 다섯 점 연속이다(2026-11-14) — 튄 점 하나가 구간을 끊지 않게.
+    first = slopes.first_reach(rising, band_low * peak) or 0
+    last = slopes.first_reach(rising, band_high * peak)
+    if last is None:
+        last = end - 1
+    mask = np.zeros(len(strain), dtype=bool)
+    mask[first : last + 1] = True
+    return mask, float(strain[first]), float(strain[last])
 
 
 #: `auto` 가 볼 응력 띠 — **그 곡선 자신의 최대응력에 대한 비율.**
@@ -433,7 +617,7 @@ def _reference_slope(
     if int(np.sum(mask)) < 2:
         # 띠가 너무 좁으면 상승 구간 앞쪽으로 넓혀 본다 — **참고값이라** 구간이
         # 넓어도 되고, 아무 숫자도 없는 것보다 낫다.
-        rising = int(np.argmax(stress)) + 1
+        rising = _peak_index(stress) + 1
         mask = np.zeros_like(stress, dtype=bool)
         mask[: max(2, min(rising, 5))] = True
     x, y = strain[mask], stress[mask]
@@ -524,7 +708,9 @@ def _auto_window(
     「띠가 항복 뒤였다」 는 고칠 데가 다르고, 수가 없으면 사람이 곡선을 직접
     열어 보는 수밖에 없다(실측 2026-08-31: 18점 발췌본에서 그 일을 했다).
     """
-    peak = int(np.argmax(stress))
+    # 빈 칸(NaN)은 최대가 아니다 — `np.argmax` 는 첫 NaN 을 최대로 친다.
+    finite = np.isfinite(stress)
+    peak = int(np.argmax(np.where(finite, stress, -np.inf))) if finite.any() else 0
     x = np.asarray(strain[: peak + 1], dtype=float)
     y = np.asarray(stress[: peak + 1], dtype=float)
     rising = int(y.size)
@@ -681,8 +867,10 @@ def _auto_window(
             label="탄성 구간 R²",
             si_unit="1",
             help=(
-                "그 구간이 실제로 직선이었는가. **0.98 미만이면 탄성계수를 내지 "
-                "않습니다** — 직선이 아닌 구간의 기울기는 탄성계수가 아닙니다."
+                "그 구간이 실제로 직선이었는가(구간 점들의 회귀 R²). 최소제곱 회귀 · 자동은 "
+                "**0.98 미만이면 탄성계수를 내지 않습니다** — 직선이 아닌 구간의 기울기는 "
+                "탄성계수가 아닙니다. 할선 · 현은 두 점으로 정하는 값이라 거르지 않고 경고만 "
+                "남깁니다."
             ),
         ),
         Produced(
@@ -721,7 +909,14 @@ def _auto_window(
         ),
     ),
     order=50,
-    version="1",
+    measures=True,
+    # 2 — 할선 · 현을 직선 검사로 거르지 않고, 그 R² 를 구간 점들의 회귀 R² 로
+    # 낸다(2026-10-22).
+    # 3 — 현 · 할선은 곡선이 구간 끝점에 닿아야 한다(전에는 끝점 값으로 채워 낮게 나왔다,
+    # 2026-11-15).
+    # 4 — 굽힘 · 압축과 같은 직선성 경고(흔들림 · 휨 · 현 구간에 신호 없음)를 낸다. 값은 그대로
+    # (2026-11-17, VOC 43).
+    version="4",
 )
 def elastic_modulus(frame: Frame, options: dict[str, Any]) -> StepResult:
     """지정 구간에서 탄성계수를 잰다. 곡선은 안 바뀐다.
@@ -811,6 +1006,18 @@ def elastic_modulus(frame: Frame, options: dict[str, Any]) -> StepResult:
                 f"관측 범위는 [{float(strain.min()):.6g}, {float(strain.max()):.6g}] 입니다."
             )
         selected_x, selected_y = strain[mask], stress[mask]
+        if method in ("chord", "secant"):
+            # **두 끝점으로 기울기를 정하는 방법은 곡선이 그 끝에 닿아야 한다**(2026-11-15 전반
+            # 점검). `np.interp` 는 잰 범위 밖을 끝점 값으로 채우는데 분모는 요청한 구간 폭
+            # 그대로라, 0.2 % 에서 끝난 70 GPa 직선이 현 0.05~0.25 % 에서 52.5 GPa 로 나왔다 —
+            # 경고 없이, 그 E 로 항복강도와 소성 표까지 갔다. 할선은 원점에서 재므로 끝만 본다.
+            lowest, highest = float(np.nanmin(strain)), float(np.nanmax(strain))
+            if highest < high or (method == "chord" and lowest > low):
+                raise ProcessingError(
+                    f"곡선이 구간 [{low:.6g}, {high:.6g}] 의 끝점에 닿지 않습니다"
+                    f"(관측 범위 [{lowest:.6g}, {highest:.6g}]) — 구간을 관측 범위 안으로 "
+                    "줄이거나 「선형 회귀」 를 고르세요."
+                )
         if method == "linear_regression":
             modulus, intercept = _fit_line(selected_x, selected_y, what="탄성계수")
         elif method == "chord":
@@ -822,7 +1029,16 @@ def elastic_modulus(frame: Frame, options: dict[str, Any]) -> StepResult:
             if high <= 0:
                 raise ProcessingError("할선 탄성계수는 구간 끝이 양수여야 합니다.")
             modulus = float(np.interp(high, strain, stress)) / high
-        r_squared = _r_squared(selected_x, selected_y, modulus, intercept)
+        if method == "linear_regression":
+            r_squared = _r_squared(selected_x, selected_y, modulus, intercept)
+        else:
+            # **할선 · 현은 맞춘 직선이 아니다** — 두 점으로 기울기를 정한다. 그 선으로 R² 를
+            # 재면 「구간이 직선인가」 가 아니라 「두 점의 선이 다른 점을 지나나」 가 되고,
+            # 원점을
+            # 지나는 할선은 토우가 조금만 있어도 0.98 아래로 떨어졌다(v1.285.0 보고: 27건 중
+            # 1건만
+            # 값이 나옴). 여기 R² 는 **구간 점들의 직선다움**(회귀의 R²)이고 참고로만 쓴다.
+            r_squared = _window_linearity(selected_x, selected_y)
 
     if not math.isfinite(modulus) or modulus <= 0:
         raise ProcessingError(
@@ -870,10 +1086,17 @@ def elastic_modulus(frame: Frame, options: dict[str, Any]) -> StepResult:
                 f"그 구간의 기울기는 **{modulus / 1e9:.4g} GPa** 입니다 — 참고값입니다. "
                 f"{observed}{grid_note}"
             )
-        elif math.isfinite(r_squared) and r_squared < MIN_TRUSTWORTHY_R_SQUARED:
+        elif (
+            method == "linear_regression"
+            and math.isfinite(r_squared)
+            and r_squared < MIN_TRUSTWORTHY_R_SQUARED
+        ):
             # **점을 채우려고 창을 넓힌 경우가 여기 걸린다.** 5점은 들어왔는데 그
             # 구간이 항복 뒤까지 걸쳐 직선이 아니다 — 기울기는 나오지만 그것은
             # 탄성계수가 아니다.
+            #
+            # **최소제곱 회귀(자동 포함)만** 거른다(2026-10-22). 할선 · 현은 규격이 두 점으로
+            # 정의한 값이라 구간이 직선이 아니어도 그 정의대로의 값이다 — 점 수 검사만 건다.
             refused = (
                 f"{window}의 {count}점이 직선이 아닙니다(R²={r_squared:.4f}) — "
                 f"**탄성계수를 내지 않았습니다.** 기울기 {modulus / 1e9:.4g} GPa 는 나왔지만 "
@@ -939,14 +1162,46 @@ def elastic_modulus(frame: Frame, options: dict[str, Any]) -> StepResult:
         on_grid = _uniform_grid(strain)
         if on_grid:
             notes.append(GRID_NOTE.format(count=on_grid))
-    if math.isfinite(r_squared) and r_squared < 0.995:
+    if math.isfinite(r_squared) and r_squared < MIN_TRUSTWORTHY_R_SQUARED:
+        # 여기 닿는 것은 할선 · 현뿐이다(회귀는 위에서 거절했다). **값은 냈고 경고만 한다.**
+        notes.append(
+            f"구간의 점이 직선이 아닙니다(구간 R²={r_squared:.4f}). 할선 · 현은 두 점으로 "
+            f"기울기를 정하므로 직선 검사로 거르지 않았습니다 — 구간이 항복 뒤나 초기 토우에 "
+            f"걸쳤는지 곡선에서 확인하세요."
+        )
+    elif math.isfinite(r_squared) and r_squared < 0.995:
         # **경고이지 실패가 아니다.** 0.98 미만은 위에서 이미 막았다 — 여기는 그
         # 문턱을 넘었지만 완전하지는 않은 자리로, 토우가 조금 섞였을 때 걸린다.
         notes.append(
             f"R² 가 {r_squared:.4f} 입니다 — 초기 토우(시편 물림)가 조금 섞였는지 "
             f"확인하세요. 토우 보정 단계를 앞에 두면 좋아집니다."
         )
-    return StepResult(frame, notes=tuple(notes), scalars=tuple(scalars))
+    # **굽힘 · 압축과 같은 「구간이 믿을 만한가」 경고**(2026-11-17, VOC 43) — 흔들림 · 휨 · 현
+    # 구간에 신호 없음. R² 0.98 거르기는 그대로 두고 볼 것만 더한다(채택할 때 확인을 받는다).
+    concerns: tuple[str, ...] = ()
+    if method in ("linear_regression", "chord"):
+        concerns = tuple(
+            f"탄성계수: {one}"
+            for one in slopes.window_concerns(
+                strain,
+                stress,
+                low=low,
+                high=high,
+                value=modulus,
+                method="regression" if method == "linear_regression" else "chord",
+            )
+        )
+    return StepResult(frame, notes=tuple(notes), scalars=tuple(scalars), warnings=concerns)
+
+
+def _window_linearity(x: np.ndarray, y: np.ndarray) -> float:
+    """구간 점들의 직선다움 — 최소제곱 회귀의 R²(= 상관계수²). 퇴화하면 NaN.
+
+    할선 · 현처럼 맞추지 않은 선의 R² 는 음수까지 나와 「직선인가」 를 말하지 못한다."""
+    if len(x) < 2 or float(np.ptp(x)) == 0.0 or float(np.ptp(y)) == 0.0:
+        return float("nan")
+    correlation = float(np.corrcoef(x, y)[0, 1])
+    return correlation * correlation if math.isfinite(correlation) else float("nan")
 
 
 def _fit_line(x: np.ndarray, y: np.ndarray, *, what: str) -> tuple[float, float]:
@@ -1062,6 +1317,7 @@ def _r_squared(x: np.ndarray, y: np.ndarray, slope: float, intercept: float) -> 
         ),
     ),
     order=60,
+    measures=True,
     version="1",
 )
 def proof_stress(frame: Frame, options: dict[str, Any]) -> StepResult:
@@ -1110,6 +1366,16 @@ def proof_stress(frame: Frame, options: dict[str, Any]) -> StepResult:
     fraction = 0.0 if span == 0 else float(difference[index] / span)
     proof_strain = float(domain_x[index] + fraction * (domain_x[index + 1] - domain_x[index]))
     value = float(domain_y[index] + fraction * (domain_y[index + 1] - domain_y[index]))
+    # 하중이 안 실린 채 변형률만 오프셋을 넘긴 교점은 처짐(토우)·음수 하중이다. 다음
+    # 교점으로 넘어가지 않는다 — 토우만큼 밀린 채 만나는 점이라 그럴듯하게 낮은 값이
+    # 조용히 나온다(이슈 #2, M06DPMMA 의 Rp = -0.25 MPa).
+    if value <= 0:
+        raise ProcessingError(
+            f"{offset * 100:.3g}% 오프셋 선이 처음 만나는 점의 응력이 {value / 1e6:.4g} MPa "
+            f"(변형률 {proof_strain:.6g}) 입니다 — 항복이 아니라 시작부의 처짐(토우)이나 "
+            f"음수 하중입니다. 토우 보정 단계를 앞에 두세요. "
+            f"**0 이하의 항복강도는 내지 않습니다.**"
+        )
 
     return StepResult(
         frame,
@@ -1159,6 +1425,7 @@ def proof_stress(frame: Frame, options: dict[str, Any]) -> StepResult:
         ),
     ),
     order=70,
+    measures=True,
     version="1",
 )
 def strength(frame: Frame, options: dict[str, Any]) -> StepResult:
@@ -1172,7 +1439,7 @@ def strength(frame: Frame, options: dict[str, Any]) -> StepResult:
     if len(stress) < 2:
         raise ProcessingError("2점 미만입니다.")
 
-    peak = int(np.argmax(stress))
+    peak = _peak_index(stress)
     return StepResult(
         frame,
         notes=(
@@ -1180,16 +1447,204 @@ def strength(frame: Frame, options: dict[str, Any]) -> StepResult:
             f"(변형률 {float(strain[peak]):.6g}, {peak + 1}번째 점). "
             f"연신율은 **관측 구간의 끝**이며 파단점이 아닙니다.",
         ),
+        warnings=_pre_peak_warnings(strain, stress, peak),
         scalars=(
             Scalar("tensile_strength", "인장강도", float(stress[peak]), "Pa"),
             Scalar(
                 "strain_at_strength", "최대하중 변형률", float(strain[peak]), "1", "strain"
             ),
             Scalar(
-                "elongation_observed", "관측 최대 변형률", float(strain[-1]), "1", "strain"
+                "elongation_observed", "관측 최대 변형률", _last_finite(strain), "1", "strain"
             ),
         ),
     )
+
+
+#: 최대 응력 앞의 하강이 인장강도의 이 비율을 넘으면 경고한다(2026-11-14, VOC 57). 뒤의 단조
+#: 보정(`curve.monotone`)이 그 하강을 덮어, 카드 · 덱에서는 하강이 있었다는 흔적이 사라진다.
+#: **잠정값이다** — `scripts/measure_curve_drops.py` 로 운영 곡선의 분포를 보고 정한다.
+PRE_PEAK_DROP_WARN = 0.005
+
+#: 상 · 하항복 차이가 상항복의 이 비율을 넘으면 항복점 현상으로 보고 경고한다. 잠정값(위와
+#: 같다).
+YIELD_POINT_WARN = 0.025
+
+#: 다시 오르지 않는 하강도 잡음 σ 의 이 배보다는 커야 한다 — 그보다 작으면 잡음과 가를 수 없다.
+NOISE_SIGMAS = 8.0
+
+
+def _pre_peak_warnings(strain: np.ndarray, stress: np.ndarray, peak: int) -> tuple[str, ...]:
+    """최대 응력 **앞**에서 곡선이 내려간 것 — 정렬 직후 공칭 곡선 그대로에서 잰다.
+
+    보정 뒤 곡선(진소성 · 단조 보정)에서 재면 이미 덮인 뒤라 0 이 나온다. 그래서 「인장강도」
+    단계(표준 레시피에서 정렬 바로 뒤)가 잰다. 최대 응력 뒤의 하강은 네킹이라 정상이다.
+
+    **다시 오르는가로 가른다**(항복 강하 정리와 같은 판정). 잡음은 곧 다시 오르므로 폭만 보면
+    평범한 잡음 곡선마다 경고가 선다(σ 1.5 MPa 강 곡선의 순간 하강이 인장강도의 1 % 를 넘는다).
+    다시 오르지 않는 하강은 `PRE_PEAK_DROP_WARN` 부터, 상 · 하항복 차이는 `YIELD_POINT_WARN`
+    부터, 곧 다시 오르는 하강은 `YIELD_POINT_WARN` 을 넘을 때만 말한다.
+    """
+    found = pre_peak_drop(strain, stress, peak)
+    if found is None:
+        return ()
+    if found.upper is not None and found.lower is not None and found.gap is not None:
+        where = (
+            f"(ReH {found.upper / 1e6:.4g} · ReL {found.lower / 1e6:.4g} MPa, "
+            f"변형률 {found.upper_strain:.4g})"
+        )
+        if found.gap >= YIELD_POINT_WARN:
+            return (
+                f"상 · 하항복 차이 {found.gap * 100:.3g} %{where} — 항복점 현상으로 보입니다. "
+                "뒤의 단조 보정은 이 하강을 덮습니다 — 「항복 강하 정리」(하항복점부터)로 "
+                "ReL 을 소성 시작으로 쓸지 확인하세요.",
+            )
+        return (
+            f"최대 응력 앞에서 곡선이 다시 오르지 않고 {found.gap * 100:.2g} % "
+            f"내려갑니다{where} — 뒤의 단조 보정은 이 하강을 덮습니다. 항복점 현상이면 "
+            "「항복 강하 정리」 를 앞에 두세요.",
+        )
+    if found.share < YIELD_POINT_WARN:
+        return ()
+    return (
+        f"최대 응력 앞에서 곧 다시 오르는 하강이 {found.drop / 1e6:.3g} MPa(인장강도의 "
+        f"{found.share * 100:.2g} %)입니다(변형률 {found.drop_strain:.4g}) — 잡음이 큽니다. "
+        "뒤의 단조 보정이 이 요철을 덮습니다 — 평활을 앞에 두거나 신율계 신호를 확인하세요.",
+    )
+
+
+@dataclass(frozen=True)
+class PrePeakDrop:
+    """최대 응력 앞의 하강 — `_pre_peak_warnings` 와 `scripts/measure_curve_drops.py` 가 같은
+    값을 본다."""
+
+    drop: float
+    """곧 다시 오르는 요철까지 포함한 가장 큰 하강(Pa)."""
+    share: float
+    """`drop` / 인장강도."""
+    drop_strain: float
+    upper: float | None = None
+    """다시 오르지 않는 하강의 봉우리(ReH, Pa) — 없으면 `None`."""
+    lower: float | None = None
+    """그 뒤 다시 넘기 전까지의 바닥(ReL, Pa)."""
+    gap: float | None = None
+    """(ReH - ReL) / ReH."""
+    upper_strain: float = 0.0
+
+
+def pre_peak_drop(strain: np.ndarray, stress: np.ndarray, peak: int) -> PrePeakDrop | None:
+    """최대 응력 앞의 하강을 잰다. 잴 수 없으면(점이 모자람 · 인장강도 0 이하) `None`.
+
+    **다시 오르지 않는 하강**은 항복 강하 정리와 같은 판정(`_first_drop`)이되, 문턱은
+    인장강도의 `PRE_PEAK_DROP_WARN` 과 잡음 σ 의 `NOISE_SIGMAS` 배 중 큰 것이다.
+    """
+    uts = float(stress[peak])
+    if not uts > 0:
+        return None
+    keep = np.isfinite(stress[: peak + 1]) & np.isfinite(strain[: peak + 1])
+    pre = stress[: peak + 1][keep]
+    strain = strain[: peak + 1][keep]
+    if len(pre) < 2:
+        return None
+    drops = np.maximum.accumulate(pre) - pre
+    at = int(np.argmax(drops))
+    # **잡음보다 커야 하강이다.** 인장강도 근처의 평평한 구간에서는 앞선 극값(+3σ)과 낮은 점의
+    # 차이만으로 4~5σ 가 나고, 평평해서 0.002 안에 다시 넘지도 못한다 — 합성 DP600(잡음은
+    # 인장강도의 0.12 %)이 0.52 % 「하강」 으로 경고를 받았다. 잡음 σ 는 2차 차분으로 잰다(직선
+    # 추세가 빠진다).
+    noise = (
+        1.4826 * float(np.median(np.abs(np.diff(pre, 2)))) / np.sqrt(6) if len(pre) > 3 else 0
+    )
+    found = PrePeakDrop(
+        drop=float(drops[at]), share=float(drops[at]) / uts, drop_strain=float(strain[at])
+    )
+    first = _first_drop(
+        strain, pre, max(PRE_PEAK_DROP_WARN, NOISE_SIGMAS * noise / uts), YIELD_DROP_PERSIST
+    )
+    if first is None:
+        return found
+    upper = int(np.argmax(pre[:first]))
+    back = np.nonzero(pre[first:] >= pre[upper])[0]
+    end = first + int(back[0]) if back.size else len(pre)
+    low_at = first + int(np.argmin(pre[first:end]))
+    return dataclasses.replace(
+        found,
+        upper=float(pre[upper]),
+        lower=float(pre[low_at]),
+        gap=(float(pre[upper]) - float(pre[low_at])) / float(pre[upper]),
+        upper_strain=float(strain[upper]),
+    )
+
+
+#: 파단으로 보는 하강 — 최대 응력에서 이 비율 넘게 떨어진 첫 점(최대의 20 % 아래).
+BREAK_DROP = 0.8
+
+
+@register(
+    id="tensile.break_cut",
+    kind="processing",
+    label="파단 뒤 자르기",
+    params=(
+        ParamSpec(
+            name="drop",
+            label="파단 하강",
+            type="float",
+            default=BREAK_DROP,
+            unit="1",
+            help="최대 응력 뒤에 이 비율 넘게 떨어진 첫 점을 파단으로 보고 그 뒤를 버립니다"
+            "(기본 0.8 — 최대의 20 % 아래). **기록 순서로 보므로 정렬 앞에 둡니다.**",
+        ),
+        ParamSpec(name="strain", label="변형률 열", type="str", role="column", default=STRAIN),
+        ParamSpec(name="stress", label="응력 열", type="str", role="column", default=STRESS),
+    ),
+    applies_to=("tensile",),
+    # 키만으로 거르지 않는다 — 변위 · 하중을 재는 시험이면 공칭 곡선이 서고 이 단계가 뜻이
+    # 있다.
+    requires_channels=(("displacement",), ("force",)),
+    order=15,
+    version="1",
+)
+def break_cut(frame: Frame, options: dict[str, Any]) -> StepResult:
+    """파단 뒤의 점을 **기록 순서로** 버린다 — 정렬 전에(2026-11-14, VOC 57).
+
+    정렬(`curve.sort_unique`)은 기록 순서를 버린다. 파단 뒤 신율계가 되튀어 변형률이 최대하중
+    점보다 작아진 점은 정렬하면 곡선 **안쪽**에 끼어들어, 응력이 뚝 떨어진 점이 소성 구간
+    한가운데 서고, 뒤의 단조 보정이 그것을 덮는다. 파단 뒤에도 기록이 이어지는 장비에서는 관측
+    최대 변형률도 파단 뒤 변형률이 된다(개발 DB 데모 곡선: 응력 0 인 점이 변형률 10.5 까지).
+    정렬 뒤에는 어느 점이 파단 뒤인지 알 수 없으므로, 기록 순서가 남아 있는 지금 자른다.
+
+    하강이 없으면(파단 전에 기록이 끝났다) 그대로 둔다.
+    """
+    strain, stress, _, _ = _pair(frame, options)
+    drop = option_float(options, "drop", BREAK_DROP)
+    if not 0 < drop < 1:
+        raise ProcessingError(f"파단 하강은 0 과 1 사이여야 합니다: {drop}")
+    if len(stress) < 2:
+        raise ProcessingError("2점 미만입니다.")
+    peak = _peak_index(stress)
+    floor = (1.0 - drop) * float(stress[peak])
+    below = np.nonzero(stress[peak + 1 :] < floor)[0]
+    if not below.size:
+        return StepResult(
+            frame,
+            notes=(
+                f"최대 응력 뒤에 {drop * 100:g} % 넘게 떨어진 점이 없습니다 — 파단 전에 "
+                "기록이 끝났거나 파단이 기록되지 않았습니다. 그대로 둡니다.",
+            ),
+        )
+    cut = peak + 1 + int(below[0])
+    removed = len(stress) - cut
+    back = int(np.count_nonzero(strain[cut:] <= strain[peak]))
+    notes = [
+        f"기록 순서로 최대 응력({float(stress[peak]) / 1e6:.4g} MPa, {peak + 1}번째 점) 뒤 "
+        f"{drop * 100:g} % 넘게 떨어진 {cut + 1}번째 점(변형률 {float(strain[cut]):.4g})을 "
+        f"파단으로 보고 그 뒤 {removed}점을 버렸습니다."
+    ]
+    if back:
+        notes.append(
+            f"그중 {back}점은 변형률이 최대하중 점보다 작아, 정렬하면 곡선 안쪽에 끼어들 "
+            "점이었습니다."
+        )
+    return StepResult(frame.select(np.arange(cut)), notes=tuple(notes))
 
 
 @register(
@@ -1212,6 +1667,7 @@ def strength(frame: Frame, options: dict[str, Any]) -> StepResult:
         Produced(key="necking_candidate_stress", label="네킹 후보 응력", si_unit="Pa"),
     ),
     order=80,
+    measures=True,
     version="1",
 )
 def necking_candidate(frame: Frame, options: dict[str, Any]) -> StepResult:
@@ -1226,7 +1682,7 @@ def necking_candidate(frame: Frame, options: dict[str, Any]) -> StepResult:
     사실이 화면 어디에도 안 남고, 그 뒤 계산은 전부 그 가정 위에 선다.
     """
     strain, stress, _, _ = _pair(frame, options)
-    index = int(np.argmax(stress))
+    index = _peak_index(stress)
     if not 1 <= index < len(stress):
         raise ProcessingError(
             f"최대응력이 {index}번째 점이라 네킹 후보로 쓸 수 없습니다 — "
@@ -1404,6 +1860,7 @@ def true_plastic(frame: Frame, options: dict[str, Any]) -> StepResult:
     것이 기본이지만 버리거나 남길 수도 있게 둔다 — 적합 코드마다 요구가 다르다.
     """
     strain, stress, strain_key, stress_key = _pair(frame, options)
+    _require_engineering(strain_key, stress_key)
     require_increasing(strain, what=f"'{strain_key}'")
 
     modulus = option_float(options, "youngs_modulus")
@@ -1540,6 +1997,16 @@ def true_plastic(frame: Frame, options: dict[str, Any]) -> StepResult:
 #: 최대 응력에 견주어 이보다 작은 하강은 잡음이다 — 항복점·연화로 보지 않는다.
 YIELD_DROP_THRESHOLD = 0.005
 
+#: 내려간 뒤 이 변형률 안에 그 봉우리를 **다시 넘으면** 잡음이다(2026-11-14, VOC 58). 잡음은 몇
+#: 점 안에 다시 넘고, 수지의 넥은 끝까지 안 넘고, 연강은 뤼더스 길이(0.01~0.05)를 지나서야
+#: 넘는다.
+YIELD_DROP_PERSIST = 0.002
+
+#: 자를 봉우리가 최대 응력의 이 비율보다 낮으면 자르지 않고 멈춘다 — 잡음 하강에 걸린 것이다.
+#: 옛 판정이 합성 수지 곡선(잡음 σ 0.1 MPa)을 자른 봉우리는 최댓값의 0.3~9 % 였고, 연강의 ReH
+#: 는 끝 응력의 80 % 다 — 그 사이에 둔다.
+CUT_MIN_SHARE = 0.5
+
 YIELD_DROP_METHODS = ("envelope", "isotonic", "lower_yield", "cut", "keep")
 
 
@@ -1567,15 +2034,46 @@ def _isotonic(values: np.ndarray) -> np.ndarray:
     return out
 
 
-def _first_drop(stress: np.ndarray, threshold: float) -> int | None:
-    """첫 「진짜」 하강 — 직전 최댓값에서 `threshold`(최댓값 비율)만큼 내려간 첫 점.
+def _first_drop(
+    strain: np.ndarray, stress: np.ndarray, threshold: float, persist: float
+) -> int | None:
+    """첫 「진짜」 하강 — 직전 최댓값에서 **최대 응력의** `threshold` 넘게 내려가고, 변형률
+    `persist` 안에 그 최댓값을 다시 넘지 않는 첫 점. 없으면 `None`.
 
-    없으면 `None` — 잡음 이상의 연화가 없다는 뜻이다.
+    ## 문턱은 전체 최댓값에 견준다(2026-11-14, VOC 58)
+
+    전에는 「그 시점까지의 최댓값」 에 견줬다. 탄성 구간 시작에서는 그 값이 작아 잡음 한
+    점으로도 문턱을 넘었다 — 수지 곡선이 변형률 0.0023 · 4.75 MPa 에서 잘려 3000점 중 2976점을
+    버렸고, 그 곡선에서 잰 인장강도 4.75 MPa 가 실패 표시 없이 저장됐다. 도움말은 처음부터
+    「최대 응력에 견준 비율」 이었다.
+
+    ## 다시 넘으면 잡음이다
+
+    문턱만 바꿔서는 봉우리 근처 평평한 곳의 잡음에 여전히 일찍 걸린다(합성: 참 봉우리 0.045 를
+    0.034 에서 잘랐다). 잡음은 몇 점 안에 그 봉우리를 다시 넘고, 실제 하강은 안 넘거나(넥)
+    뤼더스 길이를 지나서 넘는다. 곡선 끝에서 `persist` 안쪽의 하강은 지켜볼 수 없어 세지
+    않는다. `persist` 가 0 이면 이 판정을 끈다.
     """
+    if not len(stress):
+        return None
+    peak = float(np.max(stress))
+    if peak <= 0:
+        return None
     running = np.maximum.accumulate(stress)
-    drop = running - stress
-    hit = np.nonzero(drop > threshold * running)[0]
-    return int(hit[0]) if hit.size else None
+    hits = np.nonzero(running - stress > threshold * peak)[0]
+    for index in hits:
+        if index == 0:  # 첫 점은 앞 봉우리가 없다 — 영점이 어긋난 곡선에서 생긴다
+            continue
+        if persist > 0:
+            if float(strain[-1]) < float(strain[index]) + persist:
+                # 끝까지 지켜볼 수 없다 — 봉우리 앞에서 잘린 곡선 끝의 잡음이 「상항복강도」 로
+                # 나가지 않게 세지 않는다. 파단 직전의 낙하는 항복점이 아니다(자르기는 crop).
+                break
+            end = int(np.searchsorted(strain, strain[index] + persist, side="right"))
+            if np.any(stress[index + 1 : end] >= running[index]):
+                continue  # 곧 다시 넘는다 — 잡음
+        return int(index)
+    return None
 
 
 @register(
@@ -1619,6 +2117,16 @@ def _first_drop(stress: np.ndarray, threshold: float) -> int | None:
             unit="1",
             help="최대 응력에 견준 비율. 이보다 작은 하강은 잡음으로 보고 항복점·연화로 치지 "
             "않습니다(기본 0.5 %).",
+        ),
+        ParamSpec(
+            name="persist_strain",
+            label="다시 넘는 변형률",
+            type="float",
+            default=YIELD_DROP_PERSIST,
+            unit="1",
+            help="내려간 뒤 이 변형률 안에 그 봉우리를 다시 넘으면 잡음으로 봅니다"
+            "(기본 0.002). 연강의 항복점 현상(뤼더스 평탄부)은 그보다 길어 그대로 잡힙니다. "
+            "0 이면 끕니다.",
         ),
         ParamSpec(
             name="min_slope",
@@ -1670,7 +2178,7 @@ def _first_drop(stress: np.ndarray, threshold: float) -> int | None:
         ),
     ),
     order=35,
-    version="1",
+    version="2",  # 2: 문턱을 전체 최댓값에 · 다시 넘으면 잡음 · 자르기 전 자기 검사
 )
 def yield_drop(frame: Frame, options: dict[str, Any]) -> StepResult:
     """항복 이후 **내려가는 구간**을 정리한다 — 단조 표를 받는 솔버를 위해.
@@ -1685,8 +2193,9 @@ def yield_drop(frame: Frame, options: dict[str, Any]) -> StepResult:
     수지의 연화는 실제 재료 거동이고, 그것을 버렸다는 사실이 근거에 있어야 나중에
     SAMP-1 로 갈 때 되짚을 수 있다. 하강 폭·손댄 점 수는 값으로, 방법과 구간은 노트로.
 
-    문턱(`threshold`) 미만의 하강만 있으면 **아무것도 안 한다** — 잡음까지 정리하면
-    모든 곡선이 조금씩 손대진 채 저장되고, 그것은 「측정 그대로」 가 아니다.
+    문턱(`threshold`, 최대 응력 비율) 미만이거나 `persist_strain` 안에 봉우리를 다시 넘는
+    하강만 있으면 **아무것도 안 한다** — 잡음까지 정리하면 모든 곡선이 조금씩 손대진 채
+    저장되고, 그것은 「측정 그대로」 가 아니다.
     """
     strain, stress, strain_key, stress_key = _pair(frame, options)
     require_increasing(strain, what=f"'{strain_key}'")
@@ -1697,10 +2206,17 @@ def yield_drop(frame: Frame, options: dict[str, Any]) -> StepResult:
     min_slope = option_float(options, "min_slope", 0.0)
     if min_slope < 0:
         raise ProcessingError(f"최소 기울기는 0 이상이어야 합니다: {min_slope}")
+    persist = option_float(options, "persist_strain", YIELD_DROP_PERSIST)
+    if persist < 0:
+        raise ProcessingError(f"다시 넘는 변형률은 0 이상이어야 합니다: {persist}")
 
     running = np.maximum.accumulate(stress)
     max_drop = float(np.max(running - stress)) if len(stress) else 0.0
-    first = _first_drop(stress, threshold)
+    peak = float(np.max(stress)) if len(stress) else 0.0
+    # 봉우리 자리(ReH · 자르기 · 하항복점)는 「다시 넘지 않는」 하강으로만 정한다. 포락선 ·
+    # 단조 회귀는 잡음성 요철도 고치는 방법이라, 문턱만 넘으면 다시 넘는 하강이어도 손댄다.
+    first = _first_drop(strain, stress, threshold, persist)
+    rough = first is None and peak > 0 and max_drop > threshold * peak
     notes: list[str] = []
     scalars: list[Scalar] = [Scalar("yield_drop_max", "최대 하강 폭", max_drop, "Pa")]
 
@@ -1734,19 +2250,25 @@ def yield_drop(frame: Frame, options: dict[str, Any]) -> StepResult:
                 else " — 끝까지 봉우리를 다시 넘지 않습니다(연화가 이어집니다)."
             )
         )
+    elif rough:
+        notes.append(
+            f"변형률 {persist:g} 안에 봉우리를 다시 넘는 하강만 있습니다(가장 큰 하강 "
+            f"{max_drop / 1e6:.3g} MPa) — 잡음으로 보고 항복점·연화로 보지 않습니다."
+        )
     else:
         notes.append(
-            f"직전 최댓값에서 {threshold * 100:.2g} % 를 넘는 하강이 없습니다"
-            f"(최대 {max_drop / 1e6:.3g} MPa) — 연화로 보지 않습니다."
+            f"최대 응력의 {threshold * 100:.2g} % 를 넘는 하강이 없습니다"
+            f"(가장 큰 하강 {max_drop / 1e6:.3g} MPa) — 연화로 보지 않습니다."
         )
 
-    if method == "keep" or (first is None and min_slope <= 0):
+    smooth = rough and method in ("envelope", "isotonic")
+    if method == "keep" or (first is None and not smooth and min_slope <= 0):
         if method != "keep":
             notes.append("곡선은 그대로 둡니다.")
         scalars.append(Scalar("yield_drop_points", "손댄 점 수", 0.0, "1"))
         return StepResult(frame, notes=tuple(notes), scalars=tuple(scalars))
 
-    if first is None:
+    if first is None and not smooth:
         # 하강은 없는데 최소 기울기를 달라고 했다 — 평탄부(접선계수 0)만 올린다.
         # 아무 열에나 걸 수 있는 같은 일은 `curve.monotone` 이 한다.
         fixed = stress.astype(np.float64).copy()
@@ -1768,6 +2290,18 @@ def yield_drop(frame: Frame, options: dict[str, Any]) -> StepResult:
 
     if method == "cut":
         assert upper_index is not None
+        # **자르기 전에 스스로 본다**(2026-11-14, VOC 58). 남길 봉우리가 최대 응력의 절반도 안
+        # 되면 잡음 하강에 걸린 것이다 — 그대로 자르면 그 곡선에서 잰 인장강도가 실패 표시
+        # 없이 저장된다. 멈추고 까닭을 말한다(곡선을 바꾸는 단계라 뒤 단계도 멈춘다).
+        share = float(stress[upper_index]) / float(np.max(stress))
+        if share < CUT_MIN_SHARE:
+            raise ProcessingError(
+                f"자를 봉우리(변형률 {float(strain[upper_index]):.4g}, "
+                f"{float(stress[upper_index]) / 1e6:.4g} MPa)가 최대 응력의 "
+                f"{share * 100:.3g} % 입니다 — 잡음 하강에 걸렸을 수 있어 자르지 않았습니다. "
+                "하강 문턱이나 「다시 넘는 변형률」 을 키우거나, 방법을 'keep' 으로 두고 "
+                "하강을 먼저 보세요."
+            )
         kept = upper_index + 1
         removed = len(stress) - kept
         notes.append(

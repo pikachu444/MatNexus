@@ -10,13 +10,16 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from test_catalog import make_snapshot
+from test_catalog import link_builtin, make_snapshot
 
 from app.modules.catalog import importer as catalog_importer
 from app.modules.catalog.models import CatalogMaterial
@@ -58,6 +61,8 @@ def make_card(db: Session) -> tuple[Material, PropertyCard]:
 
 def catalog_ids(db: Session, tmp_path: Path) -> dict[str, Any]:
     catalog_importer.run(db, make_snapshot(tmp_path))
+    # 문헌 값은 사내 물성 매핑을 거쳐 실린다 — 운영과 같은 기본 연결을 깐다.
+    link_builtin(db)
     db.commit()
     sus = db.scalar(select(CatalogMaterial).where(CatalogMaterial.mt_id == 1))
     fr4 = db.scalar(select(CatalogMaterial).where(CatalogMaterial.mt_id == 2))
@@ -81,7 +86,9 @@ class Test혼합_한_파일:
                 "rows": [
                     {"mid": 1, "name": "SGARC440", "card_id": str(card.id)},
                     {"mid": 2, "name": "SUS304", "catalog_material_id": str(ids["sus"])},
-                ]
+                ],
+                # SI 숫자를 대조하는 시험이라 SI 를 고른다 — 기본은 mm·N·tonne(ADR 0036).
+                "units": "si",
             },
             headers=admin_headers,
         )
@@ -99,8 +106,8 @@ class Test혼합_한_파일:
         # 부품-재료 연결이 조용히 틀린다. 고정 10칸 mid+ro 자리를 직접 문다.
         from matcore import export
 
-        assert f"{1:>10d}{7850.0:>10.3E}" in text  # 카드 부품 — MID 1
-        assert f"{2:>10d}{7930.0:>10.3E}" in text  # 문헌 부품 — MID 2
+        assert f"{1:>10d}{'7850.0':>10}" in text  # 카드 부품 — MID 1
+        assert f"{2:>10d}{'7930.0':>10}" in text  # 문헌 부품 — MID 2
         assert str(export.solver_id_from(str(card.id))) not in text
         # 문헌값 출처 각주가 파일에 있다 — 덱만 받은 사람의 근거.
         assert "문헌 카탈로그: SUS304" in text
@@ -182,6 +189,8 @@ class Test합성_곡선:
                 quality_tier=2,
             )
         )
+        # 새로 심은 정의에도 기본 연결(항복강도 ↔ 키)이 서야 매핑을 거쳐 실린다.
+        link_builtin(db)
         db.commit()
 
     def test_합성을_켜면_문헌_스칼라로_곡선_덱이_나온다(
@@ -212,7 +221,8 @@ class Test합성_곡선:
         assert made["synthetic_count"] == 1 and made["literature_count"] == 0
         # 곡선 덱(*MAT_024)으로 나가고, 지어냈다는 사실이 각주에 있다.
         assert "*MAT_PIECEWISE_LINEAR_PLASTICITY" in made["text"]
-        assert "합성 곡선" in made["text"] and "실측이 아니다" in made["text"]
+        # 선언 카드의 합성과 같은 조립기·같은 말이다(2026-09-28 — 문헌도 사내 매핑을 거친다).
+        assert "합성 소성 표" in made["text"] and "실측이 아니다" in made["text"]
         # 어느 스칼라의 어느 출처였는지도 각주로 남는다.
         assert "항복강도" in made["text"]
 
@@ -242,6 +252,61 @@ class Test합성_곡선:
         ).json()
         whys = {row["mid"]: row["why"] for row in body["skipped"]}
         assert "합성할 스칼라가 모자랍니다" in whys[2]
+
+    def test_상세의_미리보기는_덱이_지을_곡선과_같다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        tmp_path: Path,
+    ) -> None:
+        """덱 파일을 열기 전에 곡선을 본다(2026-10-03) — **덱과 같은 계산**이어야 한다.
+
+        미리 본 곡선과 덱의 표가 다른 길에서 나오면 사람은 미리 본 것을 믿고 덱을 낸다.
+        """
+        from app.shared import litdeck
+
+        ids = catalog_ids(db, tmp_path)
+        self.add_yield(db, ids["sus"])
+        got = client.get(
+            f"/api/catalog/materials/{ids['sus']}/synthetic-curve", headers=admin_headers
+        )
+        assert got.status_code == 200, got.text
+        body = got.json()
+        assert body["ok"], body
+        # E 는 대표값(tier 1 의 193 GPa) — 탄성 블록에 선 값 그대로다.
+        assert body["youngs_modulus"] == 193e9
+        # E 와 항복뿐이라 완전소성 — 원점에서 시작해 항복에서 평탄하다.
+        assert body["strain"][0] == 0 and body["stress"][0] == 0
+        assert max(body["stress"]) == 215e6
+        assert [one["value_si"] for one in body["inputs"]] == [215e6]
+        # 단위는 정의에서 온다 — 화면이 이름으로 짐작하지 않는다.
+        assert [one["si_unit"] for one in body["inputs"]] == ["Pa"]
+        assert "실측" not in body["model"] and body["note"]
+
+        sus = db.get(CatalogMaterial, ids["sus"])
+        assert sus is not None
+        made = litdeck.assemble(db, sus, synthesize=True)
+        assert not isinstance(made, str)
+        assert body["table_points"] == len(made.blocks[litdeck.SYNTHETIC_BLOCK]["rows"])
+
+    def test_못_지으면_덱과_같은_이유를_200_으로_준다(
+        self,
+        client: TestClient,
+        db: Session,
+        admin_headers: dict[str, str],
+        tmp_path: Path,
+    ) -> None:
+        ids = catalog_ids(db, tmp_path)
+        body = client.get(
+            f"/api/catalog/materials/{ids['fr4']}/synthetic-curve", headers=admin_headers
+        ).json()
+        assert body["ok"] is False and "합성할 스칼라가 모자랍니다" in body["why"]
+        gone = client.get(
+            "/api/catalog/materials/00000000-0000-0000-0000-000000000000/synthetic-curve",
+            headers=admin_headers,
+        )
+        assert gone.status_code == 404
 
 
 class Test매칭_기억:
@@ -343,10 +408,11 @@ class Test솔버를_고른다:
         assert made["filename"].endswith(".inp")
         assert made["card_count"] == 2
 
-    def test_다른_솔버_줄과_문헌_줄은_건너뛰고_이유를_말한다(
+    def test_다른_솔버_줄은_건너뛰고_문헌_줄은_그_솔버로_싣는다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str], tmp_path: Path
     ) -> None:
-        """조용히 섞이면 솔버가 다른 카드를 읽는다. 문헌은 LS-DYNA 형식만 낼 수 있다."""
+        """조용히 섞이면 솔버가 다른 카드를 읽는다. **문헌 줄은 이 파일의 솔버로 싣는다** —
+        전에는 LS-DYNA 만 됐고 Abaqus 파일이면 문헌 줄이 빠졌다(2026-09-28 이전)."""
         material, _ = make_card(db)
         ids = catalog_ids(db, tmp_path)
         body = client.post(
@@ -365,8 +431,42 @@ class Test솔버를_고른다:
         made = body.json()
         why = {one["mid"]: one["why"] for one in made["skipped"]}
         assert "다른 솔버" in why[2]
-        assert "LS-DYNA" in why[3]
-        assert made["card_count"] == 1
+        assert 3 not in why
+        assert made["card_count"] == 1 and made["literature_count"] == 1
+        # 이 솔버의 구조(선형) 형식 — Abaqus *ELASTIC 으로 SUS304 가 선다.
+        assert made["literature_format"] == "abaqus_elastic"
+        assert made["text"].count("*MATERIAL, NAME=") == 2
+        assert "사내 물성 매핑을 거쳐" in made["text"]
+
+    def test_radioss_는_카드와_문헌이_한_UNIT_한_END_로_선다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], tmp_path: Path
+    ) -> None:
+        """Starter 는 첫 `/END` 에서 읽기를 멈춘다 — 줄마다 남으면 둘째 줄부터 안 읽힌다.
+
+        실측(2026-09-28, OpenRadioss): 전의 합치기로 낸 파일에서 둘째 재료를 가리키는
+        부품이 「MATERIAL ID DOES NOT EXIST」 였다. 오류 없이 파일은 나왔었다.
+        """
+        material, _ = make_card(db)
+        ids = catalog_ids(db, tmp_path)
+        body = client.post(
+            "/api/fitting/decks/bom",
+            json={
+                "format": "openradioss",
+                "rows": [
+                    {"mid": 1, "name": "A", "material_id": str(material.id)},
+                    {"mid": 2, "name": "B", "catalog_material_id": str(ids["sus"])},
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert body.status_code == 200, body.text
+        made = body.json()
+        assert made["card_count"] == 1 and made["literature_count"] == 1
+        assert made["literature_format"] == "openradioss_elastic"
+        lines = made["text"].rstrip("\n").split("\n")
+        assert lines.count("/END") == 1 and lines[-1] == "/END"
+        assert sum(line.startswith("/UNIT/") for line in lines) == 1
+        assert "/MAT/LAW36/1/1" in lines and "/MAT/LAW1/2/1" in lines
 
     def test_카드가_없는_재료는_이유와_함께_건너뛴다(
         self, client: TestClient, db: Session, admin_headers: dict[str, str]
@@ -414,7 +514,7 @@ class Test솔버를_고른다:
             headers=admin_headers,
         )
         assert got.status_code == 200, got.text
-        assert f"{42:>10d}{7850.0:>10.3E}" in got.text
+        assert f"{42:>10d}{'7850.0':>10}" in got.text
         from matcore import export
 
         assert f"{export.solver_id_from(str(card.id)):>10d}" not in got.text
@@ -427,3 +527,109 @@ class Test솔버를_고른다:
             ).status_code
             == 422
         )
+
+
+class Test검증_모델:
+    """1요소 검증 모델 ZIP(`GET /fitting/cards/{id}/export/verify`, 2026-10-12)."""
+
+    def test_카드의_덱을_1요소_모델에_끼워_기대값과_함께(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        _, card = make_card(db)
+        got = client.get(
+            f"/api/fitting/cards/{card.id}/export/verify?format=dyna", headers=admin_headers
+        )
+        assert got.status_code == 200, got.text
+        assert got.headers["content-type"] == "application/zip"
+        archive = zipfile.ZipFile(io.BytesIO(got.content))
+        names = set(archive.namelist())
+        model = next(name for name in names if name.endswith(".k"))
+        assert {"expected.csv", "README.txt", model} == names
+        text = archive.read(model).decode()
+        # 재료 번호는 늘 1 — 모델의 *PART 가 1 을 가리킨다.
+        assert "*MAT_PIECEWISE_LINEAR_PLASTICITY" in text and "@@" not in text
+        # 표가 εp 0.05 까지라 그 90% 까지만 당긴다.
+        last = archive.read("expected.csv").decode().splitlines()[-1].split(",")
+        assert abs(float(last[3]) - 0.045) < 1e-3
+
+    def test_형식_목록이_키트_있는_형식을_말하고_없는_형식은_거절한다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        listed = client.get("/api/fitting/formats", headers=admin_headers).json()
+        kits = {one["key"] for one in listed if one["verify_kit"]}
+        assert {"dyna", "abaqus_hyperelastic", "openradioss"} <= kits
+        assert "dyna_elastic" not in kits
+        _, card = make_card(db)
+        refused = client.get(
+            f"/api/fitting/cards/{card.id}/export/verify?format=dyna_elastic",
+            headers=admin_headers,
+        )
+        assert refused.status_code == 422
+        assert "검증 모델이 아직 없습니다" in refused.json()["error"]["message"]
+
+
+class Test고무는_초탄성으로:
+    """「곡선 합성」 을 켠 고무 줄은 탄소성 곡선 대신 초탄성 덱으로 간다(2026-10-13).
+
+    문헌 초탄성 벌이 없으면 탄성계수에서 Neo-Hookean(C10 = E/6)을 합성하고 「합성」 각주를
+    단다. 고무 분류가 아니면 전처럼 곡선(*MAT_024)이다
+    (`test_합성을_켜면_문헌_스칼라로_곡선_덱이_나온다`).
+    """
+
+    def _rubber(self, db: Session, tmp_path: Path) -> Any:
+        ids = catalog_ids(db, tmp_path)
+        material = db.get(CatalogMaterial, ids["sus"])
+        assert material is not None
+        material.category = "rubber"
+        db.commit()
+        return ids["sus"]
+
+    def test_합성을_켜면_E_에서_Neo_Hookean_초탄성_덱(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], tmp_path: Path
+    ) -> None:
+        rubber = self._rubber(db, tmp_path)
+        body = client.post(
+            "/api/fitting/decks/bom",
+            json={
+                "rows": [
+                    {
+                        "mid": 5,
+                        "name": "고무 부싱",
+                        "catalog_material_id": str(rubber),
+                        "synthesize": True,
+                    }
+                ],
+                "units": "si",
+            },
+            headers=admin_headers,
+        )
+        assert body.status_code == 200, body.text
+        made = body.json()
+        text = made["text"]
+        assert "*MAT_MOONEY-RIVLIN_RUBBER" in text
+        assert "*MAT_PIECEWISE_LINEAR_PLASTICITY" not in text
+        assert "합성 초탄성" in text and "실측이 아니다" in text
+        assert any("고무라 곡선 대신 초탄성" in one for one in made["notes"])
+        lines = text.splitlines()
+        card = lines[
+            lines.index("$      mid        ro        pr         a         b       ref") + 1
+        ]
+        # A = C10 = E/6 — 문헌 E 193 GPa(대표값).
+        assert float(card[30:40]) == pytest.approx(193e9 / 6, rel=1e-3)
+        assert made["synthetic_count"] == 1
+
+    def test_합성을_안_켜면_고무도_문헌_스칼라(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], tmp_path: Path
+    ) -> None:
+        rubber = self._rubber(db, tmp_path)
+        body = client.post(
+            "/api/fitting/decks/bom",
+            json={
+                "rows": [{"mid": 5, "name": "고무 부싱", "catalog_material_id": str(rubber)}],
+                "units": "si",
+            },
+            headers=admin_headers,
+        )
+        assert body.status_code == 200, body.text
+        assert "*MAT_MOONEY-RIVLIN_RUBBER" not in body.json()["text"]
+        assert body.json()["literature_count"] == 1

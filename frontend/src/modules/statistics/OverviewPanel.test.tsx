@@ -34,12 +34,15 @@ const REAL: Overview = {
   card_total: 11,
   card_published: 1,
   card_draft: 10,
+  card_asked: 0,
   card_deprecated: 0,
   materials_with_card: 5,
   waiting_to_process: 71,
   parse_failed: 0,
   inbox_waiting: 0,
   commissions_received_waiting: 0,
+  commissions_received_testing: 0,
+  commissions_due_soon: 0,
   commissions_mine_open: 0,
   ops: null,
 }
@@ -56,7 +59,7 @@ const OPS = {
 function panel(overrides: Partial<Overview> = {}) {
   render(
     <MemoryRouter>
-      <OverviewPanel data={{ ...REAL, ...overrides }} loading={false} workspaceSlug="metal" />
+      <OverviewPanel data={{ ...REAL, ...overrides }} loading={false} />
     </MemoryRouter>
   )
 }
@@ -146,9 +149,24 @@ describe('홈 요약', () => {
     panel({ parse_failed: 3 })
     expect(screen.getByRole('link', { name: /읽기 실패 3/ })).toHaveAttribute(
       'href',
-      '/w/metal/tests?status=failed'
+      // 부서 주소가 아니다 — 홈의 숫자는 전사를 세고, 링크도 전사 목록이다(ADR 0035).
+      '/tests?status=failed'
     )
     expect(screen.getByRole('link', { name: /처리 대기 71/ })).toBeInTheDocument()
+  })
+
+  it('확정 요청이 온 초안은 따로 세고 그것만 거른 목록으로 데려간다', () => {
+    // 자료 관리자가 알림을 하나씩 열지 않게 — 큐가 아니라 거르기다(2026-10-16).
+    panel({ card_asked: 2 })
+    expect(screen.getByRole('link', { name: /확정 요청 2/ })).toHaveAttribute(
+      'href',
+      '/cards?asked=1'
+    )
+  })
+
+  it('확정 요청이 없으면 그 칸은 없다', () => {
+    panel()
+    expect(screen.queryByRole('link', { name: /확정 요청/ })).not.toBeInTheDocument()
   })
 
   it('덮인 정도를 말한다', () => {
@@ -180,7 +198,7 @@ describe('홈 요약', () => {
   it('아직 못 받았으면 자리만 잡는다', () => {
     render(
       <MemoryRouter>
-        <OverviewPanel data={null} loading workspaceSlug="metal" />
+        <OverviewPanel data={null} loading />
       </MemoryRouter>
     )
     expect(screen.queryByText('남은 일')).not.toBeInTheDocument()
@@ -221,9 +239,22 @@ describe('측정 의뢰 줄', () => {
     )
   })
 
+  it('받는 쪽에는 시험 중과 기한 임박을 함께 세운다', () => {
+    panel({ commissions_received_testing: 3, commissions_due_soon: 1 })
+    expect(screen.getByRole('link', { name: /받은 의뢰 시험 중 3/ })).toHaveAttribute(
+      'href',
+      '/commissions?scope=received&status=in_progress'
+    )
+    expect(screen.getByRole('link', { name: /의뢰 기한 임박 1/ })).toHaveAttribute(
+      'href',
+      '/commissions?scope=received'
+    )
+  })
+
   it('0 이면 줄이 없다', () => {
     panel({ commissions_received_waiting: 0, commissions_mine_open: 0 })
     expect(screen.queryByText(/받은 의뢰/)).toBeNull()
+    expect(screen.queryByText(/기한 임박/)).toBeNull()
   })
 })
 

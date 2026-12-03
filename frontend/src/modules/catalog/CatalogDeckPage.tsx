@@ -1,25 +1,30 @@
 /**
- * 카탈로그 → LS-DYNA 덱 — **BOM 붙여넣기 3단계** (MaterialTwin 이식 2단계).
+ * 카탈로그 → 솔버 덱 — **BOM 붙여넣기 3단계** (MaterialTwin 이식 2단계).
  *
  *   ① 붙여넣기      `MID, 재료명` 또는 `재료명` 줄들
  *   ② 매칭 확인     줄마다 후보 중 하나를 사람이 고른다 (적합도·물성 수 표시)
  *   ③ 덱           미리보기 · 복사 · 내려받기 — 값마다 출처 각주가 $ 주석으로
  *
- * 카탈로그 재료는 스칼라뿐이라 낼 수 있는 것은 탄성·열물성 덱이다. 곡선이
- * 필요한 덱(*MAT_024)은 시험→카드 경로에서 나온다. 모자란 재료는 덱에서
- * 조용히 빠지지 않고 「무엇이 없는지」 와 함께 아래에 선다.
+ * 카탈로그 재료는 스칼라뿐이라 낼 수 있는 것은 탄성·열물성 덱이다 — 솔버는 서버가 판정한
+ * 목록에서 고른다(LS-DYNA · Abaqus · ANSYS · Nastran · OptiStruct · Radioss, 해석용 물성
+ * 정의까지). 문헌 값은 **사내 물성 매핑을 거쳐** 실린다(2026-09-28). 곡선이 필요한 덱은
+ * 시험→카드 경로에서 나온다. 모자란 재료는 덱에서 조용히 빠지지 않고 「무엇이 없는지」 와
+ * 함께 아래에 선다.
  */
 
 import { Check, Copy, Download, FileCode2 } from 'lucide-react'
 import { useState } from 'react'
 
-import { DECK_FORMATS, DECK_UNITS, catalogApi } from '@/modules/catalog/api'
+import { catalogApi } from '@/modules/catalog/api'
 import type { DeckBuilt, DeckMatchRow } from '@/modules/catalog/api'
+import { chosenSystem, unitSystemsApi } from '@/shared/api/unitSystems'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useResource } from '@/shared/hooks/useResource'
+import { copyText } from '@/shared/lib/clipboard'
 
 interface Row {
   query: string
@@ -31,12 +36,24 @@ interface Row {
 export default function CatalogDeckPage() {
   const [text, setText] = useState('')
   const [rows, setRows] = useState<Row[] | null>(null)
-  const [format, setFormat] = useState<string>(DECK_FORMATS[0].key)
-  const [units, setUnits] = useState<string>(DECK_UNITS[0].key)
+  // 형식 목록은 서버가 판정한다. 고르기 전에는 LS-DYNA 탄성(전의 기본), 없으면 첫 것.
+  const formats = useResource(() => catalogApi.deckFormats(), [])
+  const [picked, setPicked] = useState<string | null>(null)
+  const format =
+    picked ??
+    formats.data?.find((one) => one.key === 'dyna_elastic')?.key ??
+    formats.data?.[0]?.key ??
+    'dyna_elastic'
+  // 계 목록과 기본은 서버가 준다(ADR 0036) — 전에는 붙박이 둘을 적어 두고 SI 가 첫째라,
+  // 부서가 만든 계는 못 골랐고 기본은 해석이 쓰는 계가 아니었다.
+  const systems = useResource(() => unitSystemsApi.list(), [])
+  const [units, setUnits] = useState<string | null>(null)
+  const system = chosenSystem(systems.data ?? [], units)
   const [built, setBuilt] = useState<DeckBuilt | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<Error | null>(null)
-  const [copied, setCopied] = useState(false)
+  /** 복사 결과. **막혔으면 그렇다고 말한다** — 「복사됨」 만 뜨면 빈 칸을 붙여 넣는다. */
+  const [copied, setCopied] = useState<'yes' | 'no' | null>(null)
 
   async function match() {
     setBusy(true)
@@ -78,7 +95,9 @@ export default function CatalogDeckPage() {
       const items = rows
         .filter((row) => row.choice)
         .map((row) => ({ mid: row.mid, catalog_material_id: row.choice as string }))
-      setBuilt(await catalogApi.deckBuild({ items, format, units }))
+      setBuilt(
+        await catalogApi.deckBuild({ items, format, units: system?.key ?? null })
+      )
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('덱을 만들지 못했습니다.'))
     } finally {
@@ -89,11 +108,14 @@ export default function CatalogDeckPage() {
   function download() {
     if (!built) return
     const blob = new Blob([built.text], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
-    anchor.href = URL.createObjectURL(blob)
+    anchor.href = url
     anchor.download = built.filename
     anchor.click()
-    URL.revokeObjectURL(anchor.href)
+    // **곧바로 풀지 않는다**(2026-10-04) — 저장이 시작되기 전에 주소가 사라지는 브라우저가
+    // 있다. `downloadFile`(shared/api/client) 과 같은 규칙이다.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }
 
   const unmatched = (rows ?? []).filter((row) => !row.choice)
@@ -184,9 +206,9 @@ export default function CatalogDeckPage() {
               aria-label="덱 형식"
               className="border-input bg-background h-9 rounded-md border px-2 text-sm"
               value={format}
-              onChange={(event) => setFormat(event.target.value)}
+              onChange={(event) => setPicked(event.target.value)}
             >
-              {DECK_FORMATS.map((one) => (
+              {(formats.data ?? []).map((one) => (
                 <option key={one.key} value={one.key}>
                   {one.label}
                 </option>
@@ -195,10 +217,10 @@ export default function CatalogDeckPage() {
             <select
               aria-label="단위계"
               className="border-input bg-background h-9 rounded-md border px-2 text-sm"
-              value={units}
+              value={system?.key ?? ''}
               onChange={(event) => setUnits(event.target.value)}
             >
-              {DECK_UNITS.map((one) => (
+              {(systems.data ?? []).map((one) => (
                 <option key={one.key} value={one.key}>
                   {one.label}
                 </option>
@@ -243,19 +265,26 @@ export default function CatalogDeckPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                void navigator.clipboard.writeText(built.text)
-                setCopied(true)
-                setTimeout(() => setCopied(false), 1600)
+              onClick={async () => {
+                // **`navigator.clipboard` 를 바로 부르지 않는다**(2026-10-04). 사내 http 주소에서는
+                // 그 객체가 없어 TypeError 가 났고, 거절돼도 「복사됨」 이 떴다.
+                const ok = await copyText(built.text)
+                setCopied(ok ? 'yes' : 'no')
+                if (ok) setTimeout(() => setCopied(null), 1600)
               }}
             >
-              {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {copied ? '복사됨' : '복사'}
+              {copied === 'yes' ? <Check className="size-4" /> : <Copy className="size-4" />}
+              {copied === 'yes' ? '복사됨' : '복사'}
             </Button>
             <Button variant="outline" size="sm" onClick={download}>
               <Download className="size-4" />
               다운로드
             </Button>
+            {copied === 'no' && (
+              <span role="status" className="text-destructive self-center text-xs">
+                브라우저가 복사를 막았습니다 — 아래 글을 직접 골라 복사하거나 다운로드하세요.
+              </span>
+            )}
           </div>
           <pre className="bg-muted/40 max-h-[480px] overflow-auto rounded-md border p-3 text-xs">
             {built.text}

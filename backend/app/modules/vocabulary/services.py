@@ -18,6 +18,7 @@ from typing import Any, cast
 from sqlalchemy import Select, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
+from app.modules.accounts.models import User
 from app.modules.vocabulary.models import (
     SpecimenField,
     Vocabulary,
@@ -27,7 +28,7 @@ from app.modules.vocabulary.models import (
     VocabularyMerge,
     VocabularyTerm,
 )
-from app.shared import vocabulary_hooks
+from app.shared import permissions, vocabulary_hooks
 from app.shared.errors import AppError, NotFound
 from app.shared.text import clean, compare_key
 from matcore import units as unit_kit
@@ -117,6 +118,8 @@ def resolve_or_create(
             f"'{cleaned}' 는 목록에 없습니다.",
             status=422,
         )
+    if vocabulary.entry_policy == "managed" and not _may_coin(db, created_by_id):
+        raise _cannot_coin(db, vocabulary, cleaned)
 
     # **새 값이 부모를 물려받는다.** Metal/Steel 을 고른 상태에서 `DP980` 을
     # 추가하면 부모가 `Steel` 로 붙는다 — 계층이 쓰면서 저절로 만들어진다.
@@ -131,6 +134,66 @@ def resolve_or_create(
     db.add(term)
     db.flush()  # 같은 요청 안에서 뒤이어 참조할 수 있게
     return term
+
+
+def _may_coin(db: Session, created_by_id: uuid.UUID | None) -> bool:
+    """`managed` 축에 **새 값을 세울** 수 있는가 — 자료 관리자·시스템 관리자만.
+
+    전에는 부서 관리자였다(ADR 0032 D2). 부서 관리자가 고칠 권한을 갖지 않게 되면서
+    (ADR 0035 3단계) 검토의 뜻이 있는 일은 자료 관리자가 맡는다 — 카드 확정과 같은
+    자리다. 0032 가 걱정한 「시스템 관리자 한 명에게 몰리면 일단 승인이 된다」 는
+    자료 관리자를 **사업부마다 여럿** 세우는 것으로 푼다.
+
+    **사람이 아닌 경로는 막지 않는다**(`created_by_id` 가 없을 때). 씨앗·이관
+    스크립트·커넥터 자동 등록이 그 길로 들어오는데, 거기서 막으면 배포가 멈추거나
+    장비 파일이 조용히 쌓인다 — 그것은 이 문이 막으려던 것이 아니다.
+    """
+    if created_by_id is None:
+        return True
+    user = db.get(User, created_by_id)
+    if user is None:
+        return True
+    return permissions.is_data_steward(user)
+
+
+def _cannot_coin(db: Session, vocabulary: Vocabulary, value: str) -> AppError:
+    """거절하되 **다음에 할 일**을 준다 — 비슷한 값과, 없으면 누구에게 부탁할지.
+
+    그냥 「권한이 없습니다」 로 끝내면 사람은 오타인지 진짜 새 값인지 모른다. 갈림은
+    대개 오타에서 난다(`SECC` / `secc` / `SECC강판`) — 비슷한 것을 보여 주면 그 자리에서
+    끝난다.
+    """
+    near = [
+        one.value
+        for one in db.scalars(
+            select(VocabularyTerm)
+            .where(
+                VocabularyTerm.vocabulary_id == vocabulary.id,
+                VocabularyTerm.value.ilike(f"%{value[:4]}%"),
+            )
+            .order_by(VocabularyTerm.usage_count.desc())
+            .limit(5)
+        )
+    ]
+    hint = f" 비슷한 값: {', '.join(near)}." if near else ""
+    # **누구에게 부탁할지 이름으로.** 「관리자에게」 만 적으면 그게 누구인지 또 물어야
+    # 한다 — 막힌 사람에게 다음 한 걸음을 준다(ADR 0035).
+    stewards = permissions.data_steward_names(db)
+    ask = f"({', '.join(stewards)})" if stewards else ""
+    return AppError(
+        "MNX-VOCABULARY-0011",
+        f"'{vocabulary.label}' 에 **새 값**을 세우는 것은 자료 관리자만 할 수 있습니다 — "
+        f"'{value}' 는 아직 목록에 없습니다.{hint} "
+        f"이미 있는 값이면 그대로 고르시고, 정말 새 값이면 자료 관리자{ask}에게 "
+        f"등록을 요청하세요.",
+        status=403,
+        details={
+            "axis": vocabulary.slug,
+            "value": value,
+            "similar": near,
+            "data_managers": stewards,
+        },
+    )
 
 
 def _filtered(
@@ -391,8 +454,8 @@ MATERIAL_BINDINGS = (
     Binding("family", "family", "family_term_id"),
     Binding("category", "category", "category_term_id", parent_field="family"),
     Binding("grade", "grade", "grade_term_id", parent_field="category"),
-    # 용도(적용 제품·부위)는 여기 없다. 재료의 칸이 아니라 `material_uses` 의
-    # 줄이라서다(v1.89.0) — 한 재료가 여러 제품에 들어간다. 세는 것과 어긋남
+    # 용도(적용 제품·부위)는 여기 없다. 재료의 칸이 아니라 적용 부품(`material_parts`)의
+    # 줄이라서다(v1.89.0 · ADR 0064) — 한 재료가 여러 부품에 들어간다. 세는 것과 어긋남
     # 검사는 아래 `_COUNT_SOURCES` 가 그 표를 직접 본다.
 )
 SAMPLE_BINDINGS = (
@@ -480,30 +543,19 @@ def release_bindings(db: Session, row: object, bindings: Iterable[Binding]) -> N
         bump_usage(db, getattr(row, binding.column), -1)
 
 
-#: 용도 표를 볼 때 쓰는 바인딩. 축은 줄마다 다르지만(`product`·`part`) 세는
-#: 일과 어긋남 검사에는 상관없다 — 둘 다 「문자열이 term 과 같은가」만 본다.
-USE_BINDINGS = (Binding("product", "value", "term_id"), Binding("part", "value", "term_id"))
+#: 적용 부품 표의 바인딩(ADR 0064) — 한 줄에 파트 · 제품 · 사업부가 각자 칸이다. 예전 용도 표
+#: (`material_uses`)는 축이 줄마다 다르고 칸이 하나였다.
+PART_BINDINGS = (
+    Binding("part", "part_name", "part_term_id"),
+    Binding("product", "product_name", "product_term_id"),
+    Binding("division", "division_name", "division_term_id"),
+)
 
 #: 어느 표의 어느 바인딩을 세는가. **소프트 삭제된 행은 빼야 한다** — 지운 시료가
 #: 기준정보를 붙들고 있으면 "쓰는 곳" 이 실제보다 커진다.
 #:
 #: 세 번째 칸은 WHERE 조각이고 `{t}` 가 그 표를 가리킨다. 표를 별칭으로 읽는
 #: 자리가 있어서(`drift`) 이름을 박아 둘 수 없다.
-#: 보유 장비. **부모부터 적는다** — 장비 유형이 장비의 부모다.
-#:
-#: **조직은 여기 없다.** 장비를 들고 있는 단위는 부서(`workspaces`)이고, 그것은
-#: 이미 본부→팀 트리다(`Workspace.parent_id`). 기준정보에 조직 축을 따로 두면
-#: 같은 조직이 두 목록에 쌓이고 합칠 방법이 없다 — 실제로 한 번 그렇게 만들었다가
-#: 걷어냈다(2026-09-07).
-EQUIPMENT_BINDINGS = (
-    Binding("instrument_type", "instrument_type", "type_term_id"),
-    Binding("instrument", "instrument", "instrument_term_id", parent_field="instrument_type"),
-    Binding("lab", "lab", "lab_term_id"),
-    # **재료 제조사와 다른 축이다**(`instrument_maker`). 칸 이름은 `manufacturer`
-    # 그대로다 — 장비를 만든 회사가 맞고, 다른 것은 어느 목록에서 고르냐다.
-    Binding("instrument_maker", "manufacturer", "manufacturer_term_id"),
-)
-
 _COUNT_SOURCES: tuple[tuple[str, tuple[Binding, ...], str], ...] = (
     ("materials", MATERIAL_BINDINGS, " AND {t}.deleted_at IS NULL"),
     ("samples", SAMPLE_BINDINGS, " AND {t}.deleted_at IS NULL"),
@@ -511,12 +563,9 @@ _COUNT_SOURCES: tuple[tuple[str, tuple[Binding, ...], str], ...] = (
     ("test_runs", TEST_RUN_BINDINGS, " AND {t}.deleted_at IS NULL"),
     # 용도는 재료에 매달려 있다. **지운 재료의 용도가 남으면** 「쓰는 곳」 이
     # 실제보다 커지고, 안 쓰는 용어가 피커 위쪽에 계속 앉아 있다.
-    # 장비는 소프트 삭제가 없다 — 폐기가 상태이고 행은 산다. 다만 **폐기한
-    # 장비도 그 값을 쓰고 있다**(지난 시험이 가리킨다). 그래서 안 거른다.
-    ("equipment_units", EQUIPMENT_BINDINGS, ""),
     (
-        "material_uses",
-        USE_BINDINGS,
+        "material_parts",
+        PART_BINDINGS,
         " AND EXISTS (SELECT 1 FROM materials AS m"
         " WHERE m.id = {t}.material_id AND m.deleted_at IS NULL)",
     ),
@@ -549,8 +598,8 @@ def drift(db: Session) -> list[Drift]:
     종류가 되는데, 그건 어긋남이 아니라 표기 문제다(`clean()` 이 이미 막는다).
     """
     found: list[Drift] = []
-    # 한 표의 같은 칸을 두 축이 함께 가리킬 수 있다(용도의 제품·부위는 같은
-    # `value`·`term_id` 를 본다). 그대로 두면 **같은 어긋남이 두 번 실린다** —
+    # 한 표의 같은 칸을 두 축이 함께 가리킬 수 있다(예전 용도 표는 제품·부위가 같은
+    # `value`·`term_id` 를 봤다). 그대로 두면 **같은 어긋남이 두 번 실린다** —
     # 목록의 수를 믿을 수 없게 된다.
     seen: set[tuple[str, str, str]] = set()
     for table, bindings, deleted in _COUNT_SOURCES:
@@ -747,11 +796,21 @@ def term_ids_matching(db: Session, slugs: Sequence[str], word: str) -> list[uuid
     axis_ids = list(db.scalars(select(Vocabulary.id).where(Vocabulary.slug.in_(slugs))))
     if not axis_ids:
         return []
+    # **별칭으로도 찾는다**(2026-09-29). `POSCO` 를 `포스코` 의 별칭으로 이어 둔 것은 「같은
+    # 회사」 라는 뜻인데, 검색만 그것을 몰라서 `POSCO` 로 치면 포스코 시료가 안 나왔다.
+    # 별칭 표에도 trgm 색인이 있다(`ix_vocabulary_aliases_norm_trgm`).
     return list(
         db.scalars(
-            select(VocabularyTerm.id).where(
+            select(VocabularyTerm.id)
+            .where(
                 VocabularyTerm.vocabulary_id.in_(axis_ids),
                 VocabularyTerm.normalized.ilike(f"%{key}%"),
+            )
+            .union(
+                select(VocabularyAlias.term_id).where(
+                    VocabularyAlias.vocabulary_id.in_(axis_ids),
+                    VocabularyAlias.normalized.ilike(f"%{key}%"),
+                )
             )
         )
     )
@@ -979,12 +1038,15 @@ def dismiss(
         )
 
 
-def references_to(db: Session, term: VocabularyTerm) -> int:
+def references_to(db: Session, term: VocabularyTerm, *, with_trash: bool = False) -> int:
     """이 값을 실제로 가리키는 행 수. **캐시를 안 믿는다.**
 
     `usage_count` 는 캐시고 어긋날 수 있다(실제로 3 대 5 로 벌어진 적이 있다).
     지우기는 되돌릴 수 없으므로 여기서는 세어 본다 — 캐시가 0 이라고 해서 지웠는데
     참조가 남아 있으면 외래키가 막고 요청 전체가 500 으로 죽는다.
+
+    `with_trash` 면 **휴지통의 자료까지** 센다 — 외래키는 휴지통을 모른다. 소프트 삭제는
+    `*_term_id` 를 비우지 않으므로(되살릴 수 있어야 한다), 지워도 되는지는 이쪽으로 판정한다.
     """
     slug = _slug_of(db, term)
     total = 0
@@ -992,11 +1054,9 @@ def references_to(db: Session, term: VocabularyTerm) -> int:
         for binding in bindings:
             if binding.slug != slug:
                 continue
+            alive = "" if with_trash else deleted.format(t=table)
             found = db.execute(
-                text(
-                    f"SELECT count(*) FROM {table} WHERE {binding.column} = :term_id"
-                    f"{deleted.format(t=table)}"
-                ),
+                text(f"SELECT count(*) FROM {table} WHERE {binding.column} = :term_id{alive}"),
                 {"term_id": term.id},
             ).scalar()
             total += int(found or 0)
@@ -1029,6 +1089,16 @@ def delete_term(db: Session, term: VocabularyTerm) -> str | None:
     used = references_to(db, term)
     if used:
         return f"{used}곳에서 쓰고 있습니다. 감추기나 병합을 쓰세요."
+    # **휴지통의 자료도 이 값을 가리킨다**(2026-11-15 전반 점검). 위는 산 자료만 세는데
+    # 외래키는 휴지통을 모른다 — 휴지통의 시료 하나만 쓰는 값을 지우면 커밋에서 FK 위반으로
+    # 500 이었고,
+    # 함께 고른 다른 값까지 전부 되돌아갔다(「못 지운 것은 이유를 돌려준다」 가 깨졌다).
+    buried = references_to(db, term, with_trash=True)
+    if buried:
+        return (
+            f"휴지통의 자료 {buried}건이 이 값을 쓰고 있습니다. 그 자료를 영구 삭제하거나 "
+            "되살린 뒤 병합을 쓰세요."
+        )
     children = child_count(db, term)
     if children:
         return f"하위 값 {children}개가 이 값을 상위로 삼고 있습니다."
@@ -1633,6 +1703,98 @@ def _as_bound(raw: Any) -> float | None:
     if not math.isfinite(value) or value <= 0:
         raise AppError("MNX-VOCABULARY-0027", "비율 한계는 0 보다 커야 합니다.", status=422)
     return value
+
+
+#: 처리 기본값을 둘 수 있는 축. 처리는 시편의 **규격**을 보고 채운다(2026-10-16).
+PROCESSING_DEFAULTS_AXIS = "specimen_standard"
+
+
+def check_processing_defaults(
+    vocabulary: Vocabulary, raw: Mapping[str, Any] | None
+) -> dict[str, dict[str, Any]]:
+    """처리 기본값을 검사한다 — **단계 · 옵션은 레지스트리에 있어야 한다.**
+
+    없는 단계 · 옵션을 적으면 처리 화면이 그 값을 둘 자리가 없어 조용히 버린다 — 사람은
+    「규격에 접선이라고 적었는데 왜 현으로 돌지」 를 처리 결과에서야 묻게 된다. 그래서
+    저장하는 자리에서 거절한다. 값은 옵션의 모양을 따른다(선택지 · 참/거짓 · 수 또는 `@` 참조).
+    `None` 은 「비움」 이다 — 굽힘의 하중 스팬을 비우면 3점이다.
+    """
+    from matcore import processing, registry
+
+    if not raw:
+        return {}
+    if vocabulary.slug != PROCESSING_DEFAULTS_AXIS:
+        raise AppError(
+            "MNX-VOCABULARY-0031", "처리 기본값은 시편 규격에만 둘 수 있습니다.", status=422
+        )
+    processing.load_builtin()
+    cleaned: dict[str, dict[str, Any]] = {}
+    for plugin_id, options in raw.items():
+        try:
+            plugin = registry.get(str(plugin_id))
+        except KeyError:
+            plugin = None
+        if plugin is None or plugin.kind != "processing":
+            raise AppError(
+                "MNX-VOCABULARY-0031",
+                f"등록되지 않은 처리 단계입니다: {plugin_id}",
+                status=422,
+            )
+        if not isinstance(options, Mapping):
+            raise AppError(
+                "MNX-VOCABULARY-0031",
+                f"'{plugin.label}' 의 기본값은 옵션 → 값 묶음이어야 합니다.",
+                status=422,
+            )
+        specs = {spec.name: spec for spec in plugin.params}
+        kept: dict[str, Any] = {}
+        for name, value in options.items():
+            spec = specs.get(str(name))
+            if spec is None:
+                raise AppError(
+                    "MNX-VOCABULARY-0031",
+                    f"'{plugin.label}' 에 '{name}' 옵션이 없습니다. 있는 옵션: "
+                    f"{', '.join(specs) or '(없음)'}",
+                    status=422,
+                )
+            kept[spec.name] = _processing_value(plugin.label, spec, value)
+        if kept:
+            cleaned[plugin.id] = kept
+    return cleaned
+
+
+def _processing_value(step: str, spec: Any, value: Any) -> Any:
+    """옵션 하나의 값. **옵션의 모양을 따른다** — 모르는 선택지 · 글자 수 칸을 거절한다."""
+    where = f"'{step}' 의 '{spec.label}'"
+    if value is None:
+        return None
+    if isinstance(value, str) and value.startswith("@"):
+        if spec.type in ("float", "int", "str"):
+            return value
+        raise AppError(
+            "MNX-VOCABULARY-0031", f"{where} 에는 참조를 쓸 수 없습니다.", status=422
+        )
+    if spec.type == "choice":
+        if str(value) not in spec.choices:
+            raise AppError(
+                "MNX-VOCABULARY-0031",
+                f"{where} 은 {', '.join(spec.choices)} 중 하나여야 합니다: {value}",
+                status=422,
+            )
+        return str(value)
+    if spec.type == "bool":
+        if not isinstance(value, bool):
+            raise AppError("MNX-VOCABULARY-0031", f"{where} 은 참/거짓입니다.", status=422)
+        return value
+    if spec.type in ("float", "int"):
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise AppError(
+                "MNX-VOCABULARY-0031", f"{where} 은 수여야 합니다: {value!r}", status=422
+            )
+        if not math.isfinite(float(value)):
+            raise AppError("MNX-VOCABULARY-0031", f"{where} 이 유한하지 않습니다.", status=422)
+        return int(value) if spec.type == "int" else float(value)
+    return str(value)
 
 
 def check_cross_section(

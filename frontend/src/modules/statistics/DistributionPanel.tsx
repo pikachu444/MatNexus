@@ -72,10 +72,13 @@ export function DistributionPanel({
   materialId,
   testTypeKey,
   orientation,
+  temperatureK,
 }: {
   materialId: string
   testTypeKey: string
   orientation: string
+  /** 묶음의 시험 온도(K, `null` 은 미기재) — 묶음이 온도로도 갈린다(2026-11-15). */
+  temperatureK?: number | null
 }) {
   const [keys, setKeys] = useState<{ key: string; label: string; count: number }[]>([])
   const [chosen, setChosen] = useState<string | null>(null)
@@ -84,15 +87,24 @@ export function DistributionPanel({
   const [error, setError] = useState<Error | null>(null)
   const [open, setOpen] = useState(false)
 
+  // **재료 · 묶음이 바뀌면 앞의 것을 버린다**(2026-11-15 전반 점검) — 재료 화면은 주소의 id 만
+  // 바뀌면 다시 마운트되지 않아, 재료 A 의 적합 결과와 n 이 재료 B 의 것처럼 서 있었다.
+  useEffect(() => {
+    setKeys([])
+    setChosen(null)
+    setReport(null)
+    setError(null)
+  }, [materialId, testTypeKey, orientation, temperatureK])
+
   useEffect(() => {
     if (!open || keys.length > 0) return
     statisticsApi
-      .distributable(materialId, testTypeKey, orientation)
+      .distributable(materialId, testTypeKey, orientation, temperatureK)
       .then((rows) => setKeys(rows.map((r) => ({ key: r.key, label: r.label, count: r.count }))))
       .catch((caught: unknown) =>
         setError(caught instanceof Error ? caught : new Error('항목을 읽지 못했습니다.'))
       )
-  }, [open, keys.length, materialId, testTypeKey, orientation])
+  }, [open, keys.length, materialId, testTypeKey, orientation, temperatureK])
 
   async function run(key: string) {
     setChosen(key)
@@ -100,7 +112,16 @@ export function DistributionPanel({
     setError(null)
     setReport(null)
     try {
-      setReport(await statisticsApi.distributions(materialId, testTypeKey, orientation, key))
+      setReport(
+        await statisticsApi.distributions(
+          materialId,
+          testTypeKey,
+          orientation,
+          key,
+          undefined,
+          temperatureK
+        )
+      )
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('분포를 맞추지 못했습니다.'))
     } finally {

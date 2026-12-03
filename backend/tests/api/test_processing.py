@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
@@ -125,11 +125,12 @@ class Test멈춰도_거기까지는_본다:
         assert len(body["stages"]) == len(STEPS)
         assert any(one["key"] == "tensile_strength" for one in body["scalars"])
 
-    def test_저장은_그래도_거절한다(
+    def test_저장하면_부분_결과로_남고_실패가_함께_남는다(
         self, client: TestClient, admin_headers: dict[str, str], run_id: str
     ) -> None:
-        """**반쯤 돈 결과가 채택되면 카드와 덱까지 간다.**"""
-        refused = client.post(
+        """전에는 저장을 거절했다 — 일괄 처리에서 멀쩡한 인장강도까지 잃었다(v1.285.0 보고).
+        이제 나온 값은 저장하고, **부분 결과라는 사실**이 결과와 함께 남는다."""
+        saved = client.post(
             "/api/processing/results",
             json={
                 "test_run_id": run_id,
@@ -143,7 +144,59 @@ class Test멈춰도_거기까지는_본다:
             },
             headers=admin_headers,
         )
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        assert any(one["key"] == "tensile_strength" for one in body["scalars"])
+        assert [(one["plugin"], one["stopped"]) for one in body["failures"]] == [
+            ("tensile.proof_stress", False)
+        ]
+        assert "없는값" in body["failures"][0]["message"]
+        listed = client.get(
+            "/api/processing/results", params={"test_run_id": run_id}, headers=admin_headers
+        ).json()
+        assert listed[0]["failures"] == body["failures"]
+
+    def test_곡선을_바꾸는_단계가_멈추면_거기까지를_저장한다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        saved = client.post(
+            "/api/processing/results",
+            json={
+                "test_run_id": run_id,
+                "steps": [
+                    *STEPS,
+                    {
+                        "plugin": "tensile.true_plastic",
+                        "options": {"youngs_modulus": "@없는값"},
+                    },
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        assert body["failures"][-1]["stopped"] is True
+        assert [one["index"] for one in body["stages"]] == [0, 1, 2]
+
+    def test_나온_값이_없으면_저장하지_않는다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        refused = client.post(
+            "/api/processing/results",
+            json={
+                "test_run_id": run_id,
+                "steps": [
+                    STEPS[0],
+                    {
+                        "plugin": "tensile.proof_stress",
+                        "options": {"youngs_modulus": "@없는값"},
+                    },
+                ],
+            },
+            headers=admin_headers,
+        )
         assert refused.status_code == 422, refused.text
+        assert "나온 값이 없어" in refused.json()["error"]["message"]
 
     def test_첫_단계가_멈추면_그릴_것이_없다(
         self, client: TestClient, admin_headers: dict[str, str], run_id: str
@@ -284,8 +337,11 @@ class Test재료에_적은_값으로_돈다:
         self, client: TestClient, admin_headers: dict[str, str], run_id: str
     ) -> None:
         """**0 이 조용히 섞이는 것보다 실패가 낫다.** 탄성계수가 0 이면 항복선의
-        기울기가 0 이 되고, 그 결과는 숫자로만 보면 그럴듯하다."""
-        refused = client.post(
+        기울기가 0 이 되고, 그 결과는 숫자로만 보면 그럴듯하다.
+
+        탄성계수는 값만 재는 단계라 그 단계만 실패로 남고(2026-10-22), 앞의 인장강도는 저장된다
+        — 탄성계수 칸은 비어 있다(0 이 아니다)."""
+        saved = client.post(
             "/api/processing/results",
             json={
                 "test_run_id": run_id,
@@ -302,7 +358,11 @@ class Test재료에_적은_값으로_돈다:
             },
             headers=admin_headers,
         )
-        assert refused.status_code == 422, refused.text
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        assert "youngs_modulus" not in {one["key"] for one in body["scalars"]}
+        assert body["failures"][0]["plugin"] == "tensile.elastic_modulus"
+        assert "declared_youngs_modulus" in body["failures"][0]["message"]
 
 
 class Test단계목록:
@@ -394,9 +454,10 @@ class Test단계목록:
         고쳐야 하고, 그러면 한 곳을 빠뜨린다."""
         response = client.get("/api/processing/steps", headers=admin_headers)
         found = {item["id"]: item for item in response.json()}
+        # 안쪽 목록은 「그중 하나」 — 전단 채널(레오미터 진동)도 연다(2026-10-20, ADR 0057).
         assert found["dma.derived"]["requires_channels"] == [
-            ["storage_modulus"],
-            ["loss_modulus"],
+            ["storage_modulus", "shear_storage_modulus"],
+            ["loss_modulus", "shear_loss_modulus"],
         ]
 
 
@@ -659,6 +720,406 @@ class Test미리보기:
         # 대개 면적 문제다.
         assert "12.12 mm²" in body.json()["notes"][0]
 
+    def test_쓴_치수와_그_출처를_단계_노트에_남긴다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        run_id: str,
+        db: Session,
+    ) -> None:
+        """결과는 불변이라 「실측으로 냈나 공칭으로 냈나」 는 그때 적지 않으면 영영 모른다
+        (VOC 56)."""
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        specimen = db.get(Specimen, run.specimen_id)
+        assert specimen is not None
+        specimen.gauge_length_m = 0.05
+        specimen.width_m = 12.12e-3
+        specimen.thickness_m = 1.0e-3
+        run.dimensions = {"thickness": 0.986e-3}  # 이 시험 파일이 잰 두께
+        db.commit()
+
+        body = client.post(
+            "/api/processing/preview",
+            json={
+                "test_run_id": run_id,
+                "steps": [
+                    {
+                        "plugin": "tensile.engineering",
+                        "options": {
+                            "gauge_length": "@specimen_gauge_length",
+                            "area": "@specimen_area",
+                        },
+                    }
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert body.status_code == 200, body.text
+        note = next(one for one in body.json()["notes"] if one.startswith("쓴 시편 치수"))
+        assert "두께 0.986 mm(이 시험 파일)" in note
+        assert "폭 12.12 mm(시편 실측)" in note
+
+
+class Test경고는_채택에서_확인을_받는다:
+    """**경고가 화면에만 뜨면 채택 · 카드에서 사라진다**(2026-11-14, VOC 53~58).
+
+    결과는 시험 점검 + 단계 경고를 함께 남긴다. 한 건 · 여러 건 채택은 `confirm_warnings` 를
+    요구하고, 일괄 처리의 「바로 채택」 은 미룬다 — 사람과 AI 에 같은 규칙이다.
+    """
+
+    CHECK: ClassVar[dict[str, str]] = {
+        "code": "condition_mismatch",
+        "message": "파일의 시험 속도 5 mm/min 가 입력한 10 mm/min 와 다릅니다 — 입력값을 "
+        "씁니다.",
+    }
+
+    @pytest.fixture
+    def checked(self, run_id: str, db: Session) -> str:
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        run.checks = [self.CHECK]
+        db.commit()
+        return run_id
+
+    def _save(self, client: TestClient, headers: dict[str, str], run_id: str) -> Any:
+        saved = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": STEPS},
+            headers=headers,
+        )
+        assert saved.status_code == 201, saved.text
+        return saved.json()
+
+    @pytest.mark.modulus_sanity
+    def test_자릿수가_틀린_탄성률은_재료군_범위와_적어_둔_값으로_경고한다(
+        self, run_id: str, db: Session
+    ) -> None:
+        """2026-11-14(VOC 43) — 단면적 · 하중 단위가 틀리면 강판의 탄성계수가 200 MPa 로
+        나오는데 「0 이하」 만 거절해 그대로 저장됐다. 재료군(Metal)과 재료에 적어 둔 값을 DB
+        에서 읽어 견준다 — 막지 않는다. 이 픽스처 곡선은 18점이라 탄성계수가 안 나와, 단계
+        결과를 직접 넣는다."""
+        from app.modules.materials.models import Material
+        from app.shared import modulus_sanity
+        from matcore import processing
+
+        processing.load_builtin()
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+
+        def result(value: float, plugin: str = "tensile.elastic_modulus") -> Any:
+            frame = processing.Frame(columns={}, units={})
+            scalar = processing.Scalar("youngs_modulus", "탄성계수", value, "Pa")
+            stage = processing.Stage(0, plugin, "탄성계수", "1", {}, frame, (), (scalar,))
+            return processing.PipelineResult(stages=(stage,))
+
+        assert modulus_sanity.warnings_for(db, run, result(205e9)) == []
+        found = modulus_sanity.warnings_for(db, run, result(205e6))
+        assert [one["source"] for one in found] == ["step"]
+        assert "재료군 「Metal」" in found[0]["message"]
+        # 처리 결과의 경고 목록에 실린다 — 채택 확인 · 일괄 보류 · 카드 근거가 이것을 본다.
+        from app.modules.processing import routes as processing_routes
+
+        listed = processing_routes._warnings_of(db, run, result(205e6))
+        assert [one["message"] for one in listed] == [found[0]["message"]]
+        # 탄성률 물성 키로 선언한 단계의 값만 본다 — 이름이 같아도 다른 단계의 값은 아니다.
+        assert modulus_sanity.warnings_for(db, run, result(205e6, "tensile.strength")) == []
+
+        specimen = db.get(Specimen, run.specimen_id)
+        assert specimen is not None
+        sample = db.get(Sample, specimen.sample_id)
+        assert sample is not None
+        material = db.get(Material, sample.material_id)
+        assert material is not None
+        material.declared_properties = [
+            {
+                "item": "탄성계수",
+                "points": [
+                    {"temperature_k": 293.15, "value_si": 70e9},
+                    {"temperature_k": 573.15, "value_si": 20e9},
+                ],
+            }
+        ]
+        db.commit()
+        # 범위 안(알루미늄쯤)이어도 적어 둔 값과 3배 넘게 다르면 말한다.
+        apart = modulus_sanity.warnings_for(db, run, result(250e9))
+        assert len(apart) == 1 and "적어 둔 탄성률 70 GPa" in apart[0]["message"]
+        assert modulus_sanity.warnings_for(db, run, result(75e9)) == []
+
+    def test_결과가_처리한_그때의_시험_점검을_든다(
+        self, client: TestClient, admin_headers: dict[str, str], checked: str, db: Session
+    ) -> None:
+        preview = client.post(
+            "/api/processing/preview",
+            json={"test_run_id": checked, "steps": STEPS},
+            headers=admin_headers,
+        ).json()
+        assert [one["source"] for one in preview["warnings"]] == ["test"]
+        body = self._save(client, admin_headers, checked)
+        assert body["warnings"][0]["message"] == self.CHECK["message"]
+        # 시험을 다시 읽어 점검이 사라져도 결과는 그때의 것을 든다(결과는 불변).
+        run = db.get(TestRun, uuid.UUID(checked))
+        assert run is not None
+        run.checks = []
+        db.commit()
+        again = client.get(
+            "/api/processing/results", params={"test_run_id": checked}, headers=admin_headers
+        ).json()
+        assert again[0]["warnings"][0]["message"] == self.CHECK["message"]
+
+    def test_한_건_채택은_확인을_요구한다(
+        self, client: TestClient, admin_headers: dict[str, str], checked: str
+    ) -> None:
+        result = self._save(client, admin_headers, checked)
+        refused = client.post(
+            f"/api/processing/results/{result['id']}/adopt", headers=admin_headers
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["error"]["code"] == "MNX-PROCESSING-0020"
+        assert "시험 속도" in refused.json()["error"]["message"]
+        took = client.post(
+            f"/api/processing/results/{result['id']}/adopt",
+            params={"confirm_warnings": True},
+            headers=admin_headers,
+        )
+        assert took.status_code == 200, took.text
+
+    def test_여러_건_채택도_같은_규칙이다(
+        self, client: TestClient, admin_headers: dict[str, str], checked: str
+    ) -> None:
+        result = self._save(client, admin_headers, checked)
+        items = [{"test_run_id": checked, "result_id": result["id"]}]
+        refused = client.post(
+            "/api/processing/adopt-many", json={"items": items}, headers=admin_headers
+        ).json()
+        assert refused["items"][0]["status"] == "failed"
+        assert "경고" in refused["items"][0]["error"]
+        took = client.post(
+            "/api/processing/adopt-many",
+            json={"items": items, "confirm_warnings": True},
+            headers=admin_headers,
+        ).json()
+        assert took["items"][0]["status"] == "ok"
+
+    def test_일괄_처리는_채택을_미룬다(
+        self, client: TestClient, admin_headers: dict[str, str], checked: str, db: Session
+    ) -> None:
+        body = {"test_run_ids": [checked], "steps": STEPS, "adopt": True}
+        dry = client.post(
+            "/api/processing/batch", json={**body, "dry_run": True}, headers=admin_headers
+        ).json()
+        assert "채택은 미룹니다" in dry["items"][0]["warning"]
+        done = client.post("/api/processing/batch", json=body, headers=admin_headers).json()
+        row = done["items"][0]
+        assert row["status"] == "ok" and row["adopted"] is False
+        assert "미뤘습니다" in row["warning"]
+        assert row["warnings"][0]["source"] == "test"
+        run = db.get(TestRun, uuid.UUID(checked))
+        assert run is not None
+        db.refresh(run)
+        assert run.adopted_result_id is None
+
+
+class Test레시피_계보:
+    """결과가 **어느 레시피로** 나왔나(2026-10-03, 이슈 #2).
+
+    전에는 결과의 `recipe_key` 가 늘 비어 있었다 — 화면이 키를 안 보냈고, 서버도 결과를
+    돌려줄 때 비워 줬다. 이제 레시피 그대로면 키 · 이름을 남기고, 불러와서 단계를 고쳤으면
+    잇지 않고 이름에 「(단계 고침)」 을 붙인다 — 고친 결과가 그 레시피의 결과로 세어지면
+    안 된다.
+    """
+
+    @pytest.fixture
+    def recipe(self, client: TestClient, admin_headers: dict[str, str], run_id: str) -> Any:
+        response = client.post(
+            "/api/processing/recipes",
+            json={
+                "key": "proc_line",
+                "label": "계보 확인",
+                "description": None,
+                "test_type_key": "tensile",
+                "steps": STEPS,
+                "is_active": True,
+            },
+            headers=admin_headers,
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    def _save(
+        self,
+        client: TestClient,
+        headers: dict[str, str],
+        run_id: str,
+        steps: list[dict[str, Any]],
+    ) -> Any:
+        response = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": steps, "recipe_key": "proc_line"},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    def test_레시피_그대로면_키와_이름을_남기고_목록도_그렇게_준다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        run_id: str,
+        recipe: Any,
+        db: Session,
+    ) -> None:
+        saved = self._save(client, admin_headers, run_id, STEPS)
+        assert saved["recipe_key"] == "proc_line"
+        assert saved["recipe_label"] == "계보 확인"
+
+        listed = client.get(
+            "/api/processing/results", params={"test_run_id": run_id}, headers=admin_headers
+        ).json()
+        assert [one["recipe_key"] for one in listed] == ["proc_line"]
+        row = db.get(ProcessingResult, uuid.UUID(saved["id"]))
+        assert row is not None and row.recipe_id is not None
+
+    def test_빈_옵션은_고친_것이_아니다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str, recipe: Any
+    ) -> None:
+        """화면은 비운 칸을 `null` 로 보낸다 — 안 적은 것과 같다."""
+        steps = [{**step, "options": {**step["options"], "unused": None}} for step in STEPS]
+        assert self._save(client, admin_headers, run_id, steps)["recipe_key"] == "proc_line"
+
+    def test_불러와서_단계를_고쳤으면_잇지_않고_이름에_남긴다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        run_id: str,
+        recipe: Any,
+        db: Session,
+    ) -> None:
+        changed = [
+            {**STEPS[0], "options": {**STEPS[0]["options"], "gauge_length": 0.06}},
+            *STEPS[1:],
+        ]
+        saved = self._save(client, admin_headers, run_id, changed)
+        assert saved["recipe_key"] is None
+        assert saved["recipe_label"] == "계보 확인 (단계 고침)"
+        row = db.get(ProcessingResult, uuid.UUID(saved["id"]))
+        # **「이 레시피로 낸 결과」 에 섞이지 않는다** — 그래프의 `ran_with` 가 이 칸을 걷는다.
+        assert row is not None and row.recipe_id is None
+        assert row.steps_snapshot[0]["options"]["gauge_length"] == 0.06
+
+
+class Test레시피_키만으로:
+    """VOC 45(2026-11-14) — `steps` 가 필수라 레시피 키만 주면 422 였고, MCP 는 레시피를
+    읽어 단계를 직접 채워 보냈다. 결과에는 레시피의 몇 번째 판이었는지가 없었다. 사용 중지된
+    레시피로도 일괄 처리가 돌았다."""
+
+    def _recipe(self, client: TestClient, headers: dict[str, str], active: bool = True) -> Any:
+        response = client.post(
+            "/api/processing/recipes",
+            json={
+                "key": "proc_only_key",
+                "label": "키만으로",
+                "description": None,
+                "test_type_key": "tensile",
+                "steps": STEPS,
+                "is_active": active,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    def test_단계를_안_보내면_레시피의_단계로_돌고_판과_지문을_남긴다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        recipe = self._recipe(client, admin_headers)
+        saved = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "recipe_key": "proc_only_key"},
+            headers=admin_headers,
+        )
+        assert saved.status_code == 201, saved.text
+        body = saved.json()
+        assert body["steps"] == STEPS
+        assert body["recipe_key"] == "proc_only_key"
+        assert body["recipe_revision"] == recipe["revision"] == 1
+        # 같은 단계를 직접 보낸 결과와 지문이 같다 — 빈 옵션은 없는 것과 같다.
+        direct = client.post(
+            "/api/processing/results",
+            json={
+                "test_run_id": run_id,
+                "steps": [
+                    {**one, "options": {**one["options"], "unused": None}} for one in STEPS
+                ],
+            },
+            headers=admin_headers,
+        ).json()
+        assert direct["recipe_revision"] is None
+        assert direct["steps_hash"] == body["steps_hash"] and len(body["steps_hash"]) == 64
+
+        batch = client.post(
+            "/api/processing/batch",
+            json={"test_run_ids": [run_id], "recipe_key": "proc_only_key", "adopt": False},
+            headers=admin_headers,
+        )
+        assert batch.status_code == 200, batch.text
+        assert [one["status"] for one in batch.json()["items"]] == ["ok"]
+
+    def test_레시피를_고치면_판이_오르고_결과가_그_판을_든다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        self._recipe(client, admin_headers)
+        changed = [
+            {**STEPS[0], "options": {**STEPS[0]["options"], "gauge_length": 0.06}},
+            *STEPS[1:],
+        ]
+        updated = client.put(
+            "/api/processing/recipes/proc_only_key",
+            json={
+                "key": "proc_only_key",
+                "label": "키만으로",
+                "description": None,
+                "test_type_key": "tensile",
+                "steps": changed,
+                "is_active": True,
+                "expected_revision": 1,
+            },
+            headers=admin_headers,
+        )
+        assert updated.status_code == 200, updated.text
+        saved = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "recipe_key": "proc_only_key"},
+            headers=admin_headers,
+        ).json()
+        assert saved["recipe_revision"] == 2
+        assert saved["steps"][0]["options"]["gauge_length"] == 0.06
+
+    def test_둘_다_없으면_422_사용_중지된_레시피는_일괄로_안_돈다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        empty = client.post(
+            "/api/processing/results", json={"test_run_id": run_id}, headers=admin_headers
+        )
+        assert empty.status_code == 422, empty.text
+        assert empty.json()["error"]["code"] == "MNX-PROCESSING-0023"
+
+        self._recipe(client, admin_headers, active=False)
+        refused = client.post(
+            "/api/processing/batch",
+            json={"test_run_ids": [run_id], "recipe_key": "proc_only_key", "dry_run": True},
+            headers=admin_headers,
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["error"]["code"] == "MNX-PROCESSING-0022"
+        # 한 건 처리는 막지 않는다 — 옛 결과를 다시 내 보는 자리다.
+        one = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "recipe_key": "proc_only_key"},
+            headers=admin_headers,
+        )
+        assert one.status_code == 201, one.text
+
 
 class Test결과는불변:
     def _save(self, client: TestClient, headers: dict[str, str], run_id: str) -> Any:
@@ -772,9 +1233,12 @@ class Test레시피:
         assert response.status_code == 422, response.text
         assert "등록되지 않은 처리" in response.json()["error"]["message"]
 
-    def test_전역_레시피는_시스템_관리자만(
+    def test_부서_없이_올리는_레시피는_자료_관리자만(
         self, client: TestClient, db: Session, run_id: str
     ) -> None:
+        """만들기는 누구나다(ADR 0035 3단계) — 등록 부서는 **안 보내면 내 소속.** 칸을
+        비워 보내 부서 없이 올리는 것만 자료 관리자다. 부서 관리자라는 자리는 여기서
+        아무것도 더 갖지 않는다."""
         from app.modules.accounts.models import User
         from app.modules.auth import security
         from app.modules.workspaces.models import Workspace, WorkspaceMember
@@ -786,6 +1250,7 @@ class Test레시피:
             password_hash=security.hash_password("member-password-1"),
             display_name="사업부 관리자",
             status="active",
+            home_workspace_id=workspace.id,
         )
         db.add(user)
         db.flush()
@@ -804,16 +1269,69 @@ class Test레시피:
             "steps": STEPS,
             "is_active": True,
         }
-        blocked = client.post("/api/processing/recipes", json=payload, headers=headers)
-        assert blocked.status_code == 403, blocked.text
-
-        allowed = client.post(
+        blocked = client.post(
             "/api/processing/recipes",
-            json={**payload, "owner_workspace_slug": workspace.slug},
+            json={**payload, "owner_workspace_slug": None},
             headers=headers,
         )
+        assert blocked.status_code == 403, blocked.text
+        assert "자료 관리자만" in blocked.json()["error"]["message"]
+
+        allowed = client.post("/api/processing/recipes", json=payload, headers=headers)
         assert allowed.status_code == 201, allowed.text
-        assert allowed.json()["is_global"] is False
+        body = allowed.json()
+        assert body["owner_workspace_slug"] == workspace.slug
+        assert body["access"]["registrant"] == "사업부 관리자"
+        # 「전역」 은 응답에서 걷었다 — 받는 쪽이 「공식인가」 로 읽었다(ADR 0035).
+        assert "is_global" not in body
+
+    def test_key_를_비우면_서버가_짓고_남의_부서도_본다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        """key 는 전사에서 하나고 비워 두면 서버가 짓는다(ADR 0035). 남의 부서 레시피도
+        목록에 뜬다 — 같은 재료를 두 부서가 다르게 처리했으면 그 차이가 어디서 왔는지
+        레시피가 말해 준다."""
+        from app.modules.accounts.models import User
+        from app.modules.auth import security
+        from app.modules.workspaces.models import Workspace, WorkspaceMember
+
+        home = db.scalar(select(Workspace))
+        assert home is not None
+        db.add(Workspace(slug="recipe-other", name="다른 부서"))
+        user = User(
+            email="recipe-reader",
+            password_hash=security.hash_password("member-password-1"),
+            display_name="옆 부서 사람",
+            status="active",
+        )
+        db.add(user)
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=home.id, user_id=user.id, role="member"))
+        db.commit()
+
+        made = client.post(
+            "/api/processing/recipes",
+            json={
+                "label": "옆 부서 규격",
+                "description": None,
+                "test_type_key": "tensile",
+                "steps": STEPS,
+                "is_active": True,
+                "owner_workspace_slug": "recipe-other",
+            },
+            headers=admin_headers,
+        )
+        assert made.status_code == 201, made.text
+        key = made.json()["key"]
+        assert key.startswith("rcp_"), key
+
+        token = client.post(
+            "/api/auth/login", json={"email": "recipe-reader", "password": "member-password-1"}
+        ).json()["access_token"]
+        listed = client.get(
+            "/api/processing/recipes", headers={"Authorization": f"Bearer {token}"}
+        ).json()
+        assert key in {row["key"] for row in listed}
 
 
 class Test배치_미리보기와_되돌리기:
@@ -842,6 +1360,78 @@ class Test배치_미리보기와_되돌리기:
         got = client.post("/api/processing/batch", json=body, headers=headers)
         assert got.status_code == 200, got.text
         return got.json()
+
+    #: 탄성계수를 낼 수 없는 구성 — 항복강도가 실패하고 그 뒤 인장강도는 나온다(v1.285.0
+    #: 보고의 모양).
+    PARTIAL: ClassVar[list[dict[str, Any]]] = [
+        STEPS[0],
+        STEPS[1],
+        {"plugin": "tensile.proof_stress", "options": {"youngs_modulus": "@없는값"}},
+        {"plugin": "tensile.strength", "options": {}},
+    ]
+
+    def test_단계가_실패해도_인장강도는_저장되고_채택은_검토대로_미룬다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        """처음 처리하는 시험이어도 부분 결과는 바로 채택하지 않는다(2026-11-17, VOC 58 ·
+        ADR 0089). 결과는 저장되고, 사람이 한 번 채택하면 인장강도가 물성으로 선다 — 전에는
+        일괄 처리가 실패 단계를 아무도 안 본 채 채택했다."""
+        preview = self._batch(
+            client, admin_headers, run_id, steps=self.PARTIAL, adopt=True, dry_run=True
+        )
+        assert "부분 결과라 미뤘습니다" in preview["items"][0]["warning"], (
+            "미리보기가 먼저 말한다"
+        )
+
+        got = self._batch(client, admin_headers, run_id, steps=self.PARTIAL, adopt=True)
+        item = got["items"][0]
+        assert item["status"] == "ok" and item["result_id"] and item["adopted"] is False, item
+        assert any(one["key"] == "tensile_strength" for one in item["scalars"])
+        assert [one["plugin"] for one in item["failures"]] == ["tensile.proof_stress"]
+        assert "실패한 단계가 1개 있는 부분 결과라 미뤘습니다" in item["warning"]
+        run = client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()
+        assert run["adopted_result_id"] is None
+
+        # 검토대에서 사람이 한 번 고르면 선다 — 부분 결과라는 것만으로 막지는 않는다.
+        took = client.post(
+            f"/api/processing/results/{item['result_id']}/adopt", headers=admin_headers
+        )
+        assert took.status_code == 200, took.text
+        run = client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()
+        assert run["adopted_result_id"] == item["result_id"]
+
+    def test_실패_없는_결과는_전처럼_바로_채택된다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        got = self._batch(client, admin_headers, run_id, adopt=True)
+        item = got["items"][0]
+        assert item["failures"] == [] and item["adopted"] is True, item
+        assert item["warning"] is None
+
+    def test_부분_결과가_채택된_값을_잃게_하면_채택을_옮기지_않는다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        """이미 채택된 결과에 있는 값(여기서는 공칭 변환의 값들)이 부분 결과에 없으면 채택은
+        그대로 두고 결과만 쌓는다 — 실패로 못 낸 값이 채택을 옮기며 조용히 사라지면 안 된다."""
+        full = [*STEPS, {"plugin": "tensile.necking_candidate", "options": {}}]
+        first = self._batch(client, admin_headers, run_id, steps=full, adopt=True)
+        kept = first["items"][0]["result_id"]
+        assert first["items"][0]["adopted"] is True
+
+        broken = [
+            *STEPS,
+            {"plugin": "tensile.necking_candidate", "options": {"strain": "없는열"}},
+        ]
+        preview = self._batch(
+            client, admin_headers, run_id, steps=broken, adopt=True, dry_run=True
+        )
+        assert preview["items"][0]["warning"], "미리보기에서 먼저 말해야 한다"
+        second = self._batch(client, admin_headers, run_id, steps=broken, adopt=True)
+        item = second["items"][0]
+        assert item["status"] == "ok" and item["result_id"] and item["adopted"] is False
+        assert "채택은 그대로" in item["warning"]
+        run = client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()
+        assert run["adopted_result_id"] == kept
 
     def test_미리보기는_아무것도_안_남긴다(
         self, client: TestClient, admin_headers: dict[str, str], run_id: str
@@ -1090,6 +1680,33 @@ class Test채택:
         assert {s["key"] for s in ours} >= {"tensile_strength"}
         # 장비 값은 그대로 남는다 — 지우면 비교가 성립하지 않는다.
         assert [s for s in detail["summary"] if s["source"] == "instrument"]
+
+    def test_요약값_칸을_넘는_이름을_든_옛_결과는_500_이_아니라_이유를_말한다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str, db: Session
+    ) -> None:
+        """실측(이슈 #2): 확장이 낸 51자 진단 키를 든 결과가 채택에서 500 이었다.
+
+        지금은 처리 단계가 막지만, 그 전에 저장된 결과는 불변이라 그대로 남는다.
+        """
+        saved = self._save(client, admin_headers, run_id)
+        row = db.get(ProcessingResult, uuid.UUID(saved["id"]))
+        assert row is not None
+        long_key = "diagnostic_" + "x" * 45
+        row.scalars = [*row.scalars, {"key": long_key, "label": "진단", "value": 1.0}]
+        db.commit()
+
+        response = client.post(
+            f"/api/processing/results/{saved['id']}/adopt", headers=admin_headers
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "MNX-PROCESSING-0018"
+        assert long_key in response.json()["error"]["message"]
+        assert (
+            client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()[
+                "adopted_result_id"
+            ]
+            is None
+        )
 
     def test_다른_것을_채택하면_앞의_값이_남지_않는다(
         self, client: TestClient, admin_headers: dict[str, str], run_id: str
@@ -1441,6 +2058,144 @@ class Test저장된_결과의_곡선:
         assert body["units"]["stress_true"] == "Pa"
 
 
+#: 진응력 · 진소성변형률까지 — 항복 앞의 점을 **모든 열에서** 버린다. E 는 직접 넣는다
+#: (`Example.tra` 는 18점 발췌본이라 탄성 창이 차지 않는다 — 위 시험과 같은 판단).
+TRUE_STEPS: list[dict[str, Any]] = [
+    *STEPS,
+    {
+        "plugin": "tensile.elastic_modulus",
+        "options": {"method": "manual", "manual_modulus": 200e9},
+    },
+    {"plugin": "tensile.proof_stress", "options": {"youngs_modulus": "@youngs_modulus"}},
+    {
+        "plugin": "tensile.true_plastic",
+        "options": {"youngs_modulus": "@youngs_modulus", "proof_stress": "@proof_stress"},
+    },
+]
+
+
+class Test채택_화면의_앞쪽_곡선:
+    """**채택 화면에서 탄성 구간이 안 보였다**(2026-10-03 운영 지적).
+
+    진응력 단계가 항복 앞의 점을 모든 열에서 버려, 공칭 축으로 봐도 곡선이 항복점에서
+    시작했다 — 「E 를 제대로 잡았나」 를 채택 직전에 볼 수 없었다. 저장할 때 자르기 전
+    공칭 곡선을 결과 파일에 함께 싣고, 그 전 결과는 단계를 다시 돌려 참고로 그린다(ADR 0053).
+    """
+
+    def _store(self, client: TestClient, headers: dict[str, str], run_id: str) -> str:
+        stored = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": TRUE_STEPS},
+            headers=headers,
+        )
+        assert stored.status_code == 201, stored.text
+        return str(stored.json()["id"])
+
+    def _curve(self, client: TestClient, headers: dict[str, str], result_id: str) -> Any:
+        got = client.get(f"/api/processing/results/{result_id}/curve", headers=headers)
+        assert got.status_code == 200, got.text
+        return got.json()
+
+    def test_저장한_앞쪽_곡선과_E_선_오프셋_선_항복점이_온다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        body = self._curve(client, admin_headers, self._store(client, admin_headers, run_id))
+        context = body["context"]
+        assert context is not None and context["recomputed"] is False
+        # 결과 곡선은 항복점부터, 앞쪽 곡선은 그보다 앞에서 시작한다.
+        assert min(x for x, _ in context["points"]) < min(x for x, _ in body["points"])
+        assert context["stage_label"].startswith("5.")  # 항복강도 단계가 끝난 곡선
+        kinds = {guide["kind"]: guide for guide in body["guides"]}
+        assert kinds["elastic"]["modulus"] == pytest.approx(200e9)
+        offset = kinds["offset"]
+        assert offset["offset"] == pytest.approx(0.002)
+        # 오프셋 선은 (0.002, 0) 에서 시작한다 — 항복강도 단계가 쓴 그 선이다.
+        assert offset["points"][0] == pytest.approx([0.002, 0.0])
+        strain, stress = body["yield_point"]
+        # 항복점은 오프셋 선 위에 있다.
+        assert stress == pytest.approx(200e9 * (strain - 0.002), rel=1e-6)
+
+    def test_앞을_안_잘랐으면_앞쪽_곡선이_따로_없다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        stored = client.post(
+            "/api/processing/results",
+            json={"test_run_id": run_id, "steps": STEPS},
+            headers=admin_headers,
+        ).json()
+        body = self._curve(client, admin_headers, stored["id"])
+        assert body["context"] is None and body["context_note"] is None
+        # E 를 잰 단계가 없으면 보조선도 없다.
+        assert body["guides"] == []
+
+    def test_다른_축에는_앞쪽_곡선도_보조선도_없다(
+        self, client: TestClient, admin_headers: dict[str, str], run_id: str
+    ) -> None:
+        result_id = self._store(client, admin_headers, run_id)
+        body = client.get(
+            f"/api/processing/results/{result_id}/curve",
+            params={"x": "strain_true_plastic", "y": "stress_true"},
+            headers=admin_headers,
+        ).json()
+        assert body["context"] is None and body["guides"] == [] and body["yield_point"] is None
+
+    def test_이_칸_전에_저장한_결과는_다시_돌려_참고로_그린다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        run_id: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.modules.processing import routes
+
+        # **옛 파일을 흉내 낸다** — 앞쪽 곡선을 다른 이름으로 실으면 읽는 쪽에는 없는 것이다.
+        monkeypatch.setattr(routes, "CONTEXT_KEY", "before_2026_10_03")
+        result_id = self._store(client, admin_headers, run_id)
+        monkeypatch.setattr(routes, "CONTEXT_KEY", "context")
+
+        body = self._curve(client, admin_headers, result_id)
+        context = body["context"]
+        assert context is not None and context["recomputed"] is True
+        # 지금 원본 그대로라 저장된 결과와 어긋나지 않는다.
+        assert context["note"] is None
+        assert min(x for x, _ in context["points"]) < min(x for x, _ in body["points"])
+
+        # 저장된 결과의 첫 점이 다시 계산한 곡선 위에 없으면 그렇다고 말한다.
+        real = routes._first_point
+
+        def lifted(data: bytes) -> tuple[float, float] | None:
+            point = real(data)
+            return None if point is None else (point[0], point[1] * 1.1)
+
+        monkeypatch.setattr(routes, "_first_point", lifted)
+        shifted = self._curve(client, admin_headers, result_id)
+        assert "어긋납니다" in shifted["context"]["note"]
+
+    def test_다시_돌리지_못하면_조용히_빼지_않고_이유를_단다(
+        self,
+        client: TestClient,
+        admin_headers: dict[str, str],
+        run_id: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.modules.processing import routes
+        from app.shared.errors import AppError
+
+        monkeypatch.setattr(routes, "CONTEXT_KEY", "before_2026_10_03")
+        result_id = self._store(client, admin_headers, run_id)
+        monkeypatch.setattr(routes, "CONTEXT_KEY", "context")
+
+        def broken(*_: Any, **__: Any) -> Any:
+            raise AppError("MNX-PROCESSING-0004", "원본 곡선이 없습니다.", status=422)
+
+        monkeypatch.setattr(routes, "_run_pipeline", broken)
+        body = self._curve(client, admin_headers, result_id)
+        assert body["context"] is None
+        assert "다시 그리지 못했습니다" in body["context_note"]
+        # 그래도 결과 곡선과 보조선은 그대로 선다 — 그건 저장된 값이다.
+        assert body["points"] and body["guides"]
+
+
 class Test들어오는값:
     """**화면이 값을 알아야 한다.**
 
@@ -1477,7 +2232,7 @@ class Test들어오는값:
 
         saved = client.patch(
             f"/api/specimens/{specimen_id}",
-            json={"thickness": 1.0, "width": 12.5, "gauge_length": 50.0},
+            json={"thickness": 1.0, "width": 12.5, "gauge_length": 50.0, "length_unit": "mm"},
             headers=admin_headers,
         )
         assert saved.status_code == 200, saved.text
@@ -1819,3 +2574,98 @@ class Test처리로_거르기:
         assert steps.get(STEPS[0]["plugin"], 0) >= 1
         # 재료는 이름이 아니라 식별자로 거른다 — 이름은 개명을 따라 바뀐다.
         assert body["materials"] and body["materials"][0]["key"]
+
+
+class Test일괄_다곡선:
+    """**다온도 시험은 곡선이 여럿이다** — 고르지 않으면 첫 곡선만 처리됐다(v1.285.0 보고).
+
+    곡선을 「첫 곡선 · 측정 곡선 전부 · 고른 키」 로 고른다. 곡선이 여럿이면 한 시험에 결과가
+    여럿 생기므로 채택은 하지 않는다(채택은 시험당 하나 — 사람이 검토대에서 고른다).
+    """
+
+    @staticmethod
+    def _more_curves(db: Session, run_id: str) -> None:
+        """원본 곡선을 복사해 측정 곡선 하나(`b_second`)와 장비 계산 곡선 하나(`a_calc`)를
+        붙인다."""
+        from app.modules.tests.models import Curve
+
+        raw = db.scalar(select(Curve).where(Curve.test_run_id == uuid.UUID(run_id)))
+        assert raw is not None
+        for key, kind in (("b_second", "measured"), ("a_calc", "derived")):
+            db.add(
+                Curve(
+                    test_run_id=raw.test_run_id,
+                    key=key,
+                    label=f"{key} 곡선",
+                    kind=kind,
+                    storage_path=raw.storage_path,
+                    row_count=raw.row_count,
+                    sha256=raw.sha256,
+                    byte_size=raw.byte_size,
+                    channels=list(raw.channels),
+                )
+            )
+        db.commit()
+
+    def _batch(self, client: TestClient, headers: dict[str, str], **body: Any) -> Any:
+        got = client.post(
+            "/api/processing/batch", json={"steps": STEPS, **body}, headers=headers
+        )
+        assert got.status_code == 200, got.text
+        return got.json()
+
+    def test_곡선_목록은_측정_먼저이고_첫_곡선이_기본이다(
+        self, client: TestClient, admin_headers: dict[str, str], db: Session, run_id: str
+    ) -> None:
+        self._more_curves(db, run_id)
+        listed = client.post(
+            "/api/processing/overview", json={"test_run_ids": [run_id]}, headers=admin_headers
+        ).json()
+        # 계산 곡선은 키 글자순으로 앞(`a_calc`)이어도 뒤에 선다 — 처리의 기본이 되면 안 된다.
+        assert [(one["key"], one["kind"]) for one in listed[0]["curves"]] == [
+            ("raw", "measured"),
+            ("b_second", "measured"),
+            ("a_calc", "derived"),
+        ]
+        first = self._batch(client, admin_headers, test_run_ids=[run_id], dry_run=True)
+        assert [one["curve_key"] for one in first["items"]] == ["raw"]
+
+    def test_측정_곡선_전부를_돌리고_채택은_하지_않는다(
+        self, client: TestClient, admin_headers: dict[str, str], db: Session, run_id: str
+    ) -> None:
+        self._more_curves(db, run_id)
+        got = self._batch(
+            client, admin_headers, test_run_ids=[run_id], curves="all", adopt=True
+        )
+        assert [(one["curve_key"], one["status"]) for one in got["items"]] == [
+            ("raw", "ok"),
+            ("b_second", "ok"),
+        ]
+        assert all(one["result_id"] and not one["adopted"] for one in got["items"])
+        assert "곡선이 여럿이라" in got["items"][0]["warning"]
+        run = client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()
+        assert run["adopted_result_id"] is None
+        stored = client.get(
+            "/api/processing/results", params={"test_run_id": run_id}, headers=admin_headers
+        ).json()
+        assert sorted(one["source_curve_key"] for one in stored) == ["b_second", "raw"]
+
+    def test_고른_곡선만_돌리고_하나면_채택한다(
+        self, client: TestClient, admin_headers: dict[str, str], db: Session, run_id: str
+    ) -> None:
+        self._more_curves(db, run_id)
+        got = self._batch(
+            client,
+            admin_headers,
+            test_run_ids=[run_id],
+            curves=["b_second", "없는키"],
+            adopt=True,
+        )
+        assert [(one["curve_key"], one["adopted"]) for one in got["items"]] == [
+            ("b_second", True)
+        ]
+        missing = self._batch(
+            client, admin_headers, test_run_ids=[run_id], curves=["없는키"], dry_run=True
+        )
+        assert missing["items"][0]["status"] == "failed"
+        assert "고른 곡선이 이 시험에 없습니다" in missing["items"][0]["error"]

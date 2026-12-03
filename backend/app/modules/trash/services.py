@@ -23,6 +23,32 @@
 (그것이 위 수정이다) 되살릴 자리가 이미 차 있을 수 있다. 그때 조용히 덮으면 살아
 있는 데이터가 다친다.
 
+## 누가 되살리나 — 지울 수 있는 사람이 (ADR 0035 3단계)
+
+    재료·시료·시편·시험·정의   고칠 수 있는 사람 — 등록자 · 편집을 받은 부서 · 자료 관리자
+                               (`permissions.Editor`). 함께 돌아오는 것 **전부**를 그래야 한다
+    장비 커넥터                 그 커넥터 부서의 관리자
+    안내서                      검토자(자료 관리자)
+    영영 지우기                 시스템 관리자만 — 되돌릴 수 없고 디스크를 치운다
+
+전에는 전부 시스템 관리자였다. 등록자가 지울 수는 있는데 되살릴 수는 없었다 — 잘못
+누른 사람이 제 손으로 되돌릴 길이 없어서, 사고가 날 때마다 관리자에게 부탁이 갔다.
+**함께 돌아오는 것 전부를 본다**: 재료 하나를 되살리면 그 아래 남이 붙인 시험까지
+살아난다 — 지우기가 남의 것이 딸린 재료를 막는 것과 같은 규칙이다.
+
+목록도 사람마다 다르다 — **내가 되살릴 수 있는 것만** 보인다(관리자는 전부). 남의
+지운 것을 늘어놓으면 누를 수 없는 단추가 목록을 채운다.
+
+## 파일이 정리된 시험 — 막지 않고 알린다 (2026-11-15)
+
+보존기간(기본 30일)이 지나면 저장소 정리(`tests.services.cleanup_storage`)가 지운 시험의
+원본 · 곡선 · 처리 결과 파일을 치우고 **행은 남긴다**(`source_path` 를 비운다). 그 시험을
+되살리면 곡선 없는 「읽힘」 시험이 돌아온다 — 이름과 계보는 있는데 열면 빈 화면이다.
+되살리기를 막지는 않는다(이름 · 계보를 되찾는 것도 쓸모다). 대신 목록 줄 · 되살리기 응답이
+「파일이 정리된 시험 N건」 을 말하고(`files_cleaned` · `notice`), 화면은 되살리기 전에 그
+말로 한 번 묻는다. 시험은 모두 원본과 함께 만들어지므로(`shared/ingest`) 원본 경로가 빈
+시험은 정리된 것이다.
+
 ## 영영 지우기 — 되돌릴 수 없다
 
 행을 진짜로 지우고 곡선 파일까지 치운다. **이 길에는 자동이 없다** — 오래된 것을
@@ -39,21 +65,22 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, event, false, func, select, update
 from sqlalchemy.orm import Session
 
 from app.modules.accounts.models import User
+from app.modules.commissions.models import Commission
 from app.modules.fitting.models import ExportProfile, PropertyCard
 from app.modules.grouping.models import GroupResult
 from app.modules.guide.models import GuideAsset, GuideDocument, GuideRevision, GuideSection
-from app.modules.materials.models import Material, Sample, Specimen
-from app.modules.pipelines.models import PipelineConnector
+from app.modules.materials.models import Material, MaterialPart, Sample, Specimen
+from app.modules.pipelines.models import PipelineConnector, PipelineInboxItem
 from app.modules.processing.models import ProcessingRecipe, ProcessingResult
 from app.modules.statistics.models import EnsembleResult
 from app.modules.tests.models import Curve, FormatProfile, TestRun, TestSummary, TestType
 from app.modules.vocabulary import services as vocabulary_services
-from app.shared import audit, filestore
-from app.shared.errors import AppError, Conflict, NotFound
+from app.shared import audit, filestore, permissions
+from app.shared.errors import AppError, Conflict, Forbidden, NotFound
 
 #: 재료 계층과 시험. **아래로 딸린 것이 있다** — 재료를 되살리면 그 아래 시료·
 #: 시편·시험이 함께 돌아온다.
@@ -104,10 +131,11 @@ _MODELS: dict[str, tuple[Any, str]] = {
 #: 통과한 것이 DB 에서 막혀 500 이 된다.
 _UNIQUE_COLUMNS = {
     "test_type": ("key",),
-    "format_profile": ("owner_workspace_id", "key"),
-    "recipe": ("owner_workspace_id", "key"),
+    # 정의 셋의 key 는 **전사에서 하나다**(ADR 0035) — 부서 범위가 없다.
+    "format_profile": ("key",),
+    "recipe": ("key",),
     "connector": ("workspace_id", "hostname"),
-    "export_profile": ("owner_workspace_id", "key"),
+    "export_profile": ("key",),
     # 전사 유일. 주소에 쓰는 이름이라 부서 범위가 없다.
     "guide_document": ("key",),
 }
@@ -133,6 +161,41 @@ _BINDINGS = {
     "test_run": vocabulary_services.TEST_RUN_BINDINGS,
 }
 
+#: 적용 부품 줄이 매달린 기준정보 열(파트 · 제품 · 사업부). 재료를 지울 때 `parts.release_all`
+#: 이 이 셋의 「쓰는 곳」 을 빼고 줄은 남긴다 — 되살릴 때 여기서 다시 더한다. 전에는 재료의
+#: 연결만 되돌려, 지웠다 되살린 재료의 부품 줄 수만큼 수가 작게 남았다(2026-11-15 전반 점검).
+_PART_TERMS = ("part_term_id", "product_term_id", "division_term_id")
+
+#: 커밋 뒤에 지울 폴더를 세션에 적어 두는 자리(`remove_files`).
+_FILES = "trash_files_to_remove"
+
+
+def _remove_later(db: Session, folder: str) -> None:
+    """그 폴더를 **커밋 뒤에** 지우게 적어 둔다.
+
+    영구 삭제가 파일을 그 자리에서 지우면, 뒤에서 터져 롤백됐을 때 행은 휴지통에 그대로인데
+    원본 · 처리 결과 · 마스터커브 파일은 없다 — 되살려도 곡선을 못 여는 시험이 된다(2026-11-15
+    전반 점검: 함께 고른 다른 줄이 `MNX-TRASH-0007` 로 막히거나 FK 위반이 나면 그랬다).
+    """
+    db.info.setdefault(_FILES, []).append(folder)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_files(session: Session) -> None:
+    """롤백되면 적어 둔 폴더도 잊는다 — 행이 돌아왔는데 파일만 지우면 안 된다."""
+    session.info.pop(_FILES, None)
+
+
+def remove_files(db: Session) -> None:
+    """영구 삭제가 적어 둔 폴더를 지운다. **`db.commit()` 뒤에 부른다.**
+
+    파일 실패로 멈추지 않는다 — 이미 사라진 파일이 흔하고(정리 잡이 먼저 치웠을 수 있다), 남은
+    파일은 저장소 정리가 다시 잡는다.
+    """
+    for folder in db.info.pop(_FILES, []):
+        with contextlib.suppress(OSError):
+            filestore.delete_dir(folder)
+
 
 @dataclass(frozen=True)
 class Item:
@@ -148,6 +211,27 @@ class Item:
     below: dict[str, int]
     #: 되살릴 수 있나. 아니면 그 이유.
     blocked: str | None
+    #: 함께 돌아올 시험 가운데 **보존기간이 지나 파일이 정리된** 것의 수(머리말).
+    files_cleaned: int = 0
+
+    @property
+    def notice(self) -> str | None:
+        return cleaned_notice(self.files_cleaned)
+
+
+def cleaned_notice(count: int) -> str | None:
+    """「파일이 정리된 시험 N건」 안내. 없으면 `None` — 목록 · 되살리기가 같은 말을 쓴다."""
+    if count <= 0:
+        return None
+    return (
+        f"파일이 정리된 시험 {count}건 — 보존기간이 지나 원본 · 곡선 파일을 치웠습니다. "
+        "되살리면 곡선 없는 시험으로 돌아옵니다."
+    )
+
+
+def _cleaned(tree: dict[str, list[Any]]) -> int:
+    """함께 돌아올 시험 가운데 **원본 경로가 빈** 것 — 저장소 정리가 파일을 치운 시험이다."""
+    return sum(1 for run in tree.get("test_run", ()) if not getattr(run, "source_path", None))
 
 
 def _name(kind: str, row: Any) -> str:
@@ -166,16 +250,35 @@ def _name(kind: str, row: Any) -> str:
     return str(getattr(row, "record_name", "") or "")
 
 
-def _rows(db: Session, kind: str, *, limit: int) -> list[Any]:
+#: 고칠 권한(`permissions.require_edit`)이 붙는 종류 — 되살리는 것도 그 규칙이다.
+EDITABLE_KINDS = (*TREE_KINDS, "test_type", "format_profile", "recipe", "export_profile")
+
+
+def _mine(db: Session, user: User, kind: str) -> Any:
+    """**이 사람이 되살릴 수 있는 것**만 남기는 조건. `None` 이면 전부.
+
+    되살리는 규칙(`_require_restore`)과 같은 뜻이어야 한다 — 목록에 떴는데 누르면 막히거나,
+    되살릴 수 있는데 목록에 안 뜨면 사람은 둘 중 무엇을 믿을지 모른다. 재료처럼 아래가
+    딸린 것은 목록에서는 **그 행**만 보고, 아래에 남의 것이 있으면 `blocked` 가 말한다.
+    """
+    model = _MODELS[kind][0]
+    if kind in EDITABLE_KINDS:
+        return permissions.editable_clause(db, user, model)
+    if kind == "connector":
+        if user.is_system_admin:
+            return None
+        return model.workspace_id.in_(permissions.managed_workspace_ids(db, user))
+    # 안내서 — 검토자만.
+    return None if permissions.is_data_steward(user) else false()
+
+
+def _rows(db: Session, kind: str, *, limit: int, user: User) -> list[Any]:
     model, _ = _MODELS[kind]
-    return list(
-        db.scalars(
-            select(model)
-            .where(model.deleted_at.is_not(None))
-            .order_by(model.deleted_at.desc())
-            .limit(limit)
-        )
-    )
+    query = select(model).where(model.deleted_at.is_not(None))
+    mine = _mine(db, user, kind)
+    if mine is not None:
+        query = query.where(mine)
+    return list(db.scalars(query.order_by(model.deleted_at.desc()).limit(limit)))
 
 
 # --- 아래에 무엇이 딸려 있나 -------------------------------------------------
@@ -191,12 +294,14 @@ def _below(db: Session, kind: str, row: Any) -> dict[str, int]:
         return {}
 
     counted: dict[str, int] = {}
+    # **함께 지워진 것만 센다** — 되살리기가 손대는 나무(`_tree(together=True)`)와 같은 수.
+    at = row.deleted_at
     if kind == "material":
-        samples = _ids(db, Sample, Sample.material_id == row.id)
-        specimens = _ids(db, Specimen, Specimen.sample_id.in_(samples)) if samples else []
+        samples = _ids(db, Sample, Sample.material_id == row.id, at)
+        specimens = _ids(db, Specimen, Specimen.sample_id.in_(samples), at) if samples else []
     else:  # sample
         samples = []
-        specimens = _ids(db, Specimen, Specimen.sample_id == row.id)
+        specimens = _ids(db, Specimen, Specimen.sample_id == row.id, at)
 
     if kind == "specimen":
         specimens = [row.id]
@@ -209,16 +314,17 @@ def _below(db: Session, kind: str, row: Any) -> dict[str, int]:
         runs = db.scalar(
             select(func.count())
             .select_from(TestRun)
-            .where(TestRun.specimen_id.in_(specimens), TestRun.deleted_at.is_not(None))
+            .where(TestRun.specimen_id.in_(specimens), TestRun.deleted_at == at)
         )
         if runs:
             counted["시험"] = int(runs)
     return counted
 
 
-def _ids(db: Session, model: Any, where: Any) -> list[uuid.UUID]:
-    """지워진 자식의 id. **지워진 것만** 본다 — 살아 있는 자식은 되살릴 대상이 아니다."""
-    return list(db.scalars(select(model.id).where(where, model.deleted_at.is_not(None))))
+def _ids(db: Session, model: Any, where: Any, at: datetime) -> list[uuid.UUID]:
+    """**함께 지워진** 자식의 id — 살아 있는 자식도, 따로 먼저 지운 자식도 되살릴
+    대상이 아니다."""
+    return list(db.scalars(select(model.id).where(where, model.deleted_at == at)))
 
 
 # --- 되살릴 수 있나 ----------------------------------------------------------
@@ -307,18 +413,22 @@ def _seq_taken(db: Session, model: Any, where: Any, row: Any, label: str) -> str
 # --- 목록 -------------------------------------------------------------------
 
 
-def listing(db: Session, *, kind: str | None, limit: int) -> list[Item]:
-    """지운 것 목록. **최근에 지운 것부터.**
+def listing(db: Session, *, kind: str | None, limit: int, user: User) -> list[Item]:
+    """지운 것 목록. **최근에 지운 것부터.** 이 사람이 되살릴 수 있는 것만(`_mine`).
 
     `kind` 를 주면 그 종류만. 안 주면 넷을 모아 한 표로 낸다 — 사람은 "무엇을
     지웠더라" 를 종류로 기억하지 않는다.
     """
     kinds = [kind] if kind else list(KINDS)
     items: list[Item] = []
+    editor = permissions.editor(db, user)
     for one in kinds:
         if one not in _MODELS:
             raise AppError("MNX-TRASH-0001", f"모르는 종류입니다: {one}", status=422)
-        for row in _rows(db, one, limit=limit):
+        for row in _rows(db, one, limit=limit, user=user):
+            # 함께 돌아올 나무는 한 번만 짓는다 — 남의 자료 판정과 「파일이 정리된 시험」 이
+            # 같이 쓴다.
+            tree = _tree(db, one, row, together=True) if one in TREE_KINDS else None
             items.append(
                 Item(
                     kind=one,
@@ -329,11 +439,87 @@ def listing(db: Session, *, kind: str | None, limit: int) -> list[Item]:
                     workspace_id=getattr(row, "workspace_id", None)
                     or getattr(row, "owner_workspace_id", None),
                     below=_below(db, one, row),
-                    blocked=_blocker(db, one, row),
+                    blocked=_blocker(db, one, row)
+                    or _foreign(db, editor, one, row, tree=tree),
+                    files_cleaned=_cleaned(tree) if tree is not None else 0,
                 )
             )
     items.sort(key=lambda item: item.deleted_at, reverse=True)
     return items[:limit]
+
+
+# --- 누가 되살리나 ------------------------------------------------------------
+
+
+def _foreign(
+    db: Session,
+    editor: permissions.Editor,
+    kind: str,
+    row: Any,
+    *,
+    tree: dict[str, list[Any]] | None = None,
+) -> str | None:
+    """함께 돌아올 것 중 **이 사람이 못 고치는 것** — 있으면 그 까닭.
+
+    지우기가 남의 것이 딸린 재료를 막는 것(`materials.services.foreign_descendants`)과
+    같은 규칙이다. 되살리기가 더 넓으면, 지울 수 없던 남의 시험을 되살리기로 건드리게
+    된다. `tree` 를 주면 그 나무(`_tree(together=True)`)를 쓴다 — 목록이 한 번만 짓는다.
+    """
+    if kind not in TREE_KINDS:
+        return None
+    if tree is None:
+        tree = _tree(db, kind, row, together=True)
+    counts: dict[tuple[str, uuid.UUID | None], int] = {}
+    for one in TREE_KINDS:
+        for target in tree[one]:
+            if target.id == row.id or editor.allows(target):
+                continue
+            key = (_MODELS[one][1], permissions.owner_of(target)[0])
+            counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return None
+    ids = {user_id for _, user_id in counts if user_id is not None}
+    names = (
+        {
+            found.id: found.display_name
+            for found in db.scalars(select(User).where(User.id.in_(ids)))
+        }
+        if ids
+        else {}
+    )
+    said = ", ".join(
+        f"{label} {count}건({names.get(user_id, '등록자 없음') if user_id else '등록자 없음'})"
+        for (label, user_id), count in counts.items()
+    )
+    return (
+        f"함께 돌아올 것 중 남의 자료가 있습니다: {said}. "
+        "그 사람이나 자료 관리자가 되살립니다."
+    )
+
+
+def _require_restore(db: Session, user: User, kind: str, row: Any) -> None:
+    """되살릴 수 있는가 — **지울 수 있는 사람이 되살린다**(ADR 0035 3단계).
+
+    전에는 시스템 관리자만이었다. 등록자가 지울 수는 있는데 되살릴 수는 없어서, 잘못
+    누른 사람이 제 손으로 되돌릴 길이 없었다.
+    """
+    if kind in EDITABLE_KINDS:
+        permissions.require_edit(db, user, row, code="MNX-TRASH-0006")
+        foreign = _foreign(db, permissions.editor(db, user), kind, row)
+        if foreign:
+            raise Forbidden("MNX-TRASH-0006", foreign)
+        return
+    if kind == "connector":
+        if user.is_system_admin or row.workspace_id in permissions.managed_workspace_ids(
+            db, user
+        ):
+            return
+        raise Forbidden(
+            "MNX-TRASH-0006", "장비 커넥터는 그 커넥터 부서의 관리자가 되살립니다."
+        )
+    if permissions.is_data_steward(user):
+        return
+    raise Forbidden("MNX-TRASH-0006", "안내서는 검토자(자료 관리자)가 되살립니다.")
 
 
 def _get(db: Session, kind: str, item_id: uuid.UUID) -> Any:
@@ -351,28 +537,36 @@ def _get(db: Session, kind: str, item_id: uuid.UUID) -> Any:
 # --- 되살리기 ----------------------------------------------------------------
 
 
-def _tree(db: Session, kind: str, row: Any) -> dict[str, list[Any]]:
-    """이 행과 **함께 지워진 아래 전부.** 되살리기와 영구 삭제가 같은 것을 본다.
+def _tree(db: Session, kind: str, row: Any, *, together: bool = False) -> dict[str, list[Any]]:
+    """이 행과 그 아래 지워진 것.
 
-    두 길이 다른 목록을 보면, 화면이 보여 준 숫자와 실제로 손대는 것이 어긋난다.
+    `together` 면 **이 행과 함께 지워진 것만**(같은 `deleted_at`) — 되살리기 · 그 숫자 · 남의
+    자료 판정이 쓴다. 통째로 지우는 길은 모두 한 시각(`now`)을 찍는다. 전에는 「그 아래
+    지워진 것 전부」 였다 — 실패한 시험만 먼저 치운 시편을 나중에 시료째 지웠다 되살리면
+    치웠던 실패 시험까지 돌아왔고, 남이 먼저 지운 자기 시편이 끼어 되살리기가 막혔다
+    (2026-10-20 검토, 골라 지우기가 이 일을 흔하게 만들었다).
+
+    영구 삭제는 `together=False` — **아래 지워진 것 전부**를 가져간다. 부모 행이 사라지는데
+    먼저 지운 자식만 남으면 FK 가 막는다.
     """
     if kind in FLAT_KINDS:
         # 아래가 없다. 자기 하나뿐인 나무다.
         return {one: ([row] if one == kind else []) for one in KINDS}
 
+    at = row.deleted_at if together else None
     materials: list[Any] = [row] if kind == "material" else []
     samples: list[Any] = [row] if kind == "sample" else []
     specimens: list[Any] = [row] if kind == "specimen" else []
     runs: list[Any] = [row] if kind == "test_run" else []
 
     if kind == "material":
-        samples = _dead(db, Sample, Sample.material_id == row.id)
+        samples = _dead(db, Sample, Sample.material_id == row.id, at)
     if kind in ("material", "sample"):
         parents = [s.id for s in samples] or ([row.id] if kind == "sample" else [])
-        specimens = _dead(db, Specimen, Specimen.sample_id.in_(parents)) if parents else []
+        specimens = _dead(db, Specimen, Specimen.sample_id.in_(parents), at) if parents else []
     if kind in ("material", "sample", "specimen"):
         parents = [s.id for s in specimens] or ([row.id] if kind == "specimen" else [])
-        runs = _dead(db, TestRun, TestRun.specimen_id.in_(parents)) if parents else []
+        runs = _dead(db, TestRun, TestRun.specimen_id.in_(parents), at) if parents else []
 
     return {
         "material": materials,
@@ -383,8 +577,12 @@ def _tree(db: Session, kind: str, row: Any) -> dict[str, list[Any]]:
     }
 
 
-def _dead(db: Session, model: Any, where: Any) -> list[Any]:
-    return list(db.scalars(select(model).where(where, model.deleted_at.is_not(None))))
+def _dead(db: Session, model: Any, where: Any, at: datetime | None = None) -> list[Any]:
+    """지워진 자식. `at` 이 있으면 **그 시각에 함께 지워진 것만.**"""
+    query = select(model).where(where, model.deleted_at.is_not(None))
+    if at is not None:
+        query = query.where(model.deleted_at == at)
+    return list(db.scalars(query))
 
 
 @dataclass(frozen=True)
@@ -393,11 +591,17 @@ class Done:
 
     name: str
     counts: dict[str, int]
+    #: 되살린 시험 가운데 파일이 정리돼 곡선 없이 돌아온 것(머리말). 영구 삭제는 0.
+    files_cleaned: int = 0
 
     @property
     def said(self) -> str:
         parts = [f"{label} {count}건" for label, count in self.counts.items() if count]
         return ", ".join(parts) if parts else "없음"
+
+    @property
+    def notice(self) -> str | None:
+        return cleaned_notice(self.files_cleaned)
 
 
 def restore(db: Session, kind: str, item_id: uuid.UUID, *, actor: User) -> Done:
@@ -406,11 +610,12 @@ def restore(db: Session, kind: str, item_id: uuid.UUID, *, actor: User) -> Done:
     **커밋은 부르는 쪽이 한다**(`delete_tree` 와 같은 규칙).
     """
     row = _get(db, kind, item_id)
+    _require_restore(db, actor, kind, row)
     blocked = _blocker(db, kind, row)
     if blocked:
         raise Conflict("MNX-TRASH-0004", blocked)
 
-    tree = _tree(db, kind, row)
+    tree = _tree(db, kind, row, together=True)
     counts: dict[str, int] = {}
     for one in KINDS:
         rows = tree[one]
@@ -422,8 +627,15 @@ def restore(db: Session, kind: str, item_id: uuid.UUID, *, actor: User) -> Done:
             # 지울 때 뺀 것을 그대로 되돌린다. **수집 체계 셋은 매달린 것이 없다.**
             for binding in _BINDINGS.get(one, ()):
                 vocabulary_services.bump_usage(db, getattr(target, binding.column), 1)
+            if one == "material":
+                for part in db.scalars(
+                    select(MaterialPart).where(MaterialPart.material_id == target.id)
+                ):
+                    for column in _PART_TERMS:
+                        vocabulary_services.bump_usage(db, getattr(part, column), 1)
 
-    done = Done(name=_name(kind, row), counts=counts)
+    # 막지 않고 알린다 — 곡선 없는 시험으로 돌아온다는 것을 응답이 말한다(머리말).
+    done = Done(name=_name(kind, row), counts=counts, files_cleaned=_cleaned(tree))
     audit.record(
         db,
         action=audit.TRASH_RESTORED,
@@ -459,6 +671,28 @@ def _purge_row(
     「이미 이 나무에 딸려 사라진 것」 을 알아야 같은 행을 두 번 지우지 않는다."""
     item_id = row.id
     tree = _tree(db, kind, row)
+    # **측정 의뢰가 가리키는 시료는 못 지운다**(2026-10-04). `commissions.sample_id` 는
+    # RESTRICT 라 지우는 순간 500 이었다. 의뢰는 부서 사이의 기록이라 시료가 사라져도
+    # 남아야 한다 — 그래서 시료 쪽을 막고 어느 의뢰인지 말한다.
+    held = (
+        [
+            seq
+            for seq in db.scalars(
+                select(Commission.seq).where(
+                    Commission.sample_id.in_([one.id for one in tree["sample"]])
+                )
+            )
+        ]
+        if tree["sample"]
+        else []
+    )
+    if held:
+        raise Conflict(
+            "MNX-TRASH-0007",
+            "측정 의뢰가 이 시료를 가리키고 있어 영구 삭제할 수 없습니다 — 의뢰 "
+            + ", ".join(f"#{seq}" for seq in sorted(held))
+            + ". 의뢰는 기록으로 남아야 해서 시료를 지우지 않습니다.",
+        )
     counts = {_MODELS[one][1]: len(tree[one]) for one in KINDS if tree[one]}
     # **재료에서 나온 것들도 함께 간다.** 카드·대표 곡선·글로벌 피팅 결과는 재료를
     # FK 로 가리키는데 나무(재료-시료-시편-시험)에는 없어서, 재료를 지우는 순간 FK 가
@@ -491,6 +725,18 @@ def _purge_row(
                 .where(ProcessingResult.recipe_id == row.id)
                 .values(recipe_id=None)
             )
+        if kind == "connector":
+            # **수집함 항목도 함께 간다**(2026-10-04). 커넥터를 지워도(소프트) 수집함은
+            # 남기지만, 영구 삭제는 `connector_id` 가 커넥터를 가리켜 500 이었다.
+            for inbox in list(
+                db.scalars(
+                    select(PipelineInboxItem).where(PipelineInboxItem.connector_id == row.id)
+                )
+            ):
+                if inbox.source_path:
+                    _remove_later(db, str(inbox.source_path).rsplit("/", 1)[0])
+                db.delete(inbox)
+            db.flush()
         if kind == "guide_document":
             # 절 → 리비전 → 그림. FK 에 ondelete 가 없으니 아래부터 손으로.
             sections = list(
@@ -502,8 +748,7 @@ def _purge_row(
             for asset in list(
                 db.scalars(select(GuideAsset).where(GuideAsset.document_id == row.id))
             ):
-                with contextlib.suppress(OSError):
-                    filestore.delete_dir(str(asset.path).rsplit("/", 1)[0])
+                _remove_later(db, str(asset.path).rsplit("/", 1)[0])
                 db.delete(asset)
             db.flush()
         db.delete(row)
@@ -518,6 +763,15 @@ def _purge_row(
         for target in rows:
             db.delete(target)
         db.flush()
+    # **적용 부품 줄을 먼저 지운다**(2026-11-15 전반 점검). `material_parts.material_id` 에는
+    # ondelete 가 없고 소프트 삭제는 줄을 남긴다 — 부품이 달린 재료의 영구 삭제는 언제나 FK
+    # 위반으로 500 이었다. 「쓰는 곳」 수는 지울 때 이미 뺐다.
+    if tree["material"]:
+        db.execute(
+            delete(MaterialPart).where(
+                MaterialPart.material_id.in_([one.id for one in tree["material"]])
+            )
+        )
     for one in ("specimen", "sample", "material"):
         for target in tree[one]:
             db.delete(target)
@@ -621,14 +875,20 @@ def _purge_run(db: Session, run: Any) -> None:
     """
     db.execute(delete(Curve).where(Curve.test_run_id == run.id))
     db.execute(delete(TestSummary).where(TestSummary.test_run_id == run.id))
+    # 커넥터로 들어온 시험이면 수집함 항목이 이 시험을 가리킨다(ondelete 없음) — 끊지 않으면
+    # 500 이었다(2026-10-04). 항목은 「버림」 으로 남긴다: 그 파일이 들어왔었다는 기록이다.
+    db.execute(
+        update(PipelineInboxItem)
+        .where(PipelineInboxItem.test_run_id == run.id)
+        .values(test_run_id=None, status="discarded")
+    )
     db.execute(delete(ProcessingResult).where(ProcessingResult.test_run_id == run.id))
-    # **파일 실패로 멈추지 않는다.** 이미 사라진 파일이 흔하다(정리 잡이 먼저
-    # 치웠을 수 있다). 행은 지워야 하고, 남은 파일은 저장소 정리가 다시 잡는다.
+    # **파일은 커밋 뒤에 지운다**(`_remove_later`) — 여기서 지우면 롤백돼도 파일은 안 돌아온다.
     source = getattr(run, "source_path", None)
     if source:
-        with contextlib.suppress(OSError):
-            filestore.delete_dir(str(source).rsplit("/", 1)[0])
+        _remove_later(db, str(source).rsplit("/", 1)[0])
+    # 원본을 바꾼 시험은 판마다 `source/v2/…` 에 둔다 — 위는 지금 판의 폴더만 지운다.
+    _remove_later(db, f"{filestore.run_dir(run.id, run.created_at)}/source")
     for kind in filestore.SIDE_DIRS:
-        with contextlib.suppress(OSError):
-            filestore.delete_dir(filestore.side_dir(kind, run.id))
+        _remove_later(db, filestore.side_dir(kind, run.id))
     db.delete(run)

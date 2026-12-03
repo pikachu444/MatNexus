@@ -15,20 +15,28 @@ from app.modules.accounts.models import User
 from app.modules.audit.models import AccessLog
 from app.modules.auth.models import PersonalAccessToken, RefreshToken
 from app.modules.catalog.models import (
+    CatalogBatch,
     CatalogDefinition,
     CatalogLink,
     CatalogMaterial,
+    CatalogSeries,
     CatalogSource,
     CatalogValue,
 )
 from app.modules.catalog.ontology_models import AliasCandidate, PropertyAlias, PropertyLink
-from app.modules.commissions.models import Commission, CommissionEvent, CommissionItem
-from app.modules.equipment.models import (
-    EquipmentCalibration,
-    EquipmentPart,
-    EquipmentUnit,
+from app.modules.catalog.taxonomy_models import (
+    PropertyField,
+    PropertyGroup,
+    PropertyGroupMember,
 )
-from app.modules.fitting.models import ExportProfile, PropertyCard
+from app.modules.commissions.models import Commission, CommissionEvent, CommissionItem
+from app.modules.fitting.models import (
+    CardBlock,
+    ExportFormatHold,
+    ExportProfile,
+    PropertyCard,
+    PropertyCardRemark,
+)
 from app.modules.formulas.models import Formula
 from app.modules.grouping.models import GroupResult
 from app.modules.guide.models import (
@@ -37,15 +45,17 @@ from app.modules.guide.models import (
     GuideRevision,
     GuideSection,
 )
+from app.modules.integrations.models import IntegrationConnection
 from app.modules.materials.models import (
     Material,
+    MaterialApprovalRequest,
     MaterialParameterSet,
-    MaterialUse,
+    MaterialPart,
     Sample,
     Specimen,
 )
 from app.modules.metrology.models import Instrument, InstrumentCapability
-from app.modules.notices.models import Notice, NoticeRead
+from app.modules.notices.models import Notice, NoticeRead, NoticeSeedKey
 from app.modules.notifications.models import (
     Notification,
     NotificationRule,
@@ -57,6 +67,13 @@ from app.modules.processing.models import (
     ProcessingResult,
     ProcessingResultFormula,
 )
+from app.modules.sp_core.models import (
+    SpCoreLink,
+    SpCoreObject,
+    SpCoreRelation,
+    SpCoreRun,
+    SpCoreType,
+)
 from app.modules.statistics.models import EnsembleResult
 from app.modules.tests.models import (
     Curve,
@@ -67,6 +84,7 @@ from app.modules.tests.models import (
     TestSummary,
     TestType,
 )
+from app.modules.usage.models import McpToolDaily, UsageDaily, UsageViewDaily
 from app.modules.voc.models import VocAttachment, VocEvent, VocItem
 from app.modules.workbench.models import BomAlias, WorkbenchItem, WorkbenchRun
 from app.modules.workspaces.models import Workspace, WorkspaceMember
@@ -76,9 +94,12 @@ __all__ = [
     "AliasCandidate",
     "Base",
     "BomAlias",
+    "CardBlock",
+    "CatalogBatch",
     "CatalogDefinition",
     "CatalogLink",
     "CatalogMaterial",
+    "CatalogSeries",
     "CatalogSource",
     "CatalogValue",
     "Commission",
@@ -86,9 +107,7 @@ __all__ = [
     "CommissionItem",
     "Curve",
     "EnsembleResult",
-    "EquipmentCalibration",
-    "EquipmentPart",
-    "EquipmentUnit",
+    "ExportFormatHold",
     "ExportProfile",
     "FormatProfile",
     "Formula",
@@ -99,12 +118,16 @@ __all__ = [
     "GuideSection",
     "Instrument",
     "InstrumentCapability",
+    "IntegrationConnection",
     "Job",
     "Material",
+    "MaterialApprovalRequest",
     "MaterialParameterSet",
-    "MaterialUse",
+    "MaterialPart",
+    "McpToolDaily",
     "Notice",
     "NoticeRead",
+    "NoticeSeedKey",
     "Notification",
     "NotificationRule",
     "NotificationRuleState",
@@ -116,15 +139,26 @@ __all__ = [
     "ProcessingResultFormula",
     "PropertyAlias",
     "PropertyCard",
+    "PropertyCardRemark",
+    "PropertyField",
+    "PropertyGroup",
+    "PropertyGroupMember",
     "PropertyLink",
     "RefreshToken",
     "Sample",
+    "SpCoreLink",
+    "SpCoreObject",
+    "SpCoreRelation",
+    "SpCoreRun",
+    "SpCoreType",
     "Specimen",
     "TestChannel",
     "TestConditionField",
     "TestRun",
     "TestSummary",
     "TestType",
+    "UsageDaily",
+    "UsageViewDaily",
     "User",
     "VocAttachment",
     "VocEvent",

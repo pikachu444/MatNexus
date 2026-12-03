@@ -111,13 +111,32 @@ MIN_CURVE_POINTS = 3
         Produced(key="reference_rate", label="기준 속도", si_unit="1/s"),
         Produced(key="rate_min", label="가장 느린 속도", si_unit="1/s"),
         Produced(key="rate_max", label="가장 빠른 속도", si_unit="1/s"),
-        Produced(key="cs_d", label="Cowper-Symonds D", si_unit="1/s"),
-        Produced(key="cs_p", label="Cowper-Symonds p", si_unit="1"),
-        Produced(key="jc_c", label="Johnson-Cook C", si_unit="1"),
+        # 문헌 키(2026-10-08) — 묶음 결과도 커버리지 · 값 검색에 선다. 문헌의 Cowper-Symonds
+        # 「C」 가 우리 D 다(같은 속도 상수, 1/s). JC C 는 기준 속도와 한 몸이다.
+        Produced(
+            key="cs_d",
+            label="Cowper-Symonds D",
+            si_unit="1/s",
+            property_key="mechanical.cowper_symonds_c",
+        ),
+        Produced(
+            key="cs_p",
+            label="Cowper-Symonds p",
+            si_unit="1",
+            property_key="mechanical.cowper_symonds_p",
+        ),
+        Produced(
+            key="jc_c",
+            label="Johnson-Cook C",
+            si_unit="1",
+            property_key="mechanical.johnson_cook_c",
+        ),
         Produced(key="model_r_squared", label="식의 R²", si_unit="1"),
     ),
     order=20,
-    version="1",
+    # 2: 같은 소성변형률의 점은 마지막 것(항복점)을 남긴다 — 기준 곡선의 항복이 달라진다
+    # (2026-10-04 에 바꾸고 판을 안 올렸다 — 2026-11-15 전반 점검).
+    version="2",
 )
 def rate_family(
     members: list[Member],
@@ -241,9 +260,12 @@ def _curve_of(member: Member) -> _Curve:
     x, y = x[keep], y[keep]
     order = np.argsort(x, kind="stable")
     x, y = x[order], y[order]
-    # 같은 x 는 뒤엣것을 버린다 — 탄성 구간을 0 으로 자른 자국이 여럿일 수 있다.
-    x, first = np.unique(x, return_index=True)
-    y = y[first]
+    # 같은 x 는 **마지막 것을 남긴다** — 탄성 구간을 0 으로 자른 자국(ε_p=0 이 여럿)이면
+    # 마지막이 항복점이다(`processing.plastic_branch` 와 같은 규칙). 전에는 첫 점을 남겨
+    # 기준 곡선의 항복이 탄성 구간의 가장 낮은 응력이 됐다(2026-10-04). 정렬이 안정이라
+    # 뒤집으면 같은 x 안에서 마지막 것이 앞에 선다.
+    x, last = np.unique(x[::-1], return_index=True)
+    y = y[::-1][last]
     if len(x) < MIN_CURVE_POINTS:
         raise GroupError(f"'{member.label}' 의 소성 곡선이 너무 짧습니다({len(x)}점).")
     return _Curve(x, y)

@@ -175,6 +175,12 @@ class Test고치고_지운다:
             headers=admin_headers,
         )
         assert card.status_code == 201, card.text
+        # 온도 이동이 묶음을 거쳐 카드까지 온다(2026-10-07). 여기 시험들은 수동 이동인자로
+        # 겹쳤다 — 식이 없으니 상수는 없고, 맞춘 온도 범위만 간다.
+        values = card.json()["blocks"]["viscoelastic"]["values"]
+        assert values["shift_method"] == "manual"
+        assert "shift_temperature_min_k" in values and "shift_temperature_max_k" in values
+        assert "shift_c1" not in values and "shift_activation_energy" not in values
         blocked = client.delete(f"/api/groups/{group}", headers=admin_headers)
         assert blocked.status_code == 409, blocked.text
         assert "묶음 카드" in blocked.json()["error"]["message"]
@@ -270,15 +276,18 @@ class Test묶어서_남긴다:
         assert len(body["members"]) == 2
         assert len(body["used"]) == 1
 
-    def test_하나만_주면_스키마가_막는다(
+    def test_하나만_주면_막는다(
         self, client: TestClient, admin_headers: dict[str, str], two_runs: dict[str, Any]
     ) -> None:
+        """묶음은 기본이 둘부터다. 하나로도 뜻이 있는 묶음(폼 압축 곡선)만 선언으로 낮춘다 —
+        그래서 건수는 스키마가 아니라 계산이 본다(2026-11-14, VOC 51)."""
         response = client.post(
             "/api/groups",
             json={"plugin_id": PLUGIN, "run_ids": [two_runs["runs"][0]["id"]]},
             headers=admin_headers,
         )
         assert response.status_code == 422, response.text
+        assert "2개 이상" in response.json()["error"]["message"], response.text
 
 
 class Test자동_등록된_것으로도_묶인다:

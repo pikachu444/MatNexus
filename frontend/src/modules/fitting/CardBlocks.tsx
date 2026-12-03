@@ -15,9 +15,16 @@
  * 감췄는지 말한다** — 조용히 자르면 그것이 전부인 줄 안다.
  */
 
+import { useState } from 'react'
+
+import { CardRemarks } from '@/modules/fitting/CardRemarks'
+import type { Remark } from '@/modules/fitting/CardRemarks'
 import type { BlockSpec, Produced, PropertyCard } from '@/modules/fitting/api'
+import { plotLine } from '@/modules/fitting/plotLine'
+import { CurveChart } from '@/modules/tests/CurveChart'
 import { Badge } from '@/shared/components/ui/badge'
-import { formatScalar } from '@/shared/units'
+import { WarningList, type WarningItem } from '@/shared/components/WarningList'
+import { axisLabel, formatScalar, toDisplay } from '@/shared/units'
 
 /** 표를 이만큼만 편다. 나머지는 몇 행인지 말한다. */
 const ROW_LIMIT = 6
@@ -32,7 +39,10 @@ const SOURCE_LABELS: Record<string, string> = {
   sample: '시료 실측',
   material: '재료 공칭',
   manual: '직접 입력',
+  mixed: '실측 · 입력 섞임',
   prony: 'Prony 적합',
+  statistics: '시험 평균',
+  lve: '선형 점탄성 구간',
 }
 
 /**
@@ -50,17 +60,45 @@ const DECLARED_LABELS: Record<string, string> = {
   estimate: '추정',
 }
 
+/**
+ * 자료 관리자가 승인한 선언 값의 꼬리 — `declared:literature+approved`(ADR 0049). 서버
+ * `tiers.APPROVED_MARK` 와 같은 낱말이다. 카드는 만들 때의 승인을 칸에 든다.
+ */
+const APPROVED_MARK = '+approved'
+
+/**
+ * 문헌 카탈로그에서 받아 온 선언 값의 그 문헌 등급 — `declared:literature+catalog1`(2026-10-03).
+ * 서버 `tiers.CATALOG_MARK` 와 같은 낱말이고, 승인 꼬리는 그 뒤에 붙는다.
+ */
+const CATALOG_MARK = /\+catalog([1-4])$/
+
 function originOf(source: string): string {
   if (source.startsWith('declared:')) {
-    const where = DECLARED_LABELS[source.slice('declared:'.length)]
-    return where ? `적은 값 · ${where}` : '적은 값'
+    let token = source.slice('declared:'.length)
+    const approved = token.endsWith(APPROVED_MARK)
+    if (approved) token = token.slice(0, -APPROVED_MARK.length)
+    const fetched = CATALOG_MARK.exec(token)
+    if (fetched) token = token.slice(0, fetched.index)
+    return [
+      '적은 값',
+      DECLARED_LABELS[token],
+      fetched ? `문헌 ${fetched[1]}등급` : null,
+      approved ? '승인' : null,
+    ]
+      .filter(Boolean)
+      .join(' · ')
   }
+  // **묶음이 낸 값 · 등가값**(2026-11-14, VOC 49). 등가값은 그 칸이 뜻하는 시험이 아니라는 표지다
+  // — 굽힘 등가 E 를 탄성 E 칸에 둘 때(등급 3 상한).
+  if (source.startsWith('equivalent:')) return `${source.slice('equivalent:'.length)} 등가`
+  if (source.startsWith('group:')) return '묶음'
   return SOURCE_LABELS[source] ?? ''
 }
 
-function cell(value: unknown, siUnit: string | null | undefined): string {
+function cell(value: unknown, siUnit: string | null | undefined, span = false): string {
   if (value === null || value === undefined) return '—'
-  if (typeof value === 'number') return formatScalar(value, siUnit)
+  // 폭(`is_span`)은 오프셋을 빼지 않는다 — WLF C2 51.6 K 가 -221.6 °C 로 섰다(2026-11-15).
+  if (typeof value === 'number') return formatScalar(value, siUnit, undefined, span)
   if (typeof value === 'boolean') return value ? '예' : '아니오'
   return String(value)
 }
@@ -81,7 +119,7 @@ function Values({ spec, values }: { spec: BlockSpec; values: Record<string, unkn
               {one.label}
             </dt>
             <dd className="tabular-nums">
-              {cell(values[one.key], one.si_unit)}
+              {cell(values[one.key], one.si_unit, one.is_span ?? false)}
               {/* **값과 함께 출처를 보인다.** 나중에 "이 물성 어디서 났나" 를
                   묻는 자리에서 그 오해가 제일 비싸다. */}
               {origin && (
@@ -100,9 +138,12 @@ function Values({ spec, values }: { spec: BlockSpec; values: Record<string, unkn
   )
 }
 
-function Rows({ columns, rows }: { columns: Produced[]; rows: Record<string, unknown>[] }) {
+function Rows({ columns: declared, rows }: { columns: Produced[]; rows: Record<string, unknown>[] }) {
   if (rows.length === 0) return null
   const shown = rows.slice(0, ROW_LIMIT)
+  // **어느 행에도 없는 열은 세우지 않는다** — 시편 하나로 만든 온도별 카드에 「E′ 변동계수」
+  // 칸이 줄마다 비어 서면 값이 빠진 것처럼 읽힌다.
+  const columns = declared.filter((one) => rows.some((row) => row[one.key] != null))
   return (
     <div className="mt-2 overflow-x-auto">
       <table className="text-xs">
@@ -138,7 +179,101 @@ function Rows({ columns, rows }: { columns: Produced[]; rows: Record<string, unk
   )
 }
 
-export function CardBlocks({ specs, card }: { specs: BlockSpec[]; card: PropertyCard }) {
+/**
+ * 블록의 **그래프**(2026-10-22) — 선언(`spec.plot`)대로 점과 계수 선을 그린다. 블록 이름은 모른다.
+ *
+ * v1.285.0 보고: S-N 카드를 만들었는데 피팅 계수로 수명선도를 볼 수 없었다. 이미 만든 카드도
+ * 점(`rows`)과 계수(`values`)만으로 그린다 — 서버에 다시 묻지 않는다. 선은 점이 있는 범위만
+ * 그린다(외삽하지 않는다). 펴 둔 표가 그렇듯 그래프도 눌러야 펴진다 — 카드가 화면을 덜 먹게.
+ *
+ * 묶음 결과(재료 화면의 글로벌 피팅)도 이것으로 그린다 — 점이 같은 키를 들고 있으면 같은 그림이다.
+ */
+export function BlockPlotView({
+  spec,
+  values,
+  rows,
+}: {
+  spec: BlockSpec
+  values: Record<string, unknown>
+  rows: Record<string, unknown>[]
+}) {
+  const [open, setOpen] = useState(false)
+  const plot = spec.plot
+  if (!plot) return null
+  const xColumn = spec.rows.find((one) => one.key === plot.x)
+  const yColumn = spec.rows.find((one) => one.key === plot.y)
+  const hollowColumn = plot.hollow ? spec.rows.find((one) => one.key === plot.hollow) : undefined
+  const points = rows
+    .map((row) => ({
+      x: Number(row[plot.x]),
+      y: Number(row[plot.y]),
+      hollow: plot.hollow ? Number(row[plot.hollow]) === 1 : false,
+    }))
+    .filter((one) => Number.isFinite(one.x) && Number.isFinite(one.y))
+  if (points.length === 0) return null
+
+  const shown = (x: number, y: number): [number, number] => [
+    toDisplay(x, xColumn?.si_unit),
+    toDisplay(y, yColumn?.si_unit),
+  ]
+  const solid = points.filter((one) => !one.hollow).map((one) => shown(one.x, one.y))
+  const hollow = points.filter((one) => one.hollow).map((one) => shown(one.x, one.y))
+
+  // 계수 선 — 점(빈 점을 빼고, 없으면 전부)이 있는 x 범위에서만. 꺾이는 선(2구간 S-N)도
+  // 같은 길이다(`plotLine`).
+  const span = (points.some((one) => !one.hollow) ? points.filter((one) => !one.hollow) : points)
+    .map((one) => one.x)
+    .filter((x) => !plot.log_x || x > 0)
+  const line =
+    span.length > 0
+      ? plotLine(plot, values, Math.min(...span), Math.max(...span)).map(([x, y]) => shown(x, y))
+      : []
+
+  return (
+    <div className="my-2">
+      <button
+        type="button"
+        className="text-primary text-xs underline-offset-2 hover:underline"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        {open ? '그래프 접기' : '그래프 보기'}
+      </button>
+      {open && (
+        <div className="mt-1">
+          <CurveChart
+            points={line}
+            pointsLabel="계수로 그린 선"
+            dots={[
+              { points: solid, label: '점' },
+              ...(hollow.length > 0
+                ? [{ points: hollow, label: hollowColumn?.label ?? '빈 점', hollow: true }]
+                : []),
+            ]}
+            xLabel={axisLabel(xColumn?.label ?? plot.x, xColumn?.si_unit)}
+            yLabel={axisLabel(yColumn?.label ?? plot.y, yColumn?.si_unit)}
+            logX={plot.log_x}
+            logY={plot.log_y}
+            height={300}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function CardBlocks({
+  specs,
+  card,
+  canRemoveRemark,
+  onRemoveRemark,
+}: {
+  specs: BlockSpec[]
+  card: PropertyCard
+  /** 사람이 남긴 코멘트를 지울 수 있나 — 주면 그 줄에 지우기 단추가 선다(판정은 서버). */
+  canRemoveRemark?: (remark: Remark) => boolean
+  onRemoveRemark?: (remark: Remark) => void
+}) {
   const blocks = (card.blocks ?? {}) as Record<string, Record<string, unknown>>
   const present = specs.filter((spec) => blocks[spec.key])
 
@@ -148,6 +283,18 @@ export function CardBlocks({ specs, card }: { specs: BlockSpec[]; card: Property
       {card.problem && (
         <p className="text-amber-700 text-xs dark:text-amber-500">{card.problem}</p>
       )}
+      {/* 근거 시험이 다른 두께의 재료로 옮겨진 일 따위 — 값은 그대로라 말로 남는다. */}
+      <CardRemarks card={card} canRemove={canRemoveRemark} onRemove={onRemoveRemark} />
+      {/* **근거 시험들의 경고**(2026-11-14, VOC 53~58) — 채택할 때 확인한 처리 경고와 시편마다
+          다른 속도. 막지 않고 카드에 남긴다. */}
+      <WarningList
+        title="근거 시험의 경고"
+        className="text-xs"
+        items={((card.source as { warnings?: WarningItem[] } | null)?.warnings ?? []) as WarningItem[]}
+      />
+      {/* **카드 근거 메모**(2026-11-14 검토) — 평균에서 뺀 온도 · 한 시편뿐인 줄 · 로트 섞임 ·
+          값이 어디서 왔는지. 저장만 되고 그리는 화면이 없어 사람은 못 봤다(AI 는 봤다). */}
+      <SourceNotes card={card} />
 
       {present.map((spec) => {
         const payload = blocks[spec.key]
@@ -169,6 +316,7 @@ export function CardBlocks({ specs, card }: { specs: BlockSpec[]; card: Property
               )}
             </div>
             <Values spec={spec} values={values} />
+            {spec.plot && <BlockPlotView spec={spec} values={values} rows={rows} />}
             <Rows columns={spec.rows} rows={rows} />
             {notes.map((note, index) => (
               <p key={index} className="text-muted-foreground mt-1 text-xs">
@@ -179,6 +327,31 @@ export function CardBlocks({ specs, card }: { specs: BlockSpec[]; card: Property
         )
       })}
     </div>
+  )
+}
+
+/** 카드의 근거 메모(`source.notes`) — 문장 그대로, 차례대로. 없으면 아무것도 안 그린다. */
+function SourceNotes({ card }: { card: PropertyCard }) {
+  const raw = (card.source as { notes?: unknown } | null)?.notes
+  // 블록이 제 메모로 이미 보이는 문장은 두 번 적지 않는다(묶음 경고가 양쪽에 실린다).
+  const shown = new Set(
+    Object.values((card.blocks ?? {}) as Record<string, { notes?: unknown }>).flatMap((block) =>
+      Array.isArray(block?.notes) ? block.notes.map(String) : []
+    )
+  )
+  const notes = Array.isArray(raw)
+    ? [...new Set(raw.map(String))].filter((one) => one.trim() !== '' && !shown.has(one))
+    : []
+  if (notes.length === 0) return null
+  return (
+    <section aria-label="카드 근거">
+      <h4 className="mb-1 text-sm font-medium">카드 근거</h4>
+      <ul className="list-disc space-y-0.5 pl-5 text-xs">
+        {notes.map((note, index) => (
+          <li key={index}>{note}</li>
+        ))}
+      </ul>
+    </section>
   )
 }
 

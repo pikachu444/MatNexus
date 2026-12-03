@@ -40,6 +40,7 @@ def _material(client: TestClient, headers: dict[str, str], **extra: Any) -> dict
             "category": "Steel",
             "grade": f"PLAN-{uuid.uuid4().hex[:6]}",
             "spec_thickness": 1.0,
+            "spec_thickness_unit": "mm",
             **extra,
         },
         headers=headers,
@@ -156,6 +157,30 @@ class Test2_곁_폴더_파일:
             select(ProcessingResult).where(ProcessingResult.test_run_id == uuid.UUID(run_id))
         ).all()
 
+    def test_폴더가_여럿이어도_정리_메모는_한_번이다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """2026-11-15 점검: 시험 하나가 폴더 셋(시험 · 처리 · 마스터커브)으로 잡히면
+        「보존기간이 지나 파일을 정리했습니다」 가 폴더 수만큼 붙었다. 다시 정리해도 더 붙지
+        않는다."""
+        from app.modules.tests.models import TestRun
+
+        run_id = _processed_run(client, db, admin_headers)
+        client.delete(f"/api/test-runs/{run_id}", headers=admin_headers)
+        db.expire_all()
+        expired = test_services.storage_report(db, retention_days=0)["expired"]
+        mine = [item for item in expired if item["run_id"] == run_id]
+        assert len(mine) >= 2, mine  # 시험 폴더 + 처리 폴더
+        test_services.cleanup_storage(db, dry_run=False, retention_days=0)
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        assert (run.note or "").count("보존기간(0일)이 지나 파일을 정리했습니다") == 1
+        test_services.cleanup_storage(db, dry_run=False, retention_days=0)
+        db.expire_all()
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        assert (run.note or "").count("보존기간(0일)이 지나 파일을 정리했습니다") == 1
+
 
 class Test3_부서_합치기_이름_충돌:
     def _two(self, client: TestClient, headers: dict[str, str]) -> tuple[str, str]:
@@ -270,6 +295,55 @@ class Test5_6_선언_물성_열쇠:
         assert given["declared_thermal_expansion"].value == pytest.approx(1.2e-5)
         assert given["declared_thermal_expansion"].si_unit == "1/K"
 
+    def test_온도가_여럿이면_시험_온도에_가장_가까운_값이_들어간다(
+        self, client: TestClient, db: Session, admin_headers: dict[str, str]
+    ) -> None:
+        """2026-11-28 전반 점검: 첫 점(가장 낮은 온도)을 넘겨, 23 · 80 ℃ 로 적은 재료의 80 ℃
+        시험에 23 ℃ 의 E 가 들어가 항복 · 소성 표가 경고 없이 틀렸다."""
+        run_id = _processed_run(client, db, admin_headers)
+        from app.modules.tests.models import TestRun
+
+        run = db.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        material_id = client.get(f"/api/test-runs/{run_id}", headers=admin_headers).json()[
+            "material_id"
+        ]
+        changed = client.patch(
+            f"/api/materials/{material_id}",
+            json={
+                "declared_properties": [
+                    {
+                        "item": "탄성계수",
+                        "points": [
+                            {"temperature_k": 296.15, "value": 2.5},
+                            {"temperature_k": 353.15, "value": 1.6},
+                        ],
+                        "input_unit": "GPa",
+                        "source": "literature",
+                        "reference": "예시",
+                    }
+                ]
+            },
+            headers=admin_headers,
+        )
+        assert changed.status_code == 200, changed.text
+
+        run.conditions = {**(run.conditions or {}), "temperature": 353.15}
+        db.commit()
+        db.expire_all()
+        hot = {one.key: one for one in curvedata.declared_scalars(db, run)}
+        assert hot["declared_youngs_modulus"].value == pytest.approx(1.6e9)
+        assert "80 ℃" in hot["declared_youngs_modulus"].label
+
+        # 온도를 안 적은 시험은 상온 — 23 ℃ 값.
+        run.conditions = {
+            key: value for key, value in (run.conditions or {}).items() if key != "temperature"
+        }
+        db.commit()
+        db.expire_all()
+        room = {one.key: one for one in curvedata.declared_scalars(db, run)}
+        assert room["declared_youngs_modulus"].value == pytest.approx(2.5e9)
+
 
 class Test7_비슷한_이름:
     def test_grade_오타를_등록_전에_보여_준다(
@@ -279,7 +353,12 @@ class Test7_비슷한_이름:
         made = _material(client, admin_headers, grade=f"SGARC440{tag}", details="MDOI")
         seen = client.post(
             "/api/materials/preview-name",
-            json={"grade": f"SGARC 440{tag}", "details": "MDOI", "spec_thickness": 1.0},
+            json={
+                "grade": f"SGARC 440{tag}",
+                "details": "MDOI",
+                "spec_thickness": 1.0,
+                "spec_thickness_unit": "mm",
+            },
             headers=admin_headers,
         )
         assert seen.status_code == 200, seen.text
@@ -292,7 +371,12 @@ class Test7_비슷한_이름:
         made = _material(client, admin_headers, details="MDOI")
         seen = client.post(
             "/api/materials/preview-name",
-            json={"grade": made["grade"], "details": "MDOI", "spec_thickness": 1.0},
+            json={
+                "grade": made["grade"],
+                "details": "MDOI",
+                "spec_thickness": 1.0,
+                "spec_thickness_unit": "mm",
+            },
             headers=admin_headers,
         ).json()
         assert seen["taken"] is True

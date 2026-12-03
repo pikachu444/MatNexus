@@ -31,6 +31,13 @@ TESTS_PARSE_UPLOAD = "tests.parse_upload"
 #: 영원히 안 잡힌다. 실측(2026-08-15): 지운 시험 2건의 파일이 그대로 남아 있었다.
 TESTS_CLEANUP_STORAGE = "tests.cleanup_storage"
 
+#: 물성 데이터 내보내기 — payload: workspace(str|None) · curves(bool) · catalog(bool)
+#:     · requested_by(str, 사람 이름) · folder(str, 만들 폴더 이름)
+#:
+#: 요청 안에서 만들지 않는 이유는 업로드 파싱과 같다 — 곡선까지 뽑으면 수 분에 수백
+#: MB 라 브라우저가 먼저 끊고, 그러면 사람은 실패한 줄 아는데 서버는 계속 만든다.
+DATA_EXPORT_DATASET = "data.export_dataset"
+
 #: 어긋남 점검 — payload 없음
 #:
 #: 문자열 컬럼과 기준정보가 같은 말을 하는지 본다(ADR 0010 Contract). **주기 작업이다**
@@ -51,9 +58,26 @@ PIPELINES_PARSE_INBOX = "pipelines.parse_inbox"
 #: 조용히 옛 답을 준다.
 SEARCH_REINDEX = "search.reindex"
 
+#: 재료 몇 개만 다시 색인 — payload: material_ids
+#:
+#: 위의 전체 색인은 하루 한 번이라 **오늘 등록한 재료는 내일에야 뜻으로 걸렸다.** 재료 목록의
+#: 「비슷」 이 뜻까지 보게 된 뒤로(2026-09-29) 그 하루가 「방금 넣은 재료가 안 나온다」 로
+#: 보인다. 저장 요청 안에서 임베딩하지 않는 이유는 위와 같다 — 워커가 곧바로 한다.
+SEARCH_INDEX_MATERIALS = "search.index_materials"
+
+#: 핸드북 절 몇 개만 다시 색인 — payload: section_ids
+#:
+#: 재료와 같은 까닭(2026-10-03). 절을 고치거나 승인한 날은 밤의 전체 색인 전까지 뜻으로 찾으면
+#: 옛 글이 걸렸다. 지운 절의 조각도 이 작업이 걷는다.
+SEARCH_INDEX_GUIDE = "search.index_guide"
+
 #: 기한이 다가온 측정 의뢰 — payload 없음(하루 한 번)
 #:
 #: 의뢰에 `due_on` 을 받아 두고 **아무도 안 봤다.** 기한은 지나고 나서야 문제가
 #: 되는 종류의 값이라, 화면에 적어 두는 것만으로는 아무 일도 안 일어난다 —
 #: 목록을 매일 여는 사람이 없기 때문이다. 하루 한 번 훑어 **맡은 사람에게** 말한다.
 COMMISSIONS_DUE_SOON = "commissions.due_soon"
+
+#: **SP 코어 온톨로지 받기**(2026-10-21, ADR 0063) — Standard Platform 의 코어 API 를 읽어 받은
+#: 원본에 쌓는다. 하루 한 번 저절로, 자료 관리자가 부르면 그때. 설정이 없으면 건너뛴다.
+SP_CORE_PULL = "sp_core.pull"
